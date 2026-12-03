@@ -115,10 +115,10 @@ export interface ClockLayout {
 // widest: [width, height] of the widest "HH:MM" measured at baseClockSize * 1.2; referenceHeight: line
 // height of Rubik Black "04:44" at baseClockSize. footerHeight is the status line plus metric rows.
 export function clockLayout(width: number, height: number, footerHeight: number, referenceHeight: number,
-  widest: number[], clockScale: number): ClockLayout {
+  widest: number[], clockScale: number, bottomInset: number = 0): ClockLayout {
   const k = aodScale(width, height);
   const clearance = 4;
-  const footerTop = height - 22 * k - footerHeight;
+  const footerTop = height - bottomInset - 22 * k - footerHeight;
   const driftX = DRIFT_X * k;
   const driftY = DRIFT_Y * k;
   const bottom = clockBottom(height, referenceHeight, footerTop, driftY, clearance, 64 * k);

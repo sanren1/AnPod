@@ -46,6 +46,7 @@ export struct AodDisplay {
   @Prop @Watch('drawText') metrics: string[] = [];
   @Prop @Watch('drawText') driftSeconds: number = 0;
   @Prop @Watch('drawWave') sampledAtNanos: number = 0;
+  @Prop @Watch('drawText') bottomInset: number = 0;
   @Prop compact: boolean = false;
   @Prop previewWidth: number = 0;  // > 0: settings preview of a previewWidth x previewHeight screen
   @Prop previewHeight: number = 0;
@@ -162,7 +163,7 @@ export struct AodDisplay {
       this.reference = this.measure('04:44', 'rubik_black', 400, base, -5)[1];
       this.clockKey = key;
     }
-    const layout = clockLayout(w, h, footerHeight, this.reference, this.widest, this.settings.clockScale);
+    const layout = clockLayout(w, h, footerHeight, this.reference, this.widest, this.settings.clockScale, this.bottomInset);
     const footerTop = layout.footerTop + dy;
     // Canvas fillText ignores registered fonts, so the clock is a Text on top; its bottom sits on clockBottom.
     const clockHeight = this.measure(this.clock, face.family, face.weight, layout.clockSize, tracking)[1];

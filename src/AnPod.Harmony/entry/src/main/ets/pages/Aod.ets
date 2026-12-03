@@ -20,6 +20,7 @@ const VOLUME_GESTURE_TRAVEL = 0.60;  // share of the gesture area height spannin
 @Component
 struct Aod {
   @StorageProp('aodForeground') @Watch('syncVisibility') foreground: boolean = false;
+  @StorageProp('safeBottom') safeBottom: number = 0;
   @StorageProp(KEY_STATE) state: string = 'idle';
   @StorageProp('transportPage') transport: string = 'wired';
   @State settings: AodSettings = new AodSettings();
@@ -116,7 +117,9 @@ struct Aod {
         .catch((e: Error) => console.error('AOD orientation: ' + e.message.slice(0, 200)));
       await win.setWindowKeepScreenOn(true);
       await win.setWindowBrightness(properties.brightness < 0 ? 0.08 : Math.min(0.08, properties.brightness));
-      for (const bar of this.visibleBars) await win.setSpecificSystemBarEnabled(bar, false);
+      await Promise.all(this.visibleBars.map((bar: window.SpecificSystemBar) =>
+        win.setSpecificSystemBarEnabled(bar, false).catch((e: Error) =>
+          console.warn('AOD system bar ' + bar + ': ' + e.message.slice(0, 200)))));
     } else if (this.savedWindow !== undefined) {
       const win = this.savedWindow;
       this.savedWindow = undefined;
@@ -190,7 +193,7 @@ struct Aod {
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       AodDisplay({ settings: this.settings, clock: this.clock, status: this.status, metrics: this.metrics,
-        driftSeconds: this.driftSeconds, sampledAtNanos: this.sampledAtNanos, wave: this.wave })
+        driftSeconds: this.driftSeconds, sampledAtNanos: this.sampledAtNanos, bottomInset: this.safeBottom, wave: this.wave })
       AVVolumePanel({ volumeLevel: this.volumeLevel }).width(1).height(1)
       Column() {
         Column().width('100%').layoutWeight(1)

@@ -494,17 +494,21 @@ struct Index {
             .systemMaterial(BAR_SURFACE.material)
             .backgroundColor(BAR_SURFACE.fill)
             .backgroundBlurStyle(BAR_SURFACE.blur)
-          Row() {
-            Text('AnPod')
-              .fontSize(26)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('sys.color.ohos_id_color_text_primary'))
-            Blank()
-            this.settingsButton()
+          Column() {
+            Row() {
+              Text('AnPod')
+                .fontSize(26)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              Blank()
+              this.settingsButton()
+            }
+            .width('100%')
+            .height(56)
+            .constraintSize({ maxWidth: isWideWindow(this.windowWidth) ? 1040 : 560 })
           }
           .width('100%')
-          .height(56)
-          .constraintSize({ maxWidth: isWideWindow(this.windowWidth) ? 1040 : 560 })
+          .padding({ left: 24 + this.safeLeft, right: 24 + this.safeRight })
         }
         .width('100%')
         .height(56 + this.safeTop)
@@ -527,10 +531,11 @@ struct Index {
           .constraintSize({ maxWidth: isWideWindow(this.windowWidth) ? 1040 : 560 })
           .padding({ top: 24, bottom: 16 })
         }.width('100%').layoutWeight(1).align(Alignment.Top)
+          .padding({ left: 24 + this.safeLeft, right: 24 + this.safeRight })
       }
       .width('100%')
       .height('100%')
-      .padding({ bottom: this.safeBottom, left: 24 + this.safeLeft, right: 24 + this.safeRight })
+      .padding({ bottom: this.safeBottom })
       .onAreaChange((_old: Area, area: Area) => {
         this.windowWidth = Number(area.width);
         this.windowHeight = Number(area.height);
