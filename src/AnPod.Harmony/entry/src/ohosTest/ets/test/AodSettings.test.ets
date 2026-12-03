@@ -3,6 +3,8 @@ import { application } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { AodSettings, OnceGate, limitMetrics, metricCount, migrateAodSettings } from '../../../main/ets/model/AodSettings';
 
+import { clockFace } from '../../../main/ets/model/AodGeometry';
+
 export default function aodSettingsTest() {
   describe('AodSettings', () => {
     it('android_keys_defaults_and_persisted_selection', 0, async () => {
@@ -52,6 +54,22 @@ export default function aodSettingsTest() {
         }
         store.putSync('aod_clock_font', 'serif');
         expect(AodSettings.read(store).clockFont).assertEqual(0);
+      } finally {
+        await preferences.deletePreferences(context, name);
+      }
+    });
+    it('preview_font_restores_after_closing_settings', 0, async () => {
+      const context = await application.createModuleContext(application.getApplicationContext(), 'entry');
+      const name = 'aod_preview_font_test';
+      try {
+        const store = preferences.getPreferencesSync(context, { name: name });
+        const settings = AodSettings.read(store);
+        settings.clockFont = 4;
+        settings.save(store);
+        await preferences.removePreferencesFromCache(context, name);
+        const reopened = AodSettings.read(preferences.getPreferencesSync(context, { name: name }));
+        expect(reopened.clockFont).assertEqual(4);
+        expect(clockFace(reopened.clockFont, reopened.clockWeightLevel).family).assertEqual('HarmonyOS Sans');
       } finally {
         await preferences.deletePreferences(context, name);
       }

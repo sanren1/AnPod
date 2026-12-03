@@ -57,8 +57,8 @@ struct PairingDialog {
 struct CenteredSettings {
   controller?: CustomDialogController;
   @Link page: SettingsPage;
-  @Prop windowWidth: number = 0;
-  @Prop windowHeight: number = 0;
+  @StorageProp('receiverWindowWidth') windowWidth: number = 0;
+  @StorageProp('receiverWindowHeight') windowHeight: number = 0;
   openAod: () => void = () => {};
   close: () => void = () => {};
   hostState: (id: string) => ResourceStr = () => '';
@@ -90,8 +90,8 @@ struct Index {
   @StorageProp('transportPage') @Watch('reloadBindings') transport: string = 'wired';
   @State hosts: string[] = [];
   @State bindingError: boolean = false;
-  @State windowWidth: number = 0;
-  @State windowHeight: number = 0;
+  @StorageLink('receiverWindowWidth') windowWidth: number = 0;
+  @StorageLink('receiverWindowHeight') windowHeight: number = 0;
   @State sampledAtNanos: number = 0;
   @State waveSettings: AodSettings = new AodSettings();
   private readonly wave: AodWave = new AodWave();
@@ -105,6 +105,7 @@ struct Index {
   @StorageProp('aodForeground') @Watch('sessionChanged') foreground: boolean = false;
   private pageVisible: boolean = false;
   private centeredSettingsOpen: boolean = false;
+  private reopenSettings: boolean = false;
   private dialogOpen: boolean = false;
   private dialog: CustomDialogController = new CustomDialogController({
     builder: PairingDialog(),
@@ -114,11 +115,12 @@ struct Index {
   });
 
   private centeredSettings: CustomDialogController = new CustomDialogController({
-    builder: CenteredSettings({ page: $settingsPage, windowWidth: this.windowWidth, windowHeight: this.windowHeight,
+    builder: CenteredSettings({ page: $settingsPage,
       openAod: () => this.openAod(), close: (): void => { this.centeredSettings.close(); }, hostState: (id: string) => this.hostState(id) }),
     alignment: DialogAlignment.Center,
     customStyle: true,
     autoCancel: true,
+    onWillDisappear: () => { this.centeredSettingsOpen = false; },
     onDidDisappear: () => this.onSettingsClosed(),
     onWillDismiss: (action: DismissDialogAction) => {
       if (!this.settingsBack(action.reason)) action.dismiss();
@@ -127,10 +129,37 @@ struct Index {
 
   private onSettingsClosed(): void {
     this.centeredSettingsOpen = false;
+    if (this.reopenSettings) {
+      this.reopenSettings = false;
+      this.showSettings();
+      return;
+    }
     this.waveSettings = loadAodSettings(this.getUIContext().getHostContext() as common.UIAbilityContext);
     this.settingsPage = SettingsPage.Root;
     this.reloadBindings();
     this.maybeEnterAod();
+  }
+
+  private showSettings(): void {
+    if (isWideWindow(this.windowWidth)) {
+      this.centeredSettingsOpen = true;
+      this.centeredSettings.open();
+    } else {
+      this.settingsOpen = true;
+    }
+  }
+
+  private resize(width: number, height: number): void {
+    this.windowWidth = width;
+    this.windowHeight = height;
+    if (this.reopenSettings) return;
+    if (this.centeredSettingsOpen && !isWideWindow(width)) {
+      this.reopenSettings = true;
+      this.centeredSettings.close();
+    } else if (this.settingsOpen && isWideWindow(width)) {
+      this.reopenSettings = true;
+      this.settingsOpen = false;
+    }
   }
 
   private settingsBack(reason: DismissReason): boolean {
@@ -198,6 +227,7 @@ struct Index {
   // Marked dismissed before the push so the sheet's onDisappear cannot enter AOD a second time.
   openAod(): void {
     AppStorage.setOrCreate('aodDismissed', true);
+    this.reopenSettings = false;
     this.settingsOpen = false;
     if (this.centeredSettingsOpen) this.centeredSettings.close();
     this.getUIContext().getRouter().pushUrl({ url: 'pages/Aod' }).catch((error: Error) => {
@@ -469,14 +499,7 @@ struct Index {
     .height(48)
     .backgroundColor(Color.Transparent)
     .accessibilityText($r('app.string.settings'))
-    .onClick(() => {
-      if (isWideWindow(this.windowWidth)) {
-        this.centeredSettingsOpen = true;
-        this.centeredSettings.open();
-      } else {
-        this.settingsOpen = true;
-      }
-    })
+    .onClick(() => this.showSettings())
     .bindSheet($$this.settingsOpen, this.settings(),
       floatingSheet(this.windowWidth, this.settingsPage === SettingsPage.Aod ? this.windowHeight * 0.9 : SheetSize.FIT_CONTENT,
         () => this.onSettingsClosed(), (action: DismissSheetAction) => {
@@ -536,10 +559,7 @@ struct Index {
       .width('100%')
       .height('100%')
       .padding({ bottom: this.safeBottom })
-      .onAreaChange((_old: Area, area: Area) => {
-        this.windowWidth = Number(area.width);
-        this.windowHeight = Number(area.height);
-      })
+      .onAreaChange((_old: Area, area: Area) => this.resize(Number(area.width), Number(area.height)))
     }
   }
 }

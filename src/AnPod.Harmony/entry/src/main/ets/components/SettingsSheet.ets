@@ -79,12 +79,26 @@ export struct SettingsSheet {
   @Builder
   sliderRow(label: Resource, value: () => number, min: number, max: number, suffix: string,
     changed: (value: number) => void) {
-    Row() {
-      Text(label).layoutWeight(1)
-      Text(value().toString() + suffix)
-    }.width('100%')
+    if (this.wide) {
+      Row({ space: 8 }) {
+        Text(label).fontSize(14)
+        this.slider(label, value, min, max, changed)
+        Text(value().toString() + suffix).fontSize(14)
+      }.width('100%').height(44)
+    } else {
+      Row() {
+        Text(label).layoutWeight(1)
+        Text(value().toString() + suffix)
+      }.width('100%')
+      this.slider(label, value, min, max, changed)
+    }
+  }
+
+  @Builder
+  slider(label: Resource, value: () => number, min: number, max: number, changed: (value: number) => void) {
     Slider({ value: value(), min: min, max: max, step: 1 })
-      .width('100%')
+      .width(this.wide ? undefined : '100%')
+      .layoutWeight(this.wide ? 1 : 0)
       .accessibilityText(label)
       .onChange((v: number, mode: SliderChangeMode) => {
         changed(Math.round(v));
@@ -151,14 +165,15 @@ export struct SettingsSheet {
   @Builder
   controls() {
     Scroll() {
-      Column({ space: 12 }) {
+      Column({ space: this.wide ? 4 : 12 }) {
         this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, '%',
           (v: number) => { this.settings.clockScale = v; })
-        this.fontList()
+        if (!this.wide) this.fontList()
         this.sliderRow($r('app.string.aod_clock_weight'), () => this.settings.clockWeightLevel, 1, 9, '',
           (v: number) => { this.settings.clockWeightLevel = v; })
         this.sliderRow($r('app.string.aod_wave_weight'), () => this.settings.waveformWeightLevel, 1, 9, '',
           (v: number) => { this.settings.waveformWeightLevel = v; })
+        if (this.wide) this.fontList()
         Text(metricCount(this.settings) + '/' + MAX_METRICS).fontSize(14)
           .fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%').textAlign(TextAlign.End)
         this.toggleRow($r('app.string.aod_protocol'), () => this.settings.showProtocol,
@@ -176,19 +191,19 @@ export struct SettingsSheet {
         this.toggleRow($r('app.string.aod_output_engine'), () => this.settings.showOutputEngine,
           (v: boolean) => { this.settings.showOutputEngine = v; }, true)
       }.width('100%').padding({ bottom: 12 }).alignItems(HorizontalAlign.Start)
-    }.width('100%').height('100%')
+    }.width('100%').height('100%').scrollBar(BarState.Off)
   }
 
   @Builder
   options() {
-    Column({ space: 12 }) {
+    Column() {
       if (this.wide) {
         Row({ space: 12 }) {
           Column() { this.preview() }.width('45%').height('100%')
           Column() { this.controls() }.layoutWeight(1).height('100%')
         }.width('100%').layoutWeight(1)
       } else {
-        Column() { this.preview() }.width('100%').height(this.maxHeight * 0.3)
+        Column() { this.preview() }.width('100%').height(this.maxHeight * 0.3).margin({ bottom: 12 })
         Column() { this.controls() }.width('100%').layoutWeight(1)
       }
       Column() {
@@ -197,7 +212,7 @@ export struct SettingsSheet {
           .width('100%')
           .height(48)
           .onClick(() => { this.page = SettingsPage.Root; })
-      }.width('100%').padding({ bottom: 16 }).backgroundColor(SHEET_BACKGROUND)
+      }.width('100%').padding({ top: 12, bottom: 12 }).backgroundColor(SHEET_BACKGROUND)
     }.width('100%').height('100%').padding({ left: 16, right: 16 })
   }
 
@@ -303,7 +318,7 @@ export struct SettingsSheet {
           .accessibilityText($r('app.string.settings_close'))
           .onClick(() => this.close())
       }
-      .width('100%').height(64).padding({ left: 16, right: 16 })
+      .width('100%').height(this.page === SettingsPage.Aod ? 48 : 64).padding({ left: 16, right: 16 })
       if (this.page === SettingsPage.Aod) {
         Column() { this.options() }.width('100%').layoutWeight(1)
       } else if (this.page === SettingsPage.Paired) {
