@@ -16,6 +16,8 @@ export enum SettingsPage { Root, Aod, Paired }
 @Component
 export struct SettingsSheet {
   @Link page: SettingsPage;
+  @Prop wide: boolean = false;
+  @Prop maxHeight: number = 0;
   close: () => void = () => {};
   hostState: (id: string) => ResourceStr = () => '';
   openAod: () => void = () => {};
@@ -69,7 +71,9 @@ export struct SettingsSheet {
         .enabled(!limited || checked() || metricCount(this.settings) < MAX_METRICS)
         .accessibilityText(label)
         .onChange((value: boolean) => { changed(value); this.save(); })
-    }.width('100%').constraintSize({ minHeight: 48 })
+    }
+    .width('100%').height(56).padding({ left: 16, right: 16 })
+    .borderRadius(CARD_RADIUS).backgroundColor($r('sys.color.comp_background_list_card'))
   }
 
   @Builder
@@ -119,8 +123,8 @@ export struct SettingsSheet {
             .hitTestBehavior(HitTestMode.None)
         }
         .width('100%')
-        .height(48)
-        .padding({ left: 16, right: 8 })
+        .height(56)
+        .padding({ left: 16, right: 16 })
         .accessibilityGroup(true)
         .accessibilitySelected(this.settings.clockFont === font)
         .onClick(() => {
@@ -137,47 +141,64 @@ export struct SettingsSheet {
   }
 
   @Builder
+  preview() {
+    AodDisplay({ settings: this.settings, clock: '21:38', status: 'Not connected',
+      metrics: aodMetrics(this.settings, undefined, '—'), wave: this.previewWave,
+      previewWidth: this.previewWidth, previewHeight: this.previewHeight })
+      .width('100%').height('100%')
+  }
+
+  @Builder
+  controls() {
+    Scroll() {
+      Column({ space: 12 }) {
+        this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, '%',
+          (v: number) => { this.settings.clockScale = v; })
+        this.fontList()
+        this.sliderRow($r('app.string.aod_clock_weight'), () => this.settings.clockWeightLevel, 1, 9, '',
+          (v: number) => { this.settings.clockWeightLevel = v; })
+        this.sliderRow($r('app.string.aod_wave_weight'), () => this.settings.waveformWeightLevel, 1, 9, '',
+          (v: number) => { this.settings.waveformWeightLevel = v; })
+        Text(metricCount(this.settings) + '/' + MAX_METRICS).fontSize(14)
+          .fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%').textAlign(TextAlign.End)
+        this.toggleRow($r('app.string.aod_protocol'), () => this.settings.showProtocol,
+          (v: boolean) => { this.settings.showProtocol = v; }, true)
+        this.toggleRow($r('app.string.aod_receive_rate'), () => this.settings.showReceiveRate,
+          (v: boolean) => { this.settings.showReceiveRate = v; }, true)
+        this.toggleRow($r('app.string.aod_buffer'), () => this.settings.showBuffer,
+          (v: boolean) => { this.settings.showBuffer = v; }, true)
+        this.toggleRow($r('app.string.aod_loss'), () => this.settings.showLoss,
+          (v: boolean) => { this.settings.showLoss = v; }, true)
+        this.toggleRow($r('app.string.aod_audio_format'), () => this.settings.showAudioFormat,
+          (v: boolean) => { this.settings.showAudioFormat = v; }, true)
+        this.toggleRow($r('app.string.aod_underruns'), () => this.settings.showUnderruns,
+          (v: boolean) => { this.settings.showUnderruns = v; }, true)
+        this.toggleRow($r('app.string.aod_output_engine'), () => this.settings.showOutputEngine,
+          (v: boolean) => { this.settings.showOutputEngine = v; }, true)
+      }.width('100%').padding({ bottom: 12 }).alignItems(HorizontalAlign.Start)
+    }.width('100%').height('100%')
+  }
+
+  @Builder
   options() {
-    Column() {
-      AodDisplay({ settings: this.settings, clock: '21:38', status: 'Not connected',
-        metrics: aodMetrics(this.settings, undefined, '—'), wave: this.previewWave,
-        previewWidth: this.previewWidth, previewHeight: this.previewHeight })
-        .width('100%').height('30%').constraintSize({ maxHeight: 140 }).padding({ left: 24, right: 24 })
-      Scroll() {
-        Column({ space: 8 }) {
-          this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, '%',
-            (v: number) => { this.settings.clockScale = v; })
-          this.fontList()
-          this.sliderRow($r('app.string.aod_clock_weight'), () => this.settings.clockWeightLevel, 1, 9, '',
-            (v: number) => { this.settings.clockWeightLevel = v; })
-          this.sliderRow($r('app.string.aod_wave_weight'), () => this.settings.waveformWeightLevel, 1, 9, '',
-            (v: number) => { this.settings.waveformWeightLevel = v; })
-          Text(metricCount(this.settings) + '/' + MAX_METRICS).fontSize(14)
-            .fontColor($r('sys.color.ohos_id_color_text_secondary')).width('100%').textAlign(TextAlign.End)
-          this.toggleRow($r('app.string.aod_protocol'), () => this.settings.showProtocol,
-            (v: boolean) => { this.settings.showProtocol = v; }, true)
-          this.toggleRow($r('app.string.aod_receive_rate'), () => this.settings.showReceiveRate,
-            (v: boolean) => { this.settings.showReceiveRate = v; }, true)
-          this.toggleRow($r('app.string.aod_buffer'), () => this.settings.showBuffer,
-            (v: boolean) => { this.settings.showBuffer = v; }, true)
-          this.toggleRow($r('app.string.aod_loss'), () => this.settings.showLoss,
-            (v: boolean) => { this.settings.showLoss = v; }, true)
-          this.toggleRow($r('app.string.aod_audio_format'), () => this.settings.showAudioFormat,
-            (v: boolean) => { this.settings.showAudioFormat = v; }, true)
-          this.toggleRow($r('app.string.aod_underruns'), () => this.settings.showUnderruns,
-            (v: boolean) => { this.settings.showUnderruns = v; }, true)
-          this.toggleRow($r('app.string.aod_output_engine'), () => this.settings.showOutputEngine,
-            (v: boolean) => { this.settings.showOutputEngine = v; }, true)
-        }.width('100%').padding({ left: 24, right: 24, top: 8, bottom: 8 }).alignItems(HorizontalAlign.Start)
-      }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+    Column({ space: 12 }) {
+      if (this.wide) {
+        Row({ space: 12 }) {
+          Column() { this.preview() }.width('45%').height('100%')
+          Column() { this.controls() }.layoutWeight(1).height('100%')
+        }.width('100%').layoutWeight(1)
+      } else {
+        Column() { this.preview() }.width('100%').height(this.maxHeight * 0.3)
+        Column() { this.controls() }.width('100%').layoutWeight(1)
+      }
       Column() {
         Button($r('app.string.aod_settings_close'))
           .buttonStyle(ButtonStyleMode.NORMAL)
           .width('100%')
           .height(48)
           .onClick(() => { this.page = SettingsPage.Root; })
-      }.width('100%').padding({ left: 24, right: 24, top: 8, bottom: 16 }).backgroundColor(SHEET_BACKGROUND)
-    }.width('100%').height('100%')
+      }.width('100%').padding({ bottom: 16 }).backgroundColor(SHEET_BACKGROUND)
+    }.width('100%').height('100%').padding({ left: 16, right: 16 })
   }
 
   // Forgetting cannot be undone (the PC must pair again), so it asks first.
@@ -224,14 +245,14 @@ export struct SettingsSheet {
                   .onClick(() => this.confirmForget(hostId))
               }
               .width('100%')
-              .height(64)
-              .padding({ left: 16, right: 8 })
+              .height(56)
+              .padding({ left: 16, right: 16 })
             }, (hostId: string) => hostId)
           }
           .borderRadius(CARD_RADIUS)
           .backgroundColor($r('sys.color.comp_background_list_card'))
         }
-      }.width('100%').padding({ left: 16, right: 16, bottom: 24 })
+      }.width('100%').padding({ left: 16, right: 16, bottom: 16 })
     }.width('100%').scrollBar(BarState.Off)
   }
 
@@ -251,11 +272,11 @@ export struct SettingsSheet {
         .backgroundColor($r('sys.color.comp_background_list_card'))
         this.entryRow($r('app.string.aod_options'), () => { this.page = SettingsPage.Aod; })
         this.entryRow($r('app.string.paired_pcs'), () => { this.load(); this.page = SettingsPage.Paired; })
-        Button($r('app.string.aod_open')).width('100%').height(48).margin({ top: 4 })
+        Button($r('app.string.aod_open')).width('100%').height(48)
           .onClick(() => this.openAod())
       }
       .width('100%')
-      .padding({ left: 16, right: 16, bottom: 24 })
+      .padding({ left: 16, right: 16, bottom: 16 })
     }
     .width('100%')
     .scrollBar(BarState.Off)
@@ -292,6 +313,7 @@ export struct SettingsSheet {
       }
     }
     .width('100%')
+    .constraintSize({ maxWidth: 640, maxHeight: this.maxHeight })
     .backgroundColor(SHEET_BACKGROUND)
   }
 }

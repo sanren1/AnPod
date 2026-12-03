@@ -1,5 +1,10 @@
 {
   "string": [
+    { "name": "connection_card", "value": "Connection" },
+    { "name": "playback_card", "value": "Playback" },
+    { "name": "connected_pc", "value": "PC" },
+    { "name": "connect_from_pc_hint", "value": "Select this device in AnPod on your PC" },
+    { "name": "pair_usb_hint", "value": "Connect once over USB to pair" },
     { "name": "settings_back", "value": "Back" },
     { "name": "settings_close", "value": "Close" },
     {

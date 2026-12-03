@@ -46,6 +46,7 @@ export struct AodDisplay {
   @Prop @Watch('drawText') metrics: string[] = [];
   @Prop @Watch('drawText') driftSeconds: number = 0;
   @Prop @Watch('drawWave') sampledAtNanos: number = 0;
+  @Prop compact: boolean = false;
   @Prop previewWidth: number = 0;  // > 0: settings preview of a previewWidth x previewHeight screen
   @Prop previewHeight: number = 0;
   wave: AodWave = new AodWave();
@@ -125,19 +126,21 @@ export struct AodDisplay {
 
     // Footer: status line, then metrics justified across the row with "|" centered in each gap.
     c.letterSpacing = '0vp';
-    c.font = this.px(14 * k) + 'px sans-serif';
+    const smallText = preview ? Math.max(14 * k, 9 / v.scale) : 14 * k;
+    c.font = this.px(smallText) + 'px sans-serif';
     c.textBaseline = 'middle';
     // One text line as Text lays it out (Android Compose Text), not the glyph box.
-    const line = Math.max(8 * k, this.measure('Ag', undefined, 400, 14 * k, 0)[1]);
+    const line = Math.max(8 * k, this.measure('Ag', undefined, 400, smallText, 0)[1]);
     const pad = 8 * k;
     const available = w - 56 * k;
     const widths = this.metrics.map((s: string) => c.measureText(s).width);
     const bar = c.measureText('|').width;
     const separator = this.metrics.length > 1 ? bar + pad * 2 : 0;
     // One row only: shrink the font in proportion (floor 10k) instead of wrapping.
-    const size = fitMetricsFont(widths, separator, available, k);
-    const shrink = size / (14 * k);
-    const footerHeight = line + (this.metrics.length > 0 ? line : 0);
+    const size = preview ? smallText : fitMetricsFont(widths, separator, available, k);
+    const shrink = size / smallText;
+    const footerGap = preview ? 2 * k / v.scale : 0;
+    const footerHeight = line + (this.metrics.length > 0 ? line + footerGap : 0);
 
     // Clock: Android AodVisualLayout sizing from the reference and widest-time measurements.
     const base = baseClockSize(w, h);
@@ -170,7 +173,7 @@ export struct AodDisplay {
     if (JSON.stringify(placed) !== JSON.stringify(this.placed)) this.placed = placed;
 
     c.letterSpacing = '0vp';
-    c.font = this.px(14 * k) + 'px sans-serif';
+    c.font = this.px(smallText) + 'px sans-serif';
     c.textBaseline = 'middle';
     c.textAlign = 'left';
     const statusWidth = c.measureText(this.status).width;
@@ -184,7 +187,7 @@ export struct AodDisplay {
     c.fillText(this.status, start + 15 * k, footerTop + line / 2);
     c.fillStyle = '#B3B3B3';
     c.font = this.px(size) + 'px sans-serif';
-    const y = footerTop + line + line / 2;
+    const y = footerTop + line + footerGap + line / 2;
     const count = this.metrics.length;
     let natural = separator * shrink * Math.max(0, count - 1);
     for (const width of widths) natural += width * shrink;
@@ -237,7 +240,11 @@ export struct AodDisplay {
   private drawWave(): void {
     const c = this.waves;
     c.clearRect(0, 0, c.width, c.height);
-    const f = this.frame;
+    const v = this.compact ? this.view(c) : undefined;
+    const f: WaveFrame | undefined = v === undefined ? this.frame : {
+      view: v, x: 0, width: v.w, center: v.h / 2, amplitude: Math.max(0, v.h / 2 - GLOW_STROKE_WIDTH / 2) * 0.60,
+      stroke: waveStrokeScale(this.settings.waveformWeightLevel, 1)
+    };
     if (f === undefined) return;
     c.save();
     c.translate(f.view.ox, f.view.oy);
@@ -273,8 +280,9 @@ export struct AodDisplay {
 
   build() {
     Stack() {
-      Canvas(this.text).width('100%').height('100%')
-        .onReady(() => this.drawText())
+      if (!this.compact) {
+        Canvas(this.text).width('100%').height('100%').onReady(() => this.drawText())
+      }
       Canvas(this.waves).width('100%').height('100%')
         .onReady(() => this.drawWave())
       if (this.placed.size > 0) {
@@ -285,9 +293,10 @@ export struct AodDisplay {
       }
     }
     .width('100%').height('100%')
-    .backgroundColor(this.previewWidth > 0 ? Color.Transparent : Color.Black)
-    .onAreaChange(() => this.drawText())
+    .backgroundColor(this.previewWidth > 0 || this.compact ? Color.Transparent : Color.Black)
+    .onAreaChange(() => { if (this.compact) this.drawWave(); else this.drawText(); })
     .accessibilityGroup(true)
     .accessibilityText(this.clock + ' ' + this.status + ' ' + this.metrics.join(', '))
+    .accessibilityLevel(this.compact ? 'no-hide-descendants' : 'auto')
   }
 }

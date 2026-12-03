@@ -11,11 +11,12 @@ export function sheetType(width: number): SheetType {
 
 export const SHEET_BACKGROUND: ResourceColor = $r('sys.color.ohos_id_color_dialog_bg');
 
-export function floatingSheet(width: number, height: SheetSize, onDisappear: () => void,
+export function floatingSheet(width: number, height: SheetSize | number, onDisappear: () => void,
   onWillDismiss: (action: DismissSheetAction) => void): SheetOptions {
   return {
     preferType: sheetType(width),
     height: height,
+    width: isWideWindow(width) ? Math.min(720, width * 0.7) : undefined,
     showClose: false,
     dragBar: false,
     backgroundColor: SHEET_BACKGROUND,

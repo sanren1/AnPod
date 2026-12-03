@@ -1,5 +1,10 @@
 {
   "string": [
+    { "name": "connection_card", "value": "连接" },
+    { "name": "playback_card", "value": "播放" },
+    { "name": "connected_pc", "value": "电脑" },
+    { "name": "connect_from_pc_hint", "value": "在电脑 AnPod 中选择本机连接" },
+    { "name": "pair_usb_hint", "value": "先用 USB 有线连接一次完成配对" },
     { "name": "settings_back", "value": "返回" },
     { "name": "settings_close", "value": "关闭" },
     {
