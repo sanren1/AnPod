@@ -7,13 +7,12 @@ const DRIFT_X = 16;  // vp at k = 1; the whole display layer drifts by this x k
 const DRIFT_Y = 9;
 // keep in sync with kAodBucketNanos / kAodPoints in cpp/aod_sampler.h
 export const BUCKET_MS = 10;
-export const WAVE_POINTS = 120;  // x BUCKET_MS = 1.2 s window (spec section 17, waveform B)
+export const WAVE_POINTS = 48;
 // Section 17: stroke = level scale x sqrt(k); level 3 = 1, stored levels 1..9 unchanged.
 const WAVE_LEVEL_SCALES = [0.3, 0.6, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5];
 const AMPLITUDE_FILL = 0.60;
-// Android: 0.34 rad per point at 48 points (about 5 ripples across); scaled to the 120-point window.
-const CARRIER_STEP_RADIANS = 0.34 * 48 / WAVE_POINTS;
-const CARRIER_RADIANS_PER_MS = 0.0075;  // 7.5 rad/s, half of Android's 15
+const CARRIER_STEP_RADIANS = 0.34;
+const PHASE_PERIOD_NANOS = 2 * Math.PI / 15 * 1e9;
 const AMPLITUDE_LOG_RANGE = Math.log1p(10000);
 
 // Android SESSION_GAP_EXIT_MS: a session that went away for this long closes the AOD.
@@ -48,19 +47,6 @@ export function fitMetricsFont(widths: number[], separator: number, available: n
   const base = 14 * k;
   const natural = widths.reduce((sum: number, w: number) => sum + w, 0) + separator * Math.max(0, widths.length - 1);
   return natural <= available ? base : Math.max(10 * k, base * available / natural);
-}
-
-// Frame-clock time at which the newest bucket was published: native reports its age at snapshot time,
-// so no shared epoch between std::chrono::steady_clock and the ArkTS uptime is needed.
-export function newestBucketAt(now: number, ageNanos: number | undefined): number {
-  return ageNanos === undefined ? now : now - Math.max(0, ageNanos) / 1e6;
-}
-
-// history[0] is the newest bucket. The window slides outward by the share of a bucket that has elapsed
-// since the newest one arrived, so the trace moves continuously between buckets.
-export function interpolatedWindow(points: number[], now: number, newestAt: number): number[] {
-  const share = Math.max(0, Math.min(1, (now - newestAt) / BUCKET_MS));
-  return points.map((p: number, i: number) => i === 0 ? p : points[i - 1] * share + p * (1 - share));
 }
 
 export function aodScale(width: number, height: number): number {
@@ -143,7 +129,7 @@ export function clockLayout(width: number, height: number, footerHeight: number,
     (size: number) => [Math.ceil(widest[0] * size / ceiling), Math.ceil(widest[1] * size / ceiling)]);
   return {
     k: k, footerTop: footerTop, clockBottom: bottom, clockSize: scaledClockSize(fitted, clockScale),
-    wave: waveLayout(bottom, footerTop, driftY, clearance, GLOW_STROKE_WIDTH * Math.sqrt(k))
+    wave: waveLayout(bottom, footerTop, driftY, clearance, GLOW_STROKE_WIDTH)
   };
 }
 
@@ -152,16 +138,18 @@ export function gapBeforeSeparator(distributedGap: number): number {
 }
 
 // Android AodWaveformGeometry.centeredCurve: newest bucket at center, older history toward both edges.
-export function curve(history: number[], amplitude: number, ms: number, right: boolean): number[] {
+export function centeredCurve(history: number[], amplitude: number, sampledAtNanos: number, right: boolean): number[] {
   const center = history.length - 1;
   const values: number[] = [];
   if (center < 1) return values;
+  const phase = (sampledAtNanos % PHASE_PERIOD_NANOS) / PHASE_PERIOD_NANOS * 2 * Math.PI;
   for (let i = -center; i <= center; i++) {
     const age = Math.abs(i);
     const level = Math.log1p(Math.max(0, Math.min(1, history[age])) * 10000) / AMPLITUDE_LOG_RANGE;
     const taper = (1 + Math.cos(Math.PI * age / center)) / 2;
-    const phase = (Math.sqrt(age * age + 16) - 4) * CARRIER_STEP_RADIANS - ms * CARRIER_RADIANS_PER_MS;
-    const value = level * taper * taper * Math.cos(phase) * amplitude;
+    const radial = Math.sqrt(age * age + 16) - 4;
+    const carrier = Math.cos(radial * CARRIER_STEP_RADIANS - phase);
+    const value = level * taper * taper * carrier * amplitude;
     values.push(right ? -value : value);
   }
   return values;

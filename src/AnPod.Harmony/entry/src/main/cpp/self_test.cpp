@@ -54,31 +54,38 @@ bool aodSamplesAreSessionScoped() {
            !replacement.snapshot(500000000, 0).lossPercent;
 }
 
-// 120 points x 10 ms: a peak stays visible for 1.2 s, then ages out; 400 ms of no audio still clears it.
-bool aodWaveformSpans120PointsOf10Ms() {
-    AodSampler s;
-    const float loud[]{0.5f, -0.5f}, quiet[]{0.f, 0.f};
-    if (std::tuple_size_v<decltype(AodSnapshot::left)> != 120 || kAodBucketNanos != 10000000) return false;
-    s.audio(0, loud, 2, true, 0);
-    uint64_t frame = 1;
-    int64_t t = 5000000;
-    auto feedUntil = [&](int64_t end) {
-        for (; t <= end; t += 5000000) s.audio(frame++, quiet, 2, true, t);
-    };
-    feedUntil(1000000000);  // 100 buckets
-    auto second = s.snapshot(1000000000, 0);
-    if (second.left[99] != .5f || second.right[99] != .5f || second.left[98] != 0 || second.left[100] != 0) return false;
-    if (!second.newestAgeNanos || *second.newestAgeNanos != 0) return false;
-    if (*s.snapshot(1007000000, 0).newestAgeNanos != 7000000) return false;
-    feedUntil(1200000000LL);  // 120 buckets: the oldest point
-    if (s.snapshot(1200000000LL, 0).left[119] != .5f) return false;
-    feedUntil(1210000000LL);
-    if (s.snapshot(1210000000LL, 0).left[119] != 0) return false;
-    s.audio(frame++, loud, 2, true, 1215000000LL);
-    s.audio(frame++, quiet, 2, true, 1220000000LL);
-    if (s.snapshot(1619000000LL, 0).left[0] != .5f) return false;
-    auto expired = s.snapshot(1621000000LL, 0);
-    return expired.left[0] == 0 && !expired.newestAgeNanos;
+// Android PcmWaveformTap timing, history order, stride and silence threshold.
+bool aodWaveformMatchesAndroid() {
+    AodSampler sampler;
+    std::array<float, 510> stereo{};
+    stereo[508] = -.5f;  // 255 frames: stride 1 must include frame 254.
+    stereo[509] = 1.5f;
+    const float quiet[]{0, 0};
+    sampler.audio(0, stereo, 2, true, 0);
+    sampler.audio(255, quiet, 2, true, 9999999);
+    if (sampler.snapshot(9999999, 0).left[0] != 0) return false;
+    sampler.audio(256, quiet, 2, true, 10000000);
+    const auto first = sampler.snapshot(10000000, 0);
+    if (first.left.size() != 48 || first.left[0] != .5f || first.right[0] != 1 ||
+        first.silent || first.sampledAtNanos != 10000000) return false;
+    for (int i = 2; i <= 48; ++i) {
+        sampler.audio(255 + i, quiet, 2, true, i * kAodBucketNanos);
+    }
+    if (sampler.snapshot(480000000, 0).left[47] != .5f) return false;
+    sampler.audio(304, quiet, 2, true, 490000000);
+    if (sampler.snapshot(490000000, 0).left[47] != 0) return false;
+
+    std::array<float, 256> mono{};
+    mono[0] = -.25f;
+    mono[1] = 1;  // 256 frames: stride 2 must skip frame 1.
+    sampler.audio(305, mono, 1, true, 500000000);
+    const auto last = sampler.snapshot(900000000, 0);
+    if (last.silent || last.left[0] != .25f || last.right[0] != .25f) return false;
+    const auto expired = sampler.snapshot(900000001, 0);
+    if (!expired.silent || expired.left[0] != 0 || expired.right[0] != 0) return false;
+    sampler.audio(561, quiet, 2, true, 901000000);
+    sampler.audio(562, quiet, 2, true, 911000000);
+    return sampler.snapshot(911000000, 0).left[1] == 0;
 }
 
 Bytes fromHex(const char* h) {
@@ -727,7 +734,7 @@ std::vector<std::string> runSelfTests() {
     };
     static constexpr Case cases[] = {
         {"aod_samples_are_session_scoped", aodSamplesAreSessionScoped},
-        {"aod_waveform_spans_120_points_of_10ms", aodWaveformSpans120PointsOf10Ms},
+        {"aod_waveform_matches_android", aodWaveformMatchesAndroid},
         {"discovery_offer_matches_desktop", offerMatchesDesktop},
         {"discovery_matches_android", discoveryMatchesAndroid},
         {"hmac_rfc4231_case2", hmacRfc4231Case2},

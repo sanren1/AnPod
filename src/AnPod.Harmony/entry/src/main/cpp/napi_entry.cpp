@@ -520,6 +520,9 @@ napi_value GetAodSnapshot(napi_env env, napi_callback_info) {
     };
     wave("left", s.left);
     wave("right", s.right);
+    number("sampledAtNanos", static_cast<double>(s.sampledAtNanos));
+    napi_get_boolean(env, s.silent, &value);
+    setValue(env, out, "silent", value);
     napi_get_boolean(env, s.receiving, &value);
     setValue(env, out, "receiving", value);
     if (s.bitsPerSecond) number("bitsPerSecond", *s.bitsPerSecond);

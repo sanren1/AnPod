@@ -1,7 +1,7 @@
 import { describe, expect, it } from '@ohos/hypium';
 import {
-  AodGap, aodScale, clockFace, clockLayout, curve, driftOffset, fitClockSize, fitMetricsFont, gapBeforeSeparator,
-  interpolatedWindow, newestBucketAt, VolumeDrag, WAVE_POINTS, BUCKET_MS, waveLayout, waveStrokeScale
+  AodGap, aodScale, clockFace, clockLayout, centeredCurve, driftOffset, fitClockSize, fitMetricsFont, gapBeforeSeparator,
+  VolumeDrag, WAVE_POINTS, BUCKET_MS, waveLayout, waveStrokeScale
 } from '../../../main/ets/model/AodGeometry';
 
 function near(actual: number, expected: number): boolean {
@@ -22,13 +22,13 @@ export default function aodDisplayTest() {
     });
     it('aod_channels_mirror_and_preserve_silence', 0, () => {
       const history = [0.7, 0.4, 0.3];
-      const left = curve(history, 50, 0, false);
-      const right = curve(history, 50, 0, true);
+      const left = centeredCurve(history, 50, 0, false);
+      const right = centeredCurve(history, 50, 0, true);
       expect(left.length).assertEqual(5);
       expect(left[2] > 0).assertTrue();
       expect(left[2]).assertEqual(-right[2]);
       expect(left[1]).assertEqual(left[3]);
-      expect(curve([0, 0], 50, 0, false)[1]).assertEqual(0);
+      expect(centeredCurve([0, 0], 50, 0, false)[1]).assertEqual(0);
     });
     it('aod_footer_separator_gap_splits_evenly', 0, () => {
       expect(gapBeforeSeparator(20)).assertEqual(10);
@@ -60,52 +60,37 @@ export default function aodDisplayTest() {
         expect(Math.abs(driftOffset(t, 2.2)[1]) <= 9 * 2.2 + 1e-9).assertTrue();
       }
     });
-    it('aod_window_interpolates_between_buckets', 0, () => {
-      const points = [0.8, 0.4, 0.2, 0];
-      expect(JSON.stringify(interpolatedWindow(points, 1000, 1000))).assertEqual(JSON.stringify(points));
-      const half = interpolatedWindow(points, 1005, 1000);
-      expect(half[0]).assertEqual(0.8);
-      expect(near(half[1], 0.6)).assertTrue();
-      expect(near(half[2], 0.3)).assertTrue();
-      expect(near(half[3], 0.1)).assertTrue();
-      const full = interpolatedWindow(points, 1010, 1000);  // equals the next bucket's window
-      expect(JSON.stringify(full)).assertEqual(JSON.stringify([0.8, 0.8, 0.4, 0.2]));
-      expect(JSON.stringify(interpolatedWindow(points, 1500, 1000))).assertEqual(JSON.stringify(full));  // clamped
-      expect(JSON.stringify(interpolatedWindow(points, 900, 1000))).assertEqual(JSON.stringify(points));  // clock skew
-      expect(interpolatedWindow([], 5, 0).length).assertEqual(0);
-    });
-    it('aod_newest_bucket_time_comes_from_native_age', 0, () => {
-      expect(newestBucketAt(5000, 7000000)).assertEqual(4993);  // 7 ms old
-      expect(newestBucketAt(5000, 0)).assertEqual(5000);
-      expect(newestBucketAt(5000, undefined)).assertEqual(5000);  // no live wave
-      expect(newestBucketAt(5000, -3000000)).assertEqual(5000);  // never in the future
-      const points = [0.8, 0.4, 0.2, 0];
-      const at = newestBucketAt(1000, 5000000);  // 5 ms old = half of a 10 ms bucket
-      expect(near(interpolatedWindow(points, 1000, at)[1], 0.6)).assertTrue();
-    });
-    it('aod_waveform_b_window_ripples_and_phase_speed', 0, () => {
-      expect(WAVE_POINTS).assertEqual(120);
-      expect(WAVE_POINTS * BUCKET_MS).assertEqual(1200);
+    it('aod_matches_android_waveform_vector_and_phase', 0, () => {
+      expect(WAVE_POINTS).assertEqual(48);
+      expect(BUCKET_MS).assertEqual(10);
       const history: number[] = [];
-      for (let i = 0; i < WAVE_POINTS; i++) history.push(1);
-      const trace = curve(history, 100, 0, false);
-      expect(trace.length).assertEqual(2 * WAVE_POINTS - 1);
-      // Phase advance across half the width, in cycles; Android: 48 points, 0.34 rad per point, 15 rad/s.
-      const cycles = (age: number, step: number): number => (Math.sqrt(age * age + 16) - 4) * step / (2 * Math.PI);
-      const android = 2 * cycles(47, 0.34);
-      const here = 2 * cycles(WAVE_POINTS - 1, 0.34 * 48 / WAVE_POINTS);
-      expect(near(android, 4.68)).assertTrue();
-      expect(Math.abs(here - android) < 0.5).assertTrue();  // about 5 ripples across, like Android
-      // Zero crossings of the unmodulated carrier (taper keeps the sign): 2 per cycle.
-      let crossings = 0;
-      for (let i = 1; i < trace.length; i++) if (trace[i - 1] * trace[i] < 0) crossings++;
-      expect(Math.abs(crossings / 2 - here) <= 1).assertTrue();
-      // Phase speed 7.5 rad/s: the centre point peaks at 0, is at -1 half a period later, 0 after a full one.
-      const centre = (ms: number): number => curve(history, 100, ms, false)[WAVE_POINTS - 1];
-      expect(near(centre(0), 100)).assertTrue();
-      expect(near(centre(Math.PI / 0.0075), -100)).assertTrue();
-      expect(near(centre(2 * Math.PI / 0.0075), 100)).assertTrue();
-      expect(near(centre(Math.PI / 2 / 0.0075), 0)).assertTrue();
+      for (let age = 0; age < WAVE_POINTS; age++) history.push(((age * 11 + 7) % 19) / 18);
+      // Computed independently in Python from the Android geometry at t = 73 ms.
+      const expected = [
+        0, 0, 0.0002054, 0.0011892, 0.0030759, 0.0069074, 0.0075874, 0.0069936,
+        -0.0070576, -0.0367799, -0.0974334, -0.1518989, -0.2651842, -0.2511674, -0.3846493, -0.3878530,
+        -0.2231579, 0.0183110, 0.3452755, 0.8976581, 0, 1.8613413, 2.3781576, 2.1562306,
+        2.1514939, 1.1657354, 0.3851491, -1.0498489, -2.4252991, -4.2503541, -4.7759995, -6.2865269,
+        -4.6264294, -5.6222793, -4.5502022, -2.0611104, 0.4087923, 2.7397564, 5.9225724, 0,
+        9.4005000, 10.9251254, 9.3928559, 9.6267464, 6.5225061, 6.6164542, 5.9248430, 4.9330206,
+        5.9248430, 6.6164542, 6.5225061, 9.6267464, 9.3928559, 10.9251254, 9.4005000, 0,
+        5.9225724, 2.7397564, 0.4087923, -2.0611104, -4.5502022, -5.6222793, -4.6264294, -6.2865269,
+        -4.7759995, -4.2503541, -2.4252991, -1.0498489, 0.3851491, 1.1657354, 2.1514939, 2.1562306,
+        2.3781576, 1.8613413, 0, 0.8976581, 0.3452755, 0.0183110, -0.2231579, -0.3878530,
+        -0.3846493, -0.2511674, -0.2651842, -0.1518989, -0.0974334, -0.0367799, -0.0070576, 0.0069936,
+        0.0075874, 0.0069074, 0.0030759, 0.0011892, 0.0002054, 0, 0
+      ];
+      const left = centeredCurve(history, 12, 73000000, false);
+      const right = centeredCurve(history, 12, 73000000, true);
+      expect(left.length).assertEqual(95);
+      expected.forEach((value: number, i: number) => {
+        expect(Math.abs(left[i] - value) < 1e-4).assertTrue();
+        expect(Math.abs(right[i] + value) < 1e-4).assertTrue();
+      });
+      const center = (ns: number): number => centeredCurve([1, 0], 12, ns, false)[1];
+      expect(center(0)).assertEqual(12);
+      expect(Math.abs(center(Math.PI / 15 * 1e9) + 12) < 1e-4).assertTrue();
+      expect(Math.abs(center(2 * Math.PI / 15 * 1e9) - 12) < 1e-4).assertTrue();
     });
     // PcmWaveformTapTest.waveformLayoutKeepsGlowClearOfClockAndFooter + measuredClockFitHonorsWidthAndHeightBounds.
     it('aod_android_wave_layout_and_clock_fit_vectors', 0, () => {

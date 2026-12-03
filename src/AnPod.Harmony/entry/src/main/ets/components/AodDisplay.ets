@@ -1,14 +1,14 @@
 import { AodSettings } from '../model/AodSettings';
 import {
-  aodScale, baseClockSize, ClockFace, clockFace, clockLayout, curve, driftOffset, EDGE_FADE_FRACTION, fitMetricsFont,
-  gapBeforeSeparator, GLOW_STROKE_WIDTH, interpolatedWindow, STROKE_WIDTH, waveStrokeScale
+  aodScale, baseClockSize, ClockFace, clockFace, clockLayout, centeredCurve, driftOffset, EDGE_FADE_FRACTION, fitMetricsFont,
+  gapBeforeSeparator, GLOW_STROKE_WIDTH, STROKE_WIDTH, waveStrokeScale
 } from '../model/AodGeometry';
 
 // Written in place by the AOD page every frame; only the waveform canvas reads it, so no page rebuild.
 export class AodWave {
   left: number[] = [];
   right: number[] = [];
-  newestAt: number = 0;  // uptime ms at which the newest bucket was published (native age, see newestBucketAt)
+  silent: boolean = false;
 }
 
 interface View {
@@ -45,7 +45,7 @@ export struct AodDisplay {
   @Prop @Watch('drawText') status: string = '';
   @Prop @Watch('drawText') metrics: string[] = [];
   @Prop @Watch('drawText') driftSeconds: number = 0;
-  @Prop @Watch('drawWave') frameMs: number = 0;
+  @Prop @Watch('drawWave') sampledAtNanos: number = 0;
   @Prop previewWidth: number = 0;  // > 0: settings preview of a previewWidth x previewHeight screen
   @Prop previewHeight: number = 0;
   wave: AodWave = new AodWave();
@@ -246,7 +246,9 @@ export struct AodDisplay {
     const left = this.gradient(c, f.width, '#67E8F9');
     const right = this.gradient(c, f.width, '#22D3EE');
     const silent = (s: number[]) => s.every((x: number) => x === 0);
-    if (f.amplitude <= 0 || this.wave.left.length < 2 || (silent(this.wave.left) && silent(this.wave.right))) {
+    c.lineCap = 'butt';
+    c.lineJoin = 'round';
+    if (this.wave.silent || f.amplitude <= 0 || this.wave.left.length < 2 || (silent(this.wave.left) && silent(this.wave.right))) {
       c.lineWidth = 2 * f.stroke;
       for (const style of [left, right]) {
         c.strokeStyle = style;
@@ -256,8 +258,8 @@ export struct AodDisplay {
         c.stroke();
       }
     } else {
-      const traces = [curve(interpolatedWindow(this.wave.left, this.frameMs, this.wave.newestAt), f.amplitude, this.frameMs, false),
-        curve(interpolatedWindow(this.wave.right, this.frameMs, this.wave.newestAt), f.amplitude, this.frameMs, true)];
+      const traces = [centeredCurve(this.wave.left, f.amplitude, this.sampledAtNanos, false),
+        centeredCurve(this.wave.right, f.amplitude, this.sampledAtNanos, true)];
       const styles = [left, right];
       c.globalAlpha = 0.15;
       c.lineWidth = GLOW_STROKE_WIDTH * f.stroke;

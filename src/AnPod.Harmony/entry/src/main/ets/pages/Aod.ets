@@ -6,7 +6,7 @@ import { displaySync } from '@kit.ArkGraphics2D';
 import anpod from 'libanpod_core.so';
 import { AodDisplay, AodWave } from '../components/AodDisplay';
 import { AodSettings, aodMetrics, loadAodSettings } from '../model/AodSettings';
-import { AodGap, aodScale, newestBucketAt, VolumeDrag } from '../model/AodGeometry';
+import { AodGap, aodScale, VolumeDrag } from '../model/AodGeometry';
 import { aodProtocol, aodStatus, KEY_STATE } from '../model/ReceiverSession';
 
 let windowChanges: Promise<void> = Promise.resolve();
@@ -24,7 +24,7 @@ struct Aod {
   @StorageProp('transportPage') transport: string = 'wired';
   @State settings: AodSettings = new AodSettings();
   @State clock: string = '';
-  @State frameMs: number = 0;
+  @State sampledAtNanos: number = 0;
   @State driftSeconds: number = 0;
   @State status: string = '';
   @State metrics: string[] = [];
@@ -138,7 +138,7 @@ struct Aod {
       this.getUIContext().getRouter().back();
       return;
     }
-    this.wave.newestAt = newestBucketAt(now, snapshot.newestAgeNanos);
+    this.wave.silent = snapshot.silent;
     this.wave.left = snapshot.left;
     this.wave.right = snapshot.right;
     if (now >= this.nextDetails) {
@@ -151,7 +151,7 @@ struct Aod {
       this.driftSeconds = Math.floor(now / 1000);  // Android drifts in 1 s steps
       this.nextDetails = now + 250;
     }
-    this.frameMs = now;
+    this.sampledAtNanos = snapshot.sampledAtNanos;
   }
 
   private onVolumeTouch(event: TouchEvent, height: number): void {
@@ -190,7 +190,7 @@ struct Aod {
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
       AodDisplay({ settings: this.settings, clock: this.clock, status: this.status, metrics: this.metrics,
-        driftSeconds: this.driftSeconds, frameMs: this.frameMs, wave: this.wave })
+        driftSeconds: this.driftSeconds, sampledAtNanos: this.sampledAtNanos, wave: this.wave })
       AVVolumePanel({ volumeLevel: this.volumeLevel }).width(1).height(1)
       Column() {
         Column().width('100%').layoutWeight(1)

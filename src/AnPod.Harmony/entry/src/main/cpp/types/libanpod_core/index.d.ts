@@ -14,6 +14,8 @@ export function selfTest(): string[];
 export function selfTestLoopback(port: number): string[];  // for Task 9
 export function startWireless(hostIdHex: string, onEvent: (e: CoreEvent) => void): void;
 export interface AodSnapshot {
+  sampledAtNanos: number;
+  silent: boolean;
   left: number[];
   right: number[];
   receiving: boolean;

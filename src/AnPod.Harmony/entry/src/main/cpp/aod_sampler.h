@@ -11,12 +11,14 @@
 
 namespace anpod {
 
-// Spec section 17 (waveform B): 120 points x 10 ms = 1.2 s; Android PcmWaveformTap buckets are also 10 ms.
-inline constexpr size_t kAodPoints = 120;
+inline constexpr size_t kAodPoints = 48;
 inline constexpr int64_t kAodBucketNanos = 10000000;
+inline constexpr int64_t kAodSilenceNanos = 400000000;
 
 struct AodSnapshot {
     std::array<float, kAodPoints> left{}, right{};
+    int64_t sampledAtNanos = 0;
+    bool silent = true;
     bool receiving = false;
     std::optional<bool> fast;
     std::optional<double> bitsPerSecond, bufferMs, lossPercent;
@@ -30,15 +32,16 @@ class AodSampler {
 public:
     void audio(uint64_t start, std::span<const float> pcm, unsigned channels, bool accepted, int64_t now) {
         size_t frames = pcm.size() / channels;
-        lastAudio_ = now;
+        const auto last = lastAudio_.exchange(now);
         tail_ = std::max(tail_, start + frames);
         if (accepted) cover(start, start + frames);
-        if (bucket_ < 0 || now - bucket_ > 400000000) {
+        if (bucket_ < 0 || now - last > kAodSilenceNanos) {
             peaks_ = {};
             leftPeak_ = rightPeak_ = 0;
             bucket_ = now;
         }
-        for (size_t i = 0; i < frames; i += std::max<size_t>(1, (frames + 127) / 128)) {
+        const size_t stride = std::max<size_t>(1, frames / 128);
+        for (size_t i = 0; i < frames; i += stride) {
             leftPeak_ = std::max(leftPeak_, std::abs(pcm[i * channels]));
             rightPeak_ = std::max(rightPeak_, std::abs(pcm[i * channels + (channels > 1)]));
         }
@@ -76,9 +79,11 @@ public:
         AodSnapshot out;
         auto last = lastAudio_.load();
         out.receiving = last >= 0 && now - last <= 2000000000;
-        if (last >= 0 && now - last <= 400000000) {
+        out.sampledAtNanos = now;
+        out.silent = last < 0 || now - last > kAodSilenceNanos;
+        if (!out.silent) {
             std::lock_guard lock(waveMutex_);
-            if (now - publishedAt_ <= 400000000) {
+            if (publishedAt_ >= 0 && now - publishedAt_ <= kAodSilenceNanos) {
                 out.left = published_[0];
                 out.right = published_[1];
                 out.newestAgeNanos = now - publishedAt_;

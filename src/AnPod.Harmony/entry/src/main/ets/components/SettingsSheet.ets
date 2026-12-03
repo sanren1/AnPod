@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { AodDisplay, AodWave } from './AodDisplay';
 import { AodSettings, aodMetrics, aodStore, loadAodSettings, MAX_METRICS, metricCount } from '../model/AodSettings';
+import { WAVE_POINTS } from '../model/AodGeometry';
 import { floatingSheet } from '../model/SheetLayout';
 import anpod from 'libanpod_core.so';
 
@@ -28,7 +29,7 @@ export struct SettingsSheet {
 
   aboutToAppear(): void {
     this.settings = loadAodSettings(this.getUIContext().getHostContext() as common.Context);
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < WAVE_POINTS; i++) {
       this.previewWave.left.push(0.22 + 0.65 * Math.pow(Math.sin(i * 0.23), 2));
     }
     this.previewWave.right = this.previewWave.left;
