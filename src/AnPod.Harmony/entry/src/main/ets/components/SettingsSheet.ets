@@ -3,7 +3,7 @@ import { display } from '@kit.ArkUI';
 import { AodDisplay, AodWave } from './AodDisplay';
 import { AodSettings, aodMetrics, aodStore, loadAodSettings, MAX_METRICS, metricCount } from '../model/AodSettings';
 import { WAVE_POINTS } from '../model/AodGeometry';
-import { floatingSheet } from '../model/SheetLayout';
+import { SHEET_BACKGROUND } from '../model/SheetLayout';
 import anpod from 'libanpod_core.so';
 
 const CARD_RADIUS = 20;
@@ -12,16 +12,16 @@ const FONT_NAMES: ResourceStr[] = ['Rubik', $r('app.string.aod_sans'), $r('app.s
   $r('app.string.aod_mono'), $r('app.string.aod_font_system')];
 const FONT_VALUES: number[] = [0, 1, 2, 3, 4];
 
-// Content of the settings sheet; display settings and paired PCs open as sheets of their own.
+export enum SettingsPage { Root, Aod, Paired }
 @Component
 export struct SettingsSheet {
-  @Prop windowWidth: number = 0;
+  @Link page: SettingsPage;
+  close: () => void = () => {};
+  hostState: (id: string) => ResourceStr = () => '';
   openAod: () => void = () => {};
   @State hostIds: string[] = [];
   @State unavailable: boolean = false;
   @State settings: AodSettings = new AodSettings();
-  @State optionsOpen: boolean = false;
-  @State pcsOpen: boolean = false;
   private readonly previewWave: AodWave = new AodWave();
   // Android previews the real screen in landscape: long side x short side.
   private previewWidth: number = 800;
@@ -88,7 +88,7 @@ export struct SettingsSheet {
       })
   }
 
-  // A row that opens a sheet, styled like a system settings entry.
+  // A row that opens a page inside the settings sheet.
   @Builder
   entryRow(label: Resource, open: () => void) {
     Row() {
@@ -175,8 +175,8 @@ export struct SettingsSheet {
           .buttonStyle(ButtonStyleMode.NORMAL)
           .width('100%')
           .height(48)
-          .onClick(() => { this.optionsOpen = false; })
-      }.width('100%').padding({ left: 24, right: 24, top: 8, bottom: 16 })
+          .onClick(() => { this.page = SettingsPage.Root; })
+      }.width('100%').padding({ left: 24, right: 24, top: 8, bottom: 16 }).backgroundColor(SHEET_BACKGROUND)
     }.width('100%').height('100%')
   }
 
@@ -210,9 +210,13 @@ export struct SettingsSheet {
             ForEach(this.hostIds, (hostId: string) => {
               Row() {
                 Text($r('app.string.pc_label', hostId.slice(0, 4)))
-                  .fontSize(18)
+                  .fontSize(16)
+                  .layoutWeight(1)
                   .fontColor($r('sys.color.ohos_id_color_text_primary'))
-                Blank()
+                Text(this.hostState(hostId))
+                  .fontSize(14)
+                  .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+                  .margin({ right: 8 })
                 Button($r('app.string.forget'))
                   .buttonStyle(ButtonStyleMode.NORMAL)
                   .fontColor($r('app.color.status_error'))
@@ -231,8 +235,8 @@ export struct SettingsSheet {
     }.width('100%').scrollBar(BarState.Off)
   }
 
-  // Scrolls in short windows (landscape phone, split screen); fits its content otherwise.
-  build() {
+  @Builder
+  rootPage() {
     Scroll() {
       Column({ space: 12 }) {
         Column() {
@@ -245,16 +249,8 @@ export struct SettingsSheet {
         }
         .borderRadius(CARD_RADIUS)
         .backgroundColor($r('sys.color.comp_background_list_card'))
-        Column() {
-          this.entryRow($r('app.string.aod_options'), () => { this.optionsOpen = true; })
-        }
-        .bindSheet($$this.optionsOpen, this.options(),
-          floatingSheet($r('app.string.aod_options'), this.windowWidth, SheetSize.LARGE))
-        Column() {
-          this.entryRow($r('app.string.paired_pcs'), () => { this.load(); this.pcsOpen = true; })
-        }
-        .bindSheet($$this.pcsOpen, this.pairedPcs(),
-          floatingSheet($r('app.string.paired_pcs'), this.windowWidth, SheetSize.FIT_CONTENT))
+        this.entryRow($r('app.string.aod_options'), () => { this.page = SettingsPage.Aod; })
+        this.entryRow($r('app.string.paired_pcs'), () => { this.load(); this.page = SettingsPage.Paired; })
         Button($r('app.string.aod_open')).width('100%').height(48).margin({ top: 4 })
           .onClick(() => this.openAod())
       }
@@ -263,5 +259,39 @@ export struct SettingsSheet {
     }
     .width('100%')
     .scrollBar(BarState.Off)
+  }
+
+  build() {
+    Column() {
+      Row({ space: 8 }) {
+        if (this.page !== SettingsPage.Root) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.chevron_backward'))
+              .fontSize(20).fontColor([$r('sys.color.ohos_id_color_text_primary')])
+          }
+          .width(48).height(48).buttonStyle(ButtonStyleMode.NORMAL)
+          .accessibilityText($r('app.string.settings_back'))
+          .onClick(() => { this.page = SettingsPage.Root; })
+        }
+        Text(this.page === SettingsPage.Root ? $r('app.string.settings') :
+          this.page === SettingsPage.Aod ? $r('app.string.aod_options') : $r('app.string.paired_pcs'))
+          .fontSize(20).fontWeight(FontWeight.Bold).layoutWeight(1)
+          .fontColor($r('sys.color.ohos_id_color_text_primary'))
+        Button('×', { type: ButtonType.Circle })
+          .width(48).height(48).fontSize(24).buttonStyle(ButtonStyleMode.NORMAL)
+          .accessibilityText($r('app.string.settings_close'))
+          .onClick(() => this.close())
+      }
+      .width('100%').height(64).padding({ left: 16, right: 16 })
+      if (this.page === SettingsPage.Aod) {
+        Column() { this.options() }.width('100%').layoutWeight(1)
+      } else if (this.page === SettingsPage.Paired) {
+        this.pairedPcs()
+      } else {
+        this.rootPage()
+      }
+    }
+    .width('100%')
+    .backgroundColor(SHEET_BACKGROUND)
   }
 }

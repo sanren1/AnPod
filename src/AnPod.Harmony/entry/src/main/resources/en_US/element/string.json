@@ -1,5 +1,7 @@
 {
   "string": [
+    { "name": "settings_back", "value": "Back" },
+    { "name": "settings_close", "value": "Close" },
     {
       "name": "module_desc",
       "value": "AnPod receiver"

@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { SettingsSheet } from '../components/SettingsSheet';
+import { SettingsPage, SettingsSheet } from '../components/SettingsSheet';
 import { aodStore } from '../model/AodSettings';
 import { BAR_SURFACE, CARD_SURFACE } from '../model/Material';
 import { floatingSheet, isWideWindow } from '../model/SheetLayout';
@@ -67,6 +67,7 @@ struct Index {
   @StorageProp('safeLeft') safeLeft: number = 0;
   @StorageProp('safeRight') safeRight: number = 0;
   @State settingsOpen: boolean = false;
+  @State settingsPage: SettingsPage = SettingsPage.Root;
   @StorageProp('aodForeground') @Watch('maybeEnterAod') foreground: boolean = false;
   private pageVisible: boolean = false;
   private dialogOpen: boolean = false;
@@ -194,7 +195,7 @@ struct Index {
   // Real state of one paired PC: only the session's own peer is ever connecting, reconnecting or connected.
   hostState(id: string): ResourceStr {
     if (id !== this.activeHost) {
-      return this.live() ? '' : $r('app.string.pc_paired');
+      return $r('app.string.pc_paired');
     }
     switch (this.coreState) {
       case 'searching':
@@ -321,7 +322,8 @@ struct Index {
 
   @Builder
   settings() {
-    SettingsSheet({ windowWidth: this.windowWidth, openAod: () => this.openAod() })
+    SettingsSheet({ page: $settingsPage, openAod: () => this.openAod(), close: () => { this.settingsOpen = false; },
+      hostState: (id: string) => this.hostState(id) })
   }
 
   build() {
@@ -351,11 +353,18 @@ struct Index {
         .accessibilityText($r('app.string.settings'))
         .onClick(() => { this.settingsOpen = true; })
         .bindSheet($$this.settingsOpen, this.settings(),
-          floatingSheet($r('app.string.settings'), this.windowWidth, SheetSize.FIT_CONTENT, () => {
-            // What onPageShow did when settings were a page: fresh bindings, and auto AOD if just enabled.
-            this.reloadBindings();
-            this.maybeEnterAod();
-          }))
+          floatingSheet(this.windowWidth, this.settingsPage === SettingsPage.Aod ? SheetSize.LARGE : SheetSize.FIT_CONTENT,
+            () => {
+              this.settingsPage = SettingsPage.Root;
+              this.reloadBindings();
+              this.maybeEnterAod();
+            }, (action: DismissSheetAction) => {
+              if (action.reason === DismissReason.PRESS_BACK && this.settingsPage !== SettingsPage.Root) {
+                this.settingsPage = SettingsPage.Root;
+              } else {
+                action.dismiss();
+              }
+            }))
       }
       .width('100%')
       .height(56)

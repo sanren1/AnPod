@@ -1,5 +1,7 @@
 {
   "string": [
+    { "name": "settings_back", "value": "返回" },
+    { "name": "settings_close", "value": "关闭" },
     {
       "name": "module_desc",
       "value": "AnPod 接收端"
