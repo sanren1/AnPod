@@ -5,6 +5,7 @@ import materialTest from './Material.test';
 import hdcLoopbackTest from './HdcLoopback.test';
 import entryParamsTest from './EntryParams.test';
 import sheetLayoutTest from './SheetLayout.test';
+import receiverSessionTest from './ReceiverSession.test';
 import stringsParityTest from './StringsParity.test';
 
 export default function testsuite() {
@@ -16,4 +17,5 @@ export default function testsuite() {
   stringsParityTest();
   sheetLayoutTest();
   materialTest();
+  receiverSessionTest();
 }

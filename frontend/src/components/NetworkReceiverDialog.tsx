@@ -3,7 +3,7 @@ import { LoaderCircle, Search } from "lucide-react";
 import { createDialogOfferListener } from "../dialogOfferListener";
 import { strings } from "../strings";
 import type { Device, Snapshot, PrivateIpv4Interface, ReceiverIpv4Interface, ReceiverStatus, NetworkCandidate, ReceiverPackageCandidate, BindingResetPreview, BindingResetResult, ReceiverUsbOperation, ReceiverUsbOperationResult, ReceiverInstallProgress, HostDiscoverySnapshot, NetworkStartRequest, BackgroundTrustTarget, BackgroundTrustStatus } from "../appTypes";
-import { invokeApp, errorDetail, bindingWirelessProtocol, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
+import { invokeApp, errorDetail, bindingWirelessProtocol, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, harmonyDiscoverySummary, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
 import { Modal } from "./Modal";
 import { ErrorDetails } from "./Modal";
 import { BindingReferenceList } from "./BindingReferenceList";
@@ -691,7 +691,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const rowErrorFor = (reference: string): DeviceRowError | null => {
     if (!error || targetRef !== reference) return null;
     return ownRowMessages.includes(error) ? { summary: error, details: "" }
-      : { summary: needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted, details: errorDetail(error) };
+      : { summary: harmonyDiscoverySummary(error, harmonyBindingReferences(bindingProfiles).includes(reference)) ?? (needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted), details: errorDetail(error) };
   };
   const rowErrorShown = !!error && rowRefs.includes(targetRef);
   const deviceList = audioSessionActive ? <section className="connection-entry">

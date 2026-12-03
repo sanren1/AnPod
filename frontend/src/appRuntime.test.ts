@@ -207,6 +207,13 @@ it("never shows the internal tablet prefixes", () => {
   expect(runtime.errorDetail("RECEIVER_UPDATE_REQUIRED: x")).toBe("RECEIVER_UPDATE_REQUIRED: x");
 });
 
+it("explains a tablet that does not answer discovery, only for tablet bindings", () => {
+  const message = "No AnPod Receiver answered on the selected interface; it may be unreachable.";
+  expect(runtime.harmonyDiscoverySummary(message, true)).toBe(strings.app.harmonyNotListening);
+  expect(runtime.harmonyDiscoverySummary(message, false)).toBeNull();
+  expect(runtime.harmonyDiscoverySummary("other", true)).toBeNull();
+});
+
 it("explains a stopped tablet session whose detail carries the tablet prefix", () => {
   const detail = "LAN 音频会话已停止；本机音频已清理；HARMONY_START_REJECTED: P5-C receiver did not confirm playback start.";
   expect(runtime.noticeSummary(detail)).toBe(strings.app.harmonyStartRejected);

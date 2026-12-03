@@ -115,6 +115,9 @@ export const noticeSummary = (message: string) => needsReceiverUpdate(message) ?
   : harmonyMessage(message) ?? (message.includes("FORMAT_RATE_MISMATCH:") ? strings.app.hiresRateMismatch(windowsRateMismatchHz(message)) : strings.app.operationNotCompleted);
 // Details without the internal tablet prefix.
 export const errorDetail = (message: string) => message.replace(/HARMONY_(START_REJECTED|UNSUPPORTED):\s*/, "");
+// Discovery found nothing: a tablet only answers while its Wireless page listens.
+export const harmonyDiscoverySummary = (message: string, harmonyBinding: boolean) =>
+  harmonyBinding && message.includes("No AnPod Receiver answered") ? strings.app.harmonyNotListening : null;
 export const receiverErrorMessage = (message: string) => needsReceiverUpdate(message) ? strings.app.receiverUpdateRequired : harmonyMessage(message) ?? message;
 export const isIpv4Endpoint = (value: string) => {
   const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(value.trim());

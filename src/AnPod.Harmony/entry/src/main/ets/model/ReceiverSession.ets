@@ -34,6 +34,12 @@ export function aodProtocol(status: string, transport: string): string {
   return status === 'Not connected' ? '—' : transport === 'wired' ? 'hdc' : 'UDP';
 }
 
+// A wired (hdc) run that ends returns to the saved mode: only a wireless preference needs action, since the
+// tablet answers PC presence probes only while the wireless listener runs. Not while the app is closing.
+export function resumesWireless(state: string | undefined, wirelessPref: boolean, closing: boolean): boolean {
+  return (state === 'stopped' || state === 'failed') && wirelessPref && !closing;
+}
+
 function set(key: string, value: string | boolean): void {
   AppStorage.setOrCreate(key, value);
 }
@@ -42,6 +48,7 @@ export class ReceiverSession {
   private static prefs?: preferences.Preferences;
   private static hooks: SessionHooks;
   private static generation: number = 0;
+  private static closing = false;
 
   static initialize(context: common.UIAbilityContext, hooks: SessionHooks): void {
     ReceiverSession.hooks = hooks;
@@ -100,9 +107,27 @@ export class ReceiverSession {
     ReceiverSession.hooks.live();
     try {
       anpod.startHdcSession(params.port, params.hostId, params.launchToken,
-        (e: CoreEvent) => ReceiverSession.deliver(generation, e));
+        (e: CoreEvent) => {
+          ReceiverSession.deliver(generation, e);
+          if (generation === ReceiverSession.generation) {
+            ReceiverSession.resumeAfterWired(e);
+          }
+        });
     } catch (e) {
       ReceiverSession.failed(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  // A failed run keeps its error visible on the wireless page (restore clears it), then listening starts.
+  private static resumeAfterWired(e: CoreEvent): void {
+    const wireless = ReceiverSession.prefs?.getSync('wireless', false) === true;
+    if (e.kind !== 'state' || !resumesWireless(e.state, wireless, ReceiverSession.closing)) {
+      return;
+    }
+    const error = e.state === 'failed' ? AppStorage.get<string>(KEY_ERROR) ?? '' : '';
+    ReceiverSession.restore();
+    if (error !== '') {
+      set(KEY_ERROR, error);
     }
   }
 
@@ -132,6 +157,7 @@ export class ReceiverSession {
   // Closing the app: the ACK goes out with the PC's next command (heartbeat every second), so wait for the
   // run's end a little longer than one heartbeat before the process may go away.
   static closeApp(): void {
+    ReceiverSession.closing = true;
     anpod.stopSession(true, 1500);
   }
 
