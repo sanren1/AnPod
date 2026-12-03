@@ -9,7 +9,7 @@ const DRIFT_Y = 9;
 export const BUCKET_MS = 10;
 export const WAVE_POINTS = 48;
 // Section 17: stroke = level scale x sqrt(k); level 3 = 1, stored levels 1..9 unchanged.
-const WAVE_LEVEL_SCALES = [0.3, 0.6, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5];
+export const WAVE_LEVEL_SCALES = [0.3, 0.6, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5];
 const AMPLITUDE_FILL = 0.60;
 const CARRIER_STEP_RADIANS = 0.34;
 const PHASE_PERIOD_NANOS = 2 * Math.PI / 15 * 1e9;
@@ -182,7 +182,7 @@ export class VolumeDrag {
 }
 
 // Android AodDisplaySettings clock weights, one per level 1..9.
-const CLOCK_WEIGHTS = [300, 400, 450, 500, 550, 600, 700, 775, 850];
+export const CLOCK_WEIGHTS = [300, 400, 450, 500, 550, 600, 700, 775, 850];
 // Values 1..3 keep Android's meaning on system families (fontconfig on API 26); 4 is the system font itself.
 const SYSTEM_FAMILIES = ['', 'Noto Sans', 'serif', 'monospace', 'HarmonyOS Sans'];
 

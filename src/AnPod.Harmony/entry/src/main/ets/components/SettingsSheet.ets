@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { AodDisplay, AodWave } from './AodDisplay';
 import { AodSettings, aodMetrics, aodStore, loadAodSettings, MAX_METRICS, metricCount } from '../model/AodSettings';
-import { WAVE_POINTS } from '../model/AodGeometry';
+import { CLOCK_WEIGHTS, WAVE_LEVEL_SCALES, WAVE_POINTS } from '../model/AodGeometry';
 import { SHEET_BACKGROUND } from '../model/SheetLayout';
 import anpod from 'libanpod_core.so';
 
@@ -77,18 +77,18 @@ export struct SettingsSheet {
   }
 
   @Builder
-  sliderRow(label: Resource, value: () => number, min: number, max: number, suffix: string,
+  sliderRow(label: Resource, value: () => number, min: number, max: number, format: (value: number) => string,
     changed: (value: number) => void) {
     if (this.wide) {
       Row({ space: 8 }) {
         Text(label).fontSize(14)
         this.slider(label, value, min, max, changed)
-        Text(value().toString() + suffix).fontSize(14)
+        Text(format(value())).fontSize(14).width(56).textAlign(TextAlign.End)
       }.width('100%').height(44)
     } else {
       Row() {
         Text(label).layoutWeight(1)
-        Text(value().toString() + suffix)
+        Text(format(value()))
       }.width('100%')
       this.slider(label, value, min, max, changed)
     }
@@ -166,12 +166,12 @@ export struct SettingsSheet {
   controls() {
     Scroll() {
       Column({ space: this.wide ? 4 : 12 }) {
-        this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, '%',
+        this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, (v: number) => `${v}%`,
           (v: number) => { this.settings.clockScale = v; })
         if (!this.wide) this.fontList()
-        this.sliderRow($r('app.string.aod_clock_weight'), () => this.settings.clockWeightLevel, 1, 9, '',
+        this.sliderRow($r('app.string.aod_clock_weight'), () => this.settings.clockWeightLevel, 1, 9, (v: number) => `${CLOCK_WEIGHTS[v - 1]}`,
           (v: number) => { this.settings.clockWeightLevel = v; })
-        this.sliderRow($r('app.string.aod_wave_weight'), () => this.settings.waveformWeightLevel, 1, 9, '',
+        this.sliderRow($r('app.string.aod_wave_weight'), () => this.settings.waveformWeightLevel, 1, 9, (v: number) => `${WAVE_LEVEL_SCALES[v - 1].toFixed(2)}×`,
           (v: number) => { this.settings.waveformWeightLevel = v; })
         if (this.wide) this.fontList()
         Text(metricCount(this.settings) + '/' + MAX_METRICS).fontSize(14)
