@@ -179,6 +179,8 @@ class AodActivity : ComponentActivity() {
                                 || current.receivedAudioRecently)) {
                             sawSession = true
                             disconnectedAt = 0L
+                        } else if (shouldExitAodImmediately(current, sawSession)) {
+                            finish()
                         } else if (sawSession) {
                             if (disconnectedAt == 0L) disconnectedAt = SystemClock.elapsedRealtime()
                             if (SystemClock.elapsedRealtime() - disconnectedAt > SESSION_GAP_EXIT_MS) finish()
@@ -393,7 +395,7 @@ private fun AodVisualLayout(
                 enabled = exitVisible,
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 10.dp)
                     .graphicsLayer { alpha = exitAlpha }
-            ) { Text("Close", color = Color(0x55FFFFFF), fontSize = 13.sp) }
+            ) { Text(stringResource(R.string.aod_close), color = Color(0x55FFFFFF), fontSize = 13.sp) }
         }
     }
 }
@@ -571,6 +573,15 @@ private fun AodSettingSwitch(label: Int, checked: Boolean, onCheckedChange: (Boo
 /** Fraction of the gesture-area height that spans the full media-volume range. */
 private const val VOLUME_GESTURE_TRAVEL = 0.60f
 
+/** Vertical dead-zone before volume dragging engages so picking up the phone does not blast audio. */
+internal const val VOLUME_GESTURE_TOUCH_SLOP_DP = 10f
+
+internal fun shouldExitAodImmediately(telemetry: AodTelemetrySnapshot?, sawSession: Boolean): Boolean =
+    sawSession && telemetry != null
+        && telemetry.status == AodTelemetrySnapshot.DisplayStatus.DISCONNECTED
+        && !telemetry.receivedAudioRecently
+        && telemetry.sessionEndedExplicitly
+
 /** Left channel (upper trace) and right channel (lower trace) keep the existing two-tone palette. */
 private val LEFT_CHANNEL_COLOR = Color(0xFF67E8F9)
 private val RIGHT_CHANNEL_COLOR = Color(0xFF22D3EE)
@@ -579,7 +590,8 @@ private val RIGHT_CHANNEL_COLOR = Color(0xFF22D3EE)
 private fun VolumeGestureArea(modifier: Modifier) {
     val context = LocalContext.current
     val audioManager = remember(context) { context.getSystemService(AudioManager::class.java) }
-    Box(modifier.pointerInput(audioManager) {
+    val touchSlopPx = with(LocalDensity.current) { VOLUME_GESTURE_TOUCH_SLOP_DP.dp.toPx() }
+    Box(modifier.pointerInput(audioManager, touchSlopPx) {
         coroutineScope {
             val targets = AodVolumeTargetQueue()
             launch(Dispatchers.IO) {
@@ -591,32 +603,38 @@ private fun VolumeGestureArea(modifier: Modifier) {
                     targets.cancel()
                     android.util.Log.w("AnPodAod", "Media volume adjustment denied", error)
                     withContext(Dispatchers.Main.immediate) {
-                        Toast.makeText(context, "Android does not allow volume changes here. Use the volume buttons.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, R.string.aod_volume_change_denied, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
             try {
-                // No touch-slop wait: the first moved pixel already adjusts this dedicated area.
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    if (audioManager.isVolumeFixed) {
-                        Toast.makeText(context, "This device's media volume is fixed by the system.", Toast.LENGTH_SHORT).show()
-                        return@awaitEachGesture
-                    }
                     val minimum = if (Build.VERSION.SDK_INT >= 28)
                         audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC) else 0
                     val drag = AodVolumeDrag(
                         targets.startingVolume { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }, minimum,
                         audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC),
-                        size.height * VOLUME_GESTURE_TRAVEL
+                        size.height * VOLUME_GESTURE_TRAVEL,
+                        touchSlopPx
                     )
+                    var fixedToastShown = false
                     while (true) {
                         val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
                         if (!change.pressed) break
                         val delta = change.positionChange().y
                         if (delta == 0f) continue
+                        val target = drag.move(delta)
+                        if (!drag.isEngaged) continue
                         change.consume()
-                        val target = drag.move(delta) ?: continue
+                        if (audioManager.isVolumeFixed) {
+                            if (!fixedToastShown) {
+                                fixedToastShown = true
+                                Toast.makeText(context, R.string.aod_volume_fixed, Toast.LENGTH_SHORT).show()
+                            }
+                            break
+                        }
+                        if (target == null) continue
                         if (!targets.offer(target)) break
                     }
                 }
@@ -668,18 +686,36 @@ internal suspend fun consumeAodVolumeTargets(targets: AodVolumeTargetQueue, writ
     }
 }
 
-/** Retains sub-step movement and discards overscroll at the phone's volume limits. */
+/** Retains sub-step movement, enforces an optional touch slop, and discards overscroll at the phone's volume limits. */
 internal class AodVolumeDrag(
     initial: Int,
     private val minimum: Int,
     private val maximum: Int,
-    private val heightPixels: Float
+    private val heightPixels: Float,
+    private val touchSlopPixels: Float = 0f
 ) {
     private var level = initial.toFloat()
     private var requested = initial
+    private var pendingSlop = 0f
+    private var engaged = touchSlopPixels <= 0f
+
+    val isEngaged: Boolean get() = engaged
 
     fun move(deltaY: Float): Int? {
-        level = (level - deltaY / heightPixels * (maximum - minimum)).coerceIn(minimum.toFloat(), maximum.toFloat())
+        if (heightPixels <= 0f) return null
+        val effectiveDeltaY = if (!engaged) {
+            pendingSlop += deltaY
+            if (kotlin.math.abs(pendingSlop) < touchSlopPixels) return null
+            engaged = true
+            val sign = if (pendingSlop >= 0f) 1f else -1f
+            val overshoot = pendingSlop - sign * touchSlopPixels
+            pendingSlop = 0f
+            overshoot
+        } else {
+            deltaY
+        }
+        if (effectiveDeltaY == 0f) return null
+        level = (level - effectiveDeltaY / heightPixels * (maximum - minimum)).coerceIn(minimum.toFloat(), maximum.toFloat())
         val target = level.roundToInt()
         if (target == requested) return null
         requested = target
@@ -747,13 +783,13 @@ private fun DrawScope.smoothWaveformPath(offsets: FloatArray, centerY: Float): P
 @Composable
 private fun MetricsRow(telemetry: AodTelemetrySnapshot?, settings: AodDisplaySettings, modifier: Modifier) {
     val items = buildList {
-        if (settings.showProtocol) add("Protocol ${protocolLabel(telemetry)}")
-        if (settings.showReceiveRate) add("Recv ${rateLabel(telemetry?.recvAudioPayloadBps)}")
-        if (settings.showBuffer) add("Buffer ${latencyLabel(telemetry?.receiverBufferMs)}")
-        if (settings.showLoss) add("Loss ${lossLabel(telemetry?.lossPercent)}")
-        if (settings.showAudioFormat) add("Format ${audioFormatLabel(telemetry)}")
-        if (settings.showUnderruns) add("Underruns ${countLabel(telemetry?.underrunCount)}")
-        if (settings.showOutputEngine) add("Output ${outputEngineLabel(telemetry)}")
+        if (settings.showProtocol) add(stringResource(R.string.aod_metric_protocol_value, protocolLabel(telemetry)))
+        if (settings.showReceiveRate) add(stringResource(R.string.aod_metric_receive_rate_value, rateLabel(telemetry?.recvAudioPayloadBps)))
+        if (settings.showBuffer) add(stringResource(R.string.aod_metric_buffer_value, latencyLabel(telemetry?.receiverBufferMs)))
+        if (settings.showLoss) add(stringResource(R.string.aod_metric_loss_value, lossLabel(telemetry?.lossPercent)))
+        if (settings.showAudioFormat) add(stringResource(R.string.aod_metric_audio_format_value, audioFormatLabel(telemetry)))
+        if (settings.showUnderruns) add(stringResource(R.string.aod_metric_underruns_value, countLabel(telemetry?.underrunCount)))
+        if (settings.showOutputEngine) add(stringResource(R.string.aod_metric_output_engine_value, outputEngineLabel(telemetry)))
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -819,12 +855,15 @@ private fun StatusDot(telemetry: AodTelemetrySnapshot?) {
     Box(Modifier.size(8.dp).background(color, CircleShape))
 }
 
-private fun statusLabel(telemetry: AodTelemetrySnapshot?): String = when (telemetry?.status) {
-    AodTelemetrySnapshot.DisplayStatus.RECEIVING -> "Receiving"
-    AodTelemetrySnapshot.DisplayStatus.CONNECTED -> "Connected"
-    AodTelemetrySnapshot.DisplayStatus.RECONNECTING -> "Reconnecting"
-    else -> "Not connected"
-}
+@Composable
+private fun statusLabel(telemetry: AodTelemetrySnapshot?): String = stringResource(
+    when (telemetry?.status) {
+        AodTelemetrySnapshot.DisplayStatus.RECEIVING -> R.string.aod_receiving
+        AodTelemetrySnapshot.DisplayStatus.CONNECTED -> R.string.aod_connected
+        AodTelemetrySnapshot.DisplayStatus.RECONNECTING -> R.string.aod_reconnecting
+        else -> R.string.aod_disconnected
+    }
+)
 
 private fun protocolLabel(telemetry: AodTelemetrySnapshot?): String = when (telemetry?.transport) {
     AodTelemetrySnapshot.Transport.USB_DIRECT -> "USB Direct"

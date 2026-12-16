@@ -285,6 +285,7 @@ final class AoaReceiverCoordinator implements AutoCloseable {
     }
 
     boolean restartRequested() { return restartRequested; }
+    boolean isExplicitHostStop() { return (hostStopped || hostStopRequested) && !restartRequested; }
     boolean isAdbStream() { return transport.isAdbStream(); }
     TransportTag transportTag() { return transport; }
 

@@ -1,5 +1,6 @@
 #include "ohaudio_output.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <hilog/log.h>
@@ -14,6 +15,7 @@ namespace {
 // FloatPcmFrameQueue start 40 / 20 ms (also the re-prime target after an underrun) and queue max 150 / 60 ms
 // plus the output budget 50 / 15 ms (Pcm16FrameStream.*_AUDIO_TRACK_BUFFER_MS) as the ring capacity.
 constexpr uint32_t kStartMs[2] = {40, 20};
+constexpr uint32_t kReprimeMs = 10;
 constexpr uint32_t kCapacityMs[2] = {200, 75};
 constexpr int64_t kAdvancingWindowNanos = 200'000'000;
 
@@ -79,18 +81,9 @@ bool OhAudioOutput::startMixedRenderer() {
     return result == AUDIOSTREAM_SUCCESS;
 }
 
-bool OhAudioOutput::open(const AudioFormatV2& format) {
-    if (renderer_ || format.sampleFormat != 3 || format.channels == 0 || format.mode > 1) return false;
-    const int mode = format.mode;
-    if (!ring_.initialize(format.sampleRate * kCapacityMs[mode] / 1000, format.channels)) return false;
-    sampleRate_ = format.sampleRate;
-    channels_ = format.channels;
-    startThresholdFrames_ = format.sampleRate * kStartMs[mode] / 1000;
-    paused_ = interrupted_ = primed_ = closing_ = resumeFailed_ = false;
-    failure_.clear();
-    underruns_ = 0;
-    lastAdvanceNanos_ = 0;
-
+bool OhAudioOutput::openRenderer(const AudioFormatV2& format, int latencyMode) {
+    const int mode = latencyMode == AUDIOSTREAM_LATENCY_MODE_FAST ? 1 : 0;
+    closing_ = false;
     OH_AudioStreamBuilder* builder = nullptr;
     int result = OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER);
     if (result != AUDIOSTREAM_SUCCESS) {
@@ -106,8 +99,7 @@ bool OhAudioOutput::open(const AudioFormatV2& format) {
             AUDIOSTREAM_SUCCESS &&
         (result = OH_AudioStreamBuilder_SetRendererInfo(builder, AUDIOSTREAM_USAGE_MUSIC)) == AUDIOSTREAM_SUCCESS &&
         (result = OH_AudioStreamBuilder_SetLatencyMode(
-             builder, mode == 1 ? AUDIOSTREAM_LATENCY_MODE_FAST : AUDIOSTREAM_LATENCY_MODE_NORMAL)) ==
-            AUDIOSTREAM_SUCCESS &&
+             builder, static_cast<OH_AudioStream_LatencyMode>(latencyMode))) == AUDIOSTREAM_SUCCESS &&
         (result = OH_AudioStreamBuilder_SetRendererWriteDataCallback(builder, onWrite, this)) ==
             AUDIOSTREAM_SUCCESS &&
         (result = OH_AudioStreamBuilder_SetRendererInterruptCallback(builder, onInterrupt, this)) ==
@@ -144,14 +136,40 @@ bool OhAudioOutput::open(const AudioFormatV2& format) {
     fast_.reset();
     if (OH_AudioRenderer_GetFastStatus(renderer_, &status) == AUDIOSTREAM_SUCCESS)
         fast_ = status == AUDIOSTREAM_FASTSTATUS_FAST;
-    // LowLatency is the FAST path or nothing: never continue on the normal path in its name (ruling R10).
-    if (mode == 1 && !fast_.value_or(false)) {
-        logFailure("fast path", static_cast<int>(status), format.sampleRate, mode);
-        close();
-        failure_ = "low latency unsupported";
-        return false;
-    }
     return true;
+}
+
+bool OhAudioOutput::open(const AudioFormatV2& format) {
+    if (renderer_ || (format.sampleFormat != 1 && format.sampleFormat != 3) || format.channels == 0 || format.mode > 1)
+        return false;
+    const int mode = format.mode;
+    if (!ring_.initialize(format.sampleRate * kCapacityMs[mode] / 1000, format.channels)) return false;
+    sampleRate_ = format.sampleRate;
+    channels_ = format.channels;
+    startThresholdFrames_ = format.sampleRate * kStartMs[mode] / 1000;
+    reprimeThresholdFrames_ = std::min(startThresholdFrames_, format.sampleRate * kReprimeMs / 1000);
+    fadeFrames_ = std::clamp(format.sampleRate / 750, uint32_t{64}, uint32_t{128});
+    lastSample_.assign(format.channels, 0.0f);
+    activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
+    paused_ = interrupted_ = primed_ = closing_ = resumeFailed_ = false;
+    failure_.clear();
+    underruns_ = 0;
+    lastAdvanceNanos_ = 0;
+
+    if (mode == 1) {
+        if (openRenderer(format, AUDIOSTREAM_LATENCY_MODE_FAST)) {
+            if (!fast_.value_or(false)) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0xA0D0, "AnPod",
+                             "OHAudio FAST latency not granted for %{public}u Hz F32; continuing on NORMAL latency",
+                             format.sampleRate);
+            }
+            return true;
+        }
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0xA0D0, "AnPod",
+                     "OHAudio FAST latency open failed for %{public}u Hz F32; falling back to NORMAL latency",
+                     format.sampleRate);
+    }
+    return openRenderer(format, AUDIOSTREAM_LATENCY_MODE_NORMAL);
 }
 
 bool OhAudioOutput::write(const float* interleaved, size_t frames) {
@@ -164,18 +182,55 @@ bool OhAudioOutput::write(const float* interleaved, size_t frames) {
 int32_t OhAudioOutput::render(void* data, int32_t bytes) {
     float* out = static_cast<float*>(data);
     uint32_t frames = static_cast<uint32_t>(bytes) / (channels_ * sizeof(float));
+    bool justPrimed = false;
     if (!primed_) {
-        if (ring_.pendingFrames() < startThresholdFrames_) {
+        uint32_t threshold = activePrimeThresholdFrames_.load(std::memory_order_relaxed);
+        if (ring_.pendingFrames() < threshold) {
             std::memset(data, 0, static_cast<size_t>(bytes));
             return 0;
         }
         primed_ = true;
+        justPrimed = true;
     }
     uint32_t consumed = ring_.render(out, frames, false, 1.0f);
-    if (consumed > 0) lastAdvanceNanos_ = nowNanos();
+    if (consumed > 0) {
+        lastAdvanceNanos_ = nowNanos();
+        if (justPrimed) {
+            uint32_t fadeLen = std::min(consumed, fadeFrames_);
+            for (uint32_t f = 0; f < fadeLen; ++f) {
+                float gain = static_cast<float>(f + 1) / static_cast<float>(fadeLen + 1);
+                for (uint32_t c = 0; c < channels_; ++c) {
+                    out[static_cast<size_t>(f) * channels_ + c] *= gain;
+                }
+            }
+        }
+    }
     if (consumed < frames) {
+        if (consumed > 0) {
+            uint32_t fadeLen = std::min(consumed, fadeFrames_);
+            uint32_t fadeStart = consumed - fadeLen;
+            for (uint32_t f = 0; f < fadeLen; ++f) {
+                float gain = static_cast<float>(fadeLen - f) / static_cast<float>(fadeLen + 1);
+                for (uint32_t c = 0; c < channels_; ++c) {
+                    out[static_cast<size_t>(fadeStart + f) * channels_ + c] *= gain;
+                }
+            }
+        } else if (!justPrimed && frames > 0) {
+            uint32_t fadeLen = std::min(frames, fadeFrames_);
+            for (uint32_t f = 0; f < fadeLen; ++f) {
+                float gain = static_cast<float>(fadeLen - f) / static_cast<float>(fadeLen + 1);
+                for (uint32_t c = 0; c < channels_; ++c) {
+                    out[static_cast<size_t>(f) * channels_ + c] = lastSample_[c] * gain;
+                }
+            }
+        }
+        std::fill(lastSample_.begin(), lastSample_.end(), 0.0f);
         if (!closing_ && !paused_) underruns_++;  // the drained read while stopping is not an underrun
-        primed_ = false;  // refill to the same start target before playing on
+        activePrimeThresholdFrames_.store(reprimeThresholdFrames_, std::memory_order_relaxed);
+        primed_ = false;  // re-prime briefly (~10 ms) to avoid a jarring 40 ms silence gap
+    } else if (consumed > 0) {
+        const float* last = out + static_cast<size_t>(consumed - 1) * channels_;
+        for (uint32_t c = 0; c < channels_; ++c) lastSample_[c] = last[c];
     }
     return static_cast<int32_t>(consumed);
 }
@@ -189,6 +244,7 @@ void OhAudioOutput::interrupt(int32_t forceType, int32_t hint) {
         interrupted_ = true;
         if (onInterrupt_) onInterrupt_(true);
     } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME && interrupted_) {
+        activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
         primed_ = false;
         if (!paused_ && !startMixedRenderer()) {
             resumeFailed_ = true;  // the session ends with kOutputResumeError at the next HEARTBEAT / progress query
@@ -217,6 +273,7 @@ void OhAudioOutput::pause() {
 }
 
 bool OhAudioOutput::resume() {
+    activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
     primed_ = false;
     if (!renderer_ || (!interrupted_ && !startMixedRenderer())) return false;
     paused_ = false;

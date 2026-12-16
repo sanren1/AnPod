@@ -177,6 +177,7 @@ public final class ReceiverService extends Service {
     final ReceiverUiState uiState = new ReceiverUiState(this);
     volatile boolean backgroundStandbyEnabled;
     private volatile boolean receiveIntentEnabled;
+    private volatile boolean explicitSessionStop;
     BackgroundStartAuthorization backgroundAuthorization;
 
 
@@ -208,6 +209,7 @@ public final class ReceiverService extends Service {
         networkAudioFailure = "";
         networkAudioAddress = "";
         networkAudioPort = 0;
+        explicitSessionStop = false;
         backgroundAuthorization = new BackgroundStartAuthorization(
                 android.os.SystemClock::elapsedRealtime, new BindingStore(getFilesDir()),
                 pending -> handler.post(() -> authorization.update(pending)));
@@ -655,6 +657,7 @@ public final class ReceiverService extends Service {
                 return;
             }
             adbStreamCoordinator = null;
+            if (failure.isEmpty() && coordinator.isExplicitHostStop()) explicitSessionStop = true;
             requestTermination(ownerId, generation, !failure.isEmpty(), failure);
         });
     }
@@ -684,6 +687,7 @@ public final class ReceiverService extends Service {
                 scheduleAoaRecovery(ownerId, generation, failure, unexpectedFailure && !restartRequested);
                 return;
             }
+            if (failure.isEmpty() && coordinator.isExplicitHostStop()) explicitSessionStop = true;
             requestTermination(ownerId, generation, !failure.isEmpty(), failure);
         });
     }
@@ -1155,6 +1159,7 @@ public final class ReceiverService extends Service {
 
     private void requestHostStop(String ownerId, long generation) {
         if (!isCurrentOperation(ownerId, generation)) return;
+        explicitSessionStop = true;
         if (isManualStop(ownerId, generation)) {
             requestTermination(ownerId, generation, false, "");
             return;
@@ -1227,6 +1232,60 @@ public final class ReceiverService extends Service {
         return true;
     }
 
+    boolean forgetPairedComputerFromUi(String expectedBindingFingerprint) {
+        if (expectedBindingFingerprint == null || expectedBindingFingerprint.length() != 64) return false;
+        String activeOwnerId = null;
+        long activeGeneration = -1L;
+        boolean stopActive = false;
+        boolean signalStopping = false;
+        synchronized (networkCoordinatorLock) {
+            String ownerId = uiOperation.ownerId();
+            long generation = currentOperationGeneration;
+            if (isPendingCleanup(ownerId, generation)) {
+                activeOwnerId = ownerId;
+                activeGeneration = generation;
+                signalStopping = true;
+            } else if (isCurrentOperation(ownerId, generation)) {
+                activeOwnerId = ownerId;
+                activeGeneration = generation;
+                stopActive = true;
+            }
+            synchronized (BindingStore.storageLock()) {
+                try {
+                    BindingStore store = new BindingStore(getFilesDir());
+                    BindingStore.Status status = store.status();
+                    if (!"saved".equals(status.state)
+                            || !sameBindingFingerprint(expectedBindingFingerprint, status.commitment))
+                        return false;
+                    resetAuthorizationForBinding(store, status.commitment);
+                    store.removeIfMatches(status.commitment);
+                    BackgroundStandbyRecovery.clear(this);
+                    cancelAuthorizationNotification();
+                } catch (IOException | PairingProtocol.Failure error) {
+                    return false;
+                }
+            }
+            if (stopActive) {
+                backgroundStandbyEnabled = false;
+                networkRecoveryDeadlineElapsedMs = 0;
+                aoaRecoveryDeadlineElapsedMs = 0;
+            }
+        }
+        if (stopActive) {
+            recordManualStop(activeOwnerId, activeGeneration);
+            requestLocalTermination(activeOwnerId, activeGeneration);
+        } else if (signalStopping) {
+            signalStoppingCleanup(activeOwnerId, activeGeneration);
+        }
+        return true;
+    }
+
+    boolean isExplicitSessionStop() {
+        return explicitSessionStop
+                && aoaRecoveryDeadlineElapsedMs == 0
+                && networkRecoveryDeadlineElapsedMs == 0;
+    }
+
     boolean canRevokeBackgroundTrust(String binding, String fingerprint, String grantKind) {
         boolean hasGrant = "untilRevoked".equals(grantKind) || "eightHours".equals(grantKind)
                 || "once".equals(grantKind);
@@ -1275,6 +1334,7 @@ public final class ReceiverService extends Service {
     }
 
     private void recordManualStop(String ownerId, long generation) {
+        explicitSessionStop = true;
         synchronized (networkCoordinatorLock) {
             synchronized (BindingStore.storageLock()) {
                 synchronized (ReceiverService.class) {
@@ -1582,6 +1642,7 @@ public final class ReceiverService extends Service {
     }
 
     private AudioSession startAudio(AudioRequest request, String ownerId, long generation) {
+        explicitSessionStop = false;
         WAVEFORM.reset();
         if (destroyed || !isCurrentOperation(ownerId, generation)) return null;
         AudioSession existing = currentAudio;
@@ -2222,6 +2283,7 @@ public final class ReceiverService extends Service {
         String coordinatorFailure = coordinator.failure();
         boolean failed = !coordinatorFailure.isEmpty() || "failed".equals(networkAudioState) || !networkAudioFailure.isEmpty();
         String reason = !coordinatorFailure.isEmpty() ? coordinatorFailure : networkAudioFailure;
+        if (!failed && reason.isEmpty()) explicitSessionStop = true;
         requestTermination(ownerId, generation, failed, reason);
     }
 

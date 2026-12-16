@@ -12,7 +12,8 @@ use crate::{
         RECEIVER_TO_HOST_CONTROL, RESULT_OK, RESULT_USER_STOPPED, RESUME, SELECT_MODE, START, STOP,
     },
     protocol::{
-        AudioFormatV2, PacketEncoder, PacketType, PcmFormat, HOST_TO_RECEIVER, MAX_PAYLOAD_LEN,
+        AudioFormatV2, PacketEncoder, PacketType, PcmFormat, HOST_TO_RECEIVER, MAX_DATAGRAM_LEN,
+        MAX_PAYLOAD_LEN,
     },
     receiver::{
         PlaybackDiagnostics, StartupDiagnosticsCapture, StartupDiagnosticsRecorder,
@@ -712,6 +713,19 @@ fn write_record<W: RecordWriter>(
         .map_err(|e| format!("AOA {:?} record write failed: {e}", kind))
 }
 
+fn write_record_reusing<W: RecordWriter>(
+    writer: &mut W,
+    kind: RecordType,
+    body: &mut Vec<u8>,
+) -> Result<(), String> {
+    let record = Record::new(kind, std::mem::take(body)).map_err(|e| e.to_string())?;
+    let result = writer
+        .write_record(&record)
+        .map_err(|e| format!("AOA {:?} record write failed: {e}", kind));
+    *body = record.body;
+    result
+}
+
 fn exchange_capabilities<W: RecordWriter>(
     writer: &mut W,
     records: &Receiver<Result<Record, String>>,
@@ -906,6 +920,8 @@ fn run_owner_loop<W: RecordWriter>(
     let mut next_progress = Instant::now();
     let mut pcm16 = Vec::new();
     let mut float32 = Vec::new();
+    let mut payload = Vec::with_capacity(MAX_PAYLOAD_LEN);
+    let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
     let send_loss_ledger = snapshot
         .lock()
         .map_err(|_| "AOA snapshot poisoned.")?
@@ -1146,7 +1162,13 @@ fn run_owner_loop<W: RecordWriter>(
         }
         let Some(block) = pending.as_mut() else {
             if send_loss_ledger {
-                maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx)?;
+                maybe_send_aoa_loss_ledger(
+                    writer,
+                    queue,
+                    encoder,
+                    &mut loss_ledger_tx,
+                    &mut packet,
+                )?;
             }
             continue;
         };
@@ -1175,7 +1197,7 @@ fn run_owner_loop<W: RecordWriter>(
             .ok_or_else(|| "AOA PCM frame index exhausted.".to_string())?;
         let sample_start = block.offset * format.channels as usize;
         let sample_end = sample_start + frames * format.channels as usize;
-        let mut payload = Vec::with_capacity(frames * frame_bytes);
+        payload.clear();
         match (&queue, format.profile) {
             (SessionAudioQueue::Pcm16(_), 1) => {
                 for sample in &pcm16[sample_start..sample_end] {
@@ -1198,17 +1220,17 @@ fn run_owner_loop<W: RecordWriter>(
         }
         let segment_generation = source_segment_generation(queue);
         if send_loss_ledger {
-            maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx)?;
+            maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx, &mut packet)?;
         }
-        let packet = encoder
-            .encode_next(PacketType::Audio, frame_index, &payload)
+        encoder
+            .encode_next_into(PacketType::Audio, frame_index, &payload, &mut packet)
             .map_err(|e| e.to_string())?;
         let started = Instant::now();
-        write_record(writer, RecordType::Audio, packet)?;
+        write_record_reusing(writer, RecordType::Audio, &mut packet)?;
         queue.timing().record_send(started.elapsed());
         note_audio_sent(queue, segment_generation, frame_index, frames as u64);
         if send_loss_ledger {
-            maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx)?;
+            maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx, &mut packet)?;
         }
         bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
         snapshot
@@ -1227,6 +1249,7 @@ fn maybe_send_aoa_loss_ledger<W: RecordWriter>(
     queue: &SessionAudioQueue,
     encoder: &mut PacketEncoder,
     tx: &mut LossLedgerTxState,
+    packet: &mut Vec<u8>,
 ) -> Result<(), String> {
     let (snapshot, acknowledged) = match queue {
         SessionAudioQueue::Pcm16(queue) => (
@@ -1241,10 +1264,10 @@ fn maybe_send_aoa_loss_ledger<W: RecordWriter>(
     let Some(payload) = prepare_loss_ledger_payload(snapshot, acknowledged, tx)? else {
         return Ok(());
     };
-    let packet = encoder
-        .encode_next(PacketType::LossLedger, 0, &payload)
+    encoder
+        .encode_next_into(PacketType::LossLedger, 0, &payload, packet)
         .map_err(|error| error.to_string())?;
-    write_record(writer, RecordType::Audio, packet)
+    write_record_reusing(writer, RecordType::Audio, packet)
 }
 
 fn source_segment_generation(queue: &SessionAudioQueue) -> u64 {

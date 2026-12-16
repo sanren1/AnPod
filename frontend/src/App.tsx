@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Activity, AudioLines, ChevronDown, CircleHelp, Settings2, Smartphone, Usb, Wifi, X } from "lucide-react";
+import { Activity, AudioLines, ChevronDown, CircleHelp, LoaderCircle, Settings2, Smartphone, Usb, Wifi, X } from "lucide-react";
 import { strings } from "./strings";
 import type { Device, Snapshot, OperationResult, Panel, ConfirmRequest } from "./appTypes";
 import { isDesktop, invokeApp, formatNegotiatedAudio, byTransport, hasActiveSession, canSetAudioQuality, bindingLabel, rememberBindingModels, harmonyBindingReferences, actualConnectionLabel, readableStatus, needsReceiverUpdate, windowsRateMismatchHz, harmonyMessage, errorDetail, CAP_AOA_SESSION_RESTART, isHarmony, wiredModeChoice, effectiveWiredMode, pickerOpensUsbDirect } from "./appRuntime";
@@ -527,6 +527,7 @@ function App() {
     || (active && (snapshot.output === "phone" || snapshot.state === "managementOnly"));
   const mainActionDisabled = cancelPending || (!networkStartPending && !cancellingConnection && !mainActionCanStop
     && (receiverOperationBusy || working || snapshot.busy));
+  const mainActionBusy = working || snapshot.busy || networkStartPending || cancellingConnection;
   const mainActionBusyLabel = working || snapshot.busy ? strings.app.processing : strings.app.connectAndPlay;
   const mainActionLabel = networkStartPending || cancellingConnection ? strings.app.connectCancel
     : snapshot.wirelessConnectionOffers.active || mainListenerPending ? strings.app.stopReceiving
@@ -644,6 +645,7 @@ function App() {
         <span>{audioFormat}</span><ChevronDown size={14} aria-hidden="true" />
       </button>}
       <button className="primary-button main-action" type="button" disabled={mainActionDisabled} onClick={runMainAction}>
+        {mainActionBusy && <LoaderCircle className="spin" size={16} aria-hidden="true" />}
         {mainActionLabel}
       </button>
       {snapshot.state === "error" || cleanupPending || snapshot.wirelessConnectionOffers.active ? snapshot.state === "error" || cleanupPending ? <ErrorDetails
@@ -658,7 +660,7 @@ function App() {
     {notice && <div ref={toastRef} className="toast" popover="manual" role="status" aria-live="polite"><span>{notice}</span>{noticeDetail && <details><summary>{strings.app.showTechnicalDetails}</summary><pre>{noticeDetail}</pre></details>}<button className="icon-button toast-close" type="button" onClick={dismissNotice} aria-label={strings.modal.close}><X size={16} /></button></div>}
 
     {panel === "device" && <DeviceDialog harmonyBindings={snapshot.connectionTransport === "wireless" ? harmonyBindingReferences(bindingProfiles ?? {}) : []} onHarmony={ref => openNetworkDialog(true, { localAddress: "", bindingReference: ref }, true)} devices={deviceChoices} selected={localSelected} activeSerial={snapshot.sessionTransport === "aoa" ? null : snapshot.sessionSerial} activeBinding={lanSession ? snapshot.sessionReceiverBinding : null} busy={working || snapshot.busy} onSelect={chooseDevice} onRefresh={refresh} onConnectOnly={() => void connectOnly()} onClose={() => setPanel(null)} />}
-    <Suspense fallback={null}>
+    <Suspense fallback={<div className="dialog-loading" role="status" aria-live="polite"><span className="dialog-loading-pill"><LoaderCircle className="spin" size={16} aria-hidden="true" /><span>{strings.app.loading}</span></span></div>}>
     {(panel === "settings" || panel === "audio") && <SettingsDialog initialTab={panel === "audio" ? "audio" : "general"} snapshot={snapshot} busy={controlsDisabled} updateState={pcUpdate} onCheckUpdate={() => void checkPcUpdate()} onDownloadUpdate={() => void downloadPcUpdate()} onInstallUpdate={() => void installPcUpdate(controlsDisabled || active)} onOpenUpdateDownload={() => void openPcUpdateDownload()} onOpenUpdateRelease={() => void openPcUpdateRelease()} onLoadUpdateStatus={() => void loadPcUpdateStatus()} onOpenReceiverManager={() => { setNetworkDialogError(""); setReceiverOperationResult(null); setPanel("receiver"); }} onSave={saveSetting} onClose={() => setPanel(null)} />}
     {(panel === "network" || panel === "receiver" || panel === "setup") && <NetworkReceiverDialog key={`${panel}:${backgroundStartMode}`} snapshot={snapshot} backgroundStartMode={backgroundStartMode && panel === "network"} backgroundChoicePrefill={backgroundChoicePrefill} networkRecoveryMode={networkRecoveryMode} onConnect={startBackgroundConnection} preferredBindingReference={lastOfferListenerChoice.current?.bindingReference ?? snapshot.wirelessConnectionOffers.automaticBinding ?? ""} setupWizard={panel === "setup"} receiverManagerOnly={panel === "receiver"} initialReceiverSerial={receiverManagerSerial} requiredChoices={networkChoiceNeedsConfirmation} usbDevices={snapshot.devices.filter(device => device.transport === "usb" && device.connectable && !isHarmony(device))} usbSeenDevices={snapshot.devices.filter(device => device.transport === "usb" && !isHarmony(device))} disabled={working || cancelPending || snapshot.busy} receiverOperationBusy={receiverOperationBusy} receiverOperationResult={receiverOperationResult} receiverOperationProgress={receiverOperationProgress} audioSessionActive={active} bindingProfiles={bindingProfiles ?? {}} offers={snapshot.wirelessConnectionOffers} error={networkDialogError} onError={setNetworkDialogError} onStart={startNetwork} onSetOfferListener={setOfferListener} onAcceptOffer={acceptOffer} onReceiverSerialChange={serial => { if (serial !== receiverManagerSerial) setReceiverOperationResult(null); setReceiverManagerSerial(serial); }} onRefreshDevices={refresh} onReceiverOperation={requestReceiverUsbOperation} onAddDevice={() => { setBackgroundStartMode(false); setPanel("setup"); }} onRestoreOfferListener={() => void stopOfferListener()} onOpenReceiverManager={() => { setBackgroundStartMode(false); setNetworkDialogError(""); setReceiverOperationResult(null); setPanel("receiver"); }} onClose={() => { if (networkStartPendingRef.current) void cancelNetworkStart(); if (panel === "network") retainOfferListenerOnClose.current = true; setBackgroundStartMode(false); if (!receiverOperationBusy) { setReceiverOperationResult(null); setReceiverOperationProgress(null); } setPanel(null); }} />}
     {panel === "help" && <HelpDialog transport={snapshot.connectionTransport} onClose={() => setPanel(null)} returnFocusTarget={() => helpButtonRef.current} />}

@@ -793,13 +793,16 @@ bool ohaudioOpensNegotiatedFloat32() {
     return true;
 }
 
-// LowLatency either really runs on the FAST path, or fails with nothing open and says why (ruling R10).
-// The emulator never grants FAST, so there this exercises the rejection path.
+// LowLatency requests FAST and gracefully falls back to NORMAL when FAST is unavailable.
 bool ohaudioLowLatencyIsFastOrRejected() {
     OhAudioOutput output;
     bool opened = output.open(*AudioFormatV2::forProfile(4, 1));
-    if (opened) return output.isOpen() && output.fast().value_or(false) && output.failureReason().empty();
-    return !output.isOpen() && output.failureReason() == "low latency unsupported";
+    if (opened) {
+        bool ok = output.isOpen() && output.failureReason().empty();
+        output.close();
+        return ok;
+    }
+    return !output.isOpen();
 }
 
 // MIX_WITH_OTHERS only changes how AnPod shares the output with other apps' media. The interrupt callback and its

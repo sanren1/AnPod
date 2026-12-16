@@ -1,5 +1,5 @@
 use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, AeadInOut, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
 use std::fmt;
@@ -401,6 +401,18 @@ impl PacketEncoder {
         self.encode_at(sequence, packet_type, sample_frame_index, payload)
     }
 
+    pub fn encode_next_into(
+        &mut self,
+        packet_type: PacketType,
+        sample_frame_index: u64,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        let sequence = self.next_sequence.ok_or(ProtocolError::SequenceExhausted)?;
+        self.next_sequence = sequence.checked_add(1);
+        self.encode_at_into(sequence, packet_type, sample_frame_index, payload, out)
+    }
+
     pub(crate) fn encode_at(
         &self,
         sequence: u64,
@@ -408,6 +420,25 @@ impl PacketEncoder {
         sample_frame_index: u64,
         payload: &[u8],
     ) -> Result<Vec<u8>, ProtocolError> {
+        let mut datagram = Vec::with_capacity(HEADER_LEN + payload.len() + TAG_LEN);
+        self.encode_at_into(
+            sequence,
+            packet_type,
+            sample_frame_index,
+            payload,
+            &mut datagram,
+        )?;
+        Ok(datagram)
+    }
+
+    pub(crate) fn encode_at_into(
+        &self,
+        sequence: u64,
+        packet_type: PacketType,
+        sample_frame_index: u64,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
         if payload.len() > MAX_PAYLOAD_LEN || payload.len() > u16::MAX as usize {
             return Err(ProtocolError::Oversize);
         }
@@ -429,21 +460,19 @@ impl PacketEncoder {
         .encode_version(if self.format_v2.is_some() { 2 } else { 1 });
         let nonce = nonce(self.direction, sequence);
         let nonce = Nonce::try_from(nonce.as_slice()).expect("nonce has fixed length");
-        let encrypted = self
+        out.clear();
+        let total_len = HEADER_LEN + payload.len() + TAG_LEN;
+        out.reserve(total_len);
+        out.extend_from_slice(&header);
+        out.extend_from_slice(payload);
+        let tag = self
             .cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: payload,
-                    aad: &header,
-                },
-            )
+            .encrypt_inout_detached(&nonce, &header, (&mut out[HEADER_LEN..]).into())
             .map_err(|_| ProtocolError::Authentication)?;
-        let mut datagram = Vec::with_capacity(HEADER_LEN + encrypted.len());
-        datagram.extend_from_slice(&header);
-        datagram.extend_from_slice(&encrypted);
-        debug_assert!(datagram.len() <= MAX_DATAGRAM_LEN);
-        Ok(datagram)
+        out.extend_from_slice(tag.as_slice());
+        debug_assert_eq!(out.len(), total_len);
+        debug_assert!(out.len() <= MAX_DATAGRAM_LEN);
+        Ok(())
     }
 }
 

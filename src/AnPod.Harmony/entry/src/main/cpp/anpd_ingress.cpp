@@ -1,5 +1,6 @@
 #include "anpd_ingress.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -174,7 +175,7 @@ AnpdIngress::~AnpdIngress() { secureZero(key_.data(), key_.size()); }
 
 std::unique_ptr<AnpdIngress> AnpdIngress::create(uint64_t sessionId, const Key32& key, const AudioFormatV2& format,
                                                  FloatSink sink) {
-    if (format.sampleFormat != 3 || !sink) return nullptr;
+    if ((format.sampleFormat != 1 && format.sampleFormat != 3) || !sink) return nullptr;
     return std::unique_ptr<AnpdIngress>(new AnpdIngress(sessionId, key, format, std::move(sink)));
 }
 
@@ -247,6 +248,77 @@ AnpdIngress::Result AnpdIngress::accept(std::span<const uint8_t> d) {
     return acceptFloat(type, sequence, frameIndex, plain);
 }
 
+void AnpdIngress::emitToSink(uint64_t frameIndex, std::span<const float> pcm, uint32_t frames, int64_t arrivedAtNanos) {
+    bool accepted = sink_(frameIndex, pcm, frames);
+    if (!accepted) droppedFrames_ += frames;
+    sampler_.audio(frameIndex, pcm, format_.channels, accepted, arrivedAtNanos);
+    expectedFrameIndex_ = frameIndex + frames;
+    hasExpectedFrame_ = true;
+}
+
+void AnpdIngress::drainContiguousReorder() {
+    while (!reorderBuffer_.empty()) {
+        const auto& front = reorderBuffer_.front();
+        if (front.frameIndex > expectedFrameIndex_) break;
+        if (front.frameIndex == expectedFrameIndex_) {
+            emitToSink(front.frameIndex, front.samples, front.frames, front.arrivedAtNanos);
+        } else {
+            droppedFrames_ += front.frames;
+            sampler_.audio(front.frameIndex, front.samples, format_.channels, false, front.arrivedAtNanos);
+        }
+        reorderBuffer_.erase(reorderBuffer_.begin());
+    }
+}
+
+void AnpdIngress::flushAllReorder() {
+    for (const auto& entry : reorderBuffer_) {
+        if (!hasExpectedFrame_ || entry.frameIndex >= expectedFrameIndex_) {
+            emitToSink(entry.frameIndex, entry.samples, entry.frames, entry.arrivedAtNanos);
+        } else {
+            droppedFrames_ += entry.frames;
+            sampler_.audio(entry.frameIndex, entry.samples, format_.channels, false, entry.arrivedAtNanos);
+        }
+    }
+    reorderBuffer_.clear();
+}
+
+void AnpdIngress::deliverOrdered(uint64_t frameIndex, std::span<const float> pcm, uint32_t frames,
+                                 int64_t arrivedAtNanos) {
+    if (!hasExpectedFrame_ || frameIndex == expectedFrameIndex_) {
+        emitToSink(frameIndex, pcm, frames, arrivedAtNanos);
+        drainContiguousReorder();
+        return;
+    }
+    if (frameIndex < expectedFrameIndex_) {
+        // Stale late packet whose audio timeline has already passed: drop from playback sink.
+        droppedFrames_ += frames;
+        sampler_.audio(frameIndex, pcm, format_.channels, false, arrivedAtNanos);
+        return;
+    }
+    uint64_t gap = frameIndex - expectedFrameIndex_;
+    uint64_t maxReorderGapFrames = static_cast<uint64_t>(frames) * kMaxReorderPackets;
+    if (gap > maxReorderGapFrames) {
+        flushAllReorder();
+        emitToSink(frameIndex, pcm, frames, arrivedAtNanos);
+        return;
+    }
+    auto it = std::lower_bound(reorderBuffer_.begin(), reorderBuffer_.end(), frameIndex,
+                               [](const ReorderEntry& e, uint64_t idx) { return e.frameIndex < idx; });
+    if (it != reorderBuffer_.end() && it->frameIndex == frameIndex) {
+        droppedFrames_ += frames;
+        sampler_.audio(frameIndex, pcm, format_.channels, false, arrivedAtNanos);
+        return;
+    }
+    reorderBuffer_.insert(it, ReorderEntry{frameIndex, frames, arrivedAtNanos,
+                                           std::vector<float>(pcm.begin(), pcm.end())});
+    if (reorderBuffer_.size() >= kMaxReorderPackets) {
+        const auto& earliest = reorderBuffer_.front();
+        emitToSink(earliest.frameIndex, earliest.samples, earliest.frames, earliest.arrivedAtNanos);
+        reorderBuffer_.erase(reorderBuffer_.begin());
+        drainContiguousReorder();
+    }
+}
+
 AnpdIngress::Result AnpdIngress::acceptFloat(uint8_t type, uint64_t sequence, uint64_t frameIndex,
                                              std::span<const uint8_t> payload) {
     if (type == kAnpdFormat) {
@@ -259,24 +331,32 @@ AnpdIngress::Result AnpdIngress::acceptFloat(uint8_t type, uint64_t sequence, ui
     uint32_t frames = static_cast<uint32_t>(payload.size() / format_.frameBytes);
     if (frameIndex + frames <= frameIndex) return Result::FormatRejected;
     hasAuthenticatedAudio_ = true;
-    lastAuthenticatedAudioAtNanos_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    int64_t arrivedAtNanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    std::array<float, kAnpdMaxPlaintextBytes / sizeof(float)> samples;
+    lastAuthenticatedAudioAtNanos_ = arrivedAtNanos;
+    std::array<float, kAnpdMaxPlaintextBytes / sizeof(int16_t)> samples;
     size_t count = static_cast<size_t>(frames) * format_.channels;
-    for (size_t i = 0; i < count; i++) {
-        uint32_t bits = static_cast<uint32_t>(payload[i * 4]) | (static_cast<uint32_t>(payload[i * 4 + 1]) << 8) |
-                        (static_cast<uint32_t>(payload[i * 4 + 2]) << 16) |
-                        (static_cast<uint32_t>(payload[i * 4 + 3]) << 24);
-        if ((bits & 0x7f800000u) == 0x7f800000u) return Result::FormatRejected;  // Float32 PCM must be finite
-        std::memcpy(&samples[i], &bits, sizeof bits);
+    if (format_.sampleFormat == 1) {
+        for (size_t i = 0; i < count; i++) {
+            uint16_t raw = static_cast<uint16_t>(payload[i * 2]) |
+                           (static_cast<uint16_t>(payload[i * 2 + 1]) << 8);
+            int16_t sample = static_cast<int16_t>(raw);
+            samples[i] = static_cast<float>(sample) / 32768.0f;
+        }
+    } else {
+        for (size_t i = 0; i < count; i++) {
+            uint32_t bits = static_cast<uint32_t>(payload[i * 4]) | (static_cast<uint32_t>(payload[i * 4 + 1]) << 8) |
+                            (static_cast<uint32_t>(payload[i * 4 + 2]) << 16) |
+                            (static_cast<uint32_t>(payload[i * 4 + 3]) << 24);
+            if ((bits & 0x7f800000u) == 0x7f800000u) return Result::FormatRejected;  // Float32 PCM must be finite
+            std::memcpy(&samples[i], &bits, sizeof bits);
+        }
     }
     commit(sequence);
     authenticatedAudioFrames_ += frames;
     authenticatedAudioPayloadBytes_ += payload.size();
     auto pcm = std::span<const float>(samples.data(), count);
-    bool accepted = sink_(frameIndex, pcm, frames);
-    if (!accepted) droppedFrames_ += frames;
-    sampler_.audio(frameIndex, pcm, format_.channels, accepted, lastAuthenticatedAudioAtNanos_);
+    deliverOrdered(frameIndex, pcm, frames, arrivedAtNanos);
     return Result::Audio;
 }
 

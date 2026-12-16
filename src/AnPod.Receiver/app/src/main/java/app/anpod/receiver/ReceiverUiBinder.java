@@ -46,6 +46,9 @@ import java.util.List;
             return service.revokeBackgroundTrustFromUi(expectedOwnerId, expectedGeneration,
                     expectedBindingFingerprint);
         }
+        public boolean forgetPairedComputer(String expectedBindingFingerprint) {
+            return service.forgetPairedComputerFromUi(expectedBindingFingerprint);
+        }
         public P5cDiscovery.SearchSnapshot startSearch(String expectedOwnerId) throws IOException {
             return service.uiState.coordinator(expectedOwnerId).startSearch();
         }

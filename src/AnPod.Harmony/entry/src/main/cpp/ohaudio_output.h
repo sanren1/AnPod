@@ -1,7 +1,7 @@
-// OHAudio Float32 renderer for the wired session: opens exactly the negotiated rate / channels as F32LE,
-// LowLatency (mode 1) as AUDIOSTREAM_LATENCY_MODE_FAST and Balanced as NORMAL. A format or mode the device
-// cannot open fails; there is no fallback to another format or mode. The session reader thread fills an SPSC
-// ring that the OHAudio write callback drains.
+// OHAudio Float32 renderer: opens the negotiated rate / channels as F32LE (accepting PCM16 or Float32
+// descriptors decoded into Float32), requesting AUDIOSTREAM_LATENCY_MODE_FAST for LowLatency (mode 1) with
+// graceful fallback to NORMAL if FAST is unavailable. The session reader thread fills an SPSC ring that the
+// OHAudio write callback drains.
 #pragma once
 
 #include "float_ring.h"
@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct OH_AudioRendererStruct;
 
@@ -45,11 +46,14 @@ public:
     void outputDeviceChange(int32_t reason);
 
 private:
+    bool openRenderer(const AudioFormatV2& format, int latencyMode);
     bool startMixedRenderer();
     InterruptListener onInterrupt_;
     OH_AudioRendererStruct* renderer_ = nullptr;
     SpscFloatRing ring_;
-    uint32_t sampleRate_ = 0, channels_ = 0, startThresholdFrames_ = 0;
+    uint32_t sampleRate_ = 0, channels_ = 0, startThresholdFrames_ = 0, reprimeThresholdFrames_ = 0, fadeFrames_ = 64;
+    std::atomic<uint32_t> activePrimeThresholdFrames_{0};
+    std::vector<float> lastSample_;
     std::optional<bool> fast_;
     bool mixHeld_ = false;
     std::atomic<bool> paused_{false}, interrupted_{false}, primed_{false}, closing_{false}, resumeFailed_{false};

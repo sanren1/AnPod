@@ -326,31 +326,35 @@ export function useNetworkWizard({ active, apply, bindingProfiles, cancelOperati
           offerListenerChoice.current = { localAddress: selectedAddress, bindingReference: selectedBinding };
           return true;
         }
-        for (let attempts = 0; attempts < 6; attempts++) {
-          if (generation !== offerListenerGeneration.current) return false;
-          setWorking(true);
-          try {
-            await invokeApp<HostDiscoverySnapshot>("set_wireless_connection_offers", {
-              localAddress: selectedAddress, allowed: true, bindingReference: selectedBinding,
-            });
+        if (!silent) setWorking(true);
+        try {
+          for (let attempts = 0; attempts < 6; attempts++) {
             if (generation !== offerListenerGeneration.current) return false;
-            offerListenerChoice.current = { localAddress: selectedAddress, bindingReference: selectedBinding };
-            lastOfferListenerChoice.current = offerListenerChoice.current;
-            setNetworkChoiceNeedsConfirmation({ interfaceAddress: false, bindingReference: false });
-            const refreshGeneration = ++snapshotRefreshGenerationRef.current;
-            const next = await invokeApp<Snapshot>("get_snapshot");
-            if (refreshGeneration === snapshotRefreshGenerationRef.current) apply(next);
-            return true;
-          } catch (error) {
-            if (generation !== offerListenerGeneration.current) return false;
-            if (attempts === 5) {
-              if (panel === "network") setNetworkDialogError(String(error)); else if (!silent) notify(String(error));
-              return false;
+            try {
+              await invokeApp<HostDiscoverySnapshot>("set_wireless_connection_offers", {
+                localAddress: selectedAddress, allowed: true, bindingReference: selectedBinding,
+              });
+              if (generation !== offerListenerGeneration.current) return false;
+              offerListenerChoice.current = { localAddress: selectedAddress, bindingReference: selectedBinding };
+              lastOfferListenerChoice.current = offerListenerChoice.current;
+              setNetworkChoiceNeedsConfirmation({ interfaceAddress: false, bindingReference: false });
+              const refreshGeneration = ++snapshotRefreshGenerationRef.current;
+              const next = await invokeApp<Snapshot>("get_snapshot");
+              if (refreshGeneration === snapshotRefreshGenerationRef.current) apply(next);
+              return true;
+            } catch (error) {
+              if (generation !== offerListenerGeneration.current) return false;
+              if (attempts === 5) {
+                if (panel === "network") setNetworkDialogError(String(error)); else if (!silent) notify(String(error));
+                return false;
+              }
             }
-          } finally { setWorking(false); }
-          await new Promise<void>(resolve => window.setTimeout(resolve, 2000));
+            await new Promise<void>(resolve => window.setTimeout(resolve, 2000));
+          }
+          return false;
+        } finally {
+          if (!silent) setWorking(false);
         }
-        return false;
       });
     } catch (error) {
       if (panel === "network") setNetworkDialogError(String(error)); else if (!silent) notify(String(error));

@@ -223,6 +223,8 @@
 .diagnostic-group dd { margin: 2px 0 0; font-size: 12px; line-height: 17px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin: 18px 16px 0; }
 .confirm-dialog > p { margin: 18px 20px 0; color: var(--muted); line-height: 21px; }
+.dialog-loading { position: fixed; inset: 0; z-index: 4; display: grid; place-items: center; background: #111c2b38; }
+.dialog-loading-pill { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border: 1px solid var(--line); border-radius: 10px; color: var(--text); background: var(--surface); box-shadow: 0 8px 28px #10213a29; }
 
 @keyframes rotate { to { transform: rotate(360deg); } }
 @keyframes pulse { to { opacity: .42; } }

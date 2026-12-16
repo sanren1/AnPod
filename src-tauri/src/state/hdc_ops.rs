@@ -137,7 +137,7 @@ impl AppState {
             .settings
             .clone();
         hdc_wired_profile(&settings)?;
-        if self.hdc_path.is_none() {
+        if self.hdc_path().is_none() {
             return Err(HDC_MISSING.into());
         }
         Ok(())
@@ -205,12 +205,18 @@ impl AppState {
     }
 
     pub(super) async fn remove_hdc_forward(&self, forward: &HdcForward) -> Result<(), String> {
-        let hdc = self.hdc_path.as_deref().ok_or(HDC_MISSING)?;
+        let hdc = self.hdc_path().ok_or(HDC_MISSING)?;
         let mut args = vec!["fport", "rm"];
         args.extend(forward.task.split_whitespace());
-        hdc_run(hdc, Some(&forward.key), &args, Duration::from_secs(5), None)
-            .await
-            .and_then(hdc_fport_remove_result)
+        hdc_run(
+            &hdc,
+            Some(&forward.key),
+            &args,
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .and_then(hdc_fport_remove_result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -262,7 +268,7 @@ impl AppState {
     ) -> Result<String, String> {
         use crate::aoa_owner::AoaOwner;
 
-        let hdc = self.hdc_path.clone().ok_or(HDC_MISSING)?;
+        let hdc = self.hdc_path().ok_or(HDC_MISSING)?;
         let key = device.serial.as_str();
         token_check(token)?;
         self.audio.initialize()?;

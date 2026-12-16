@@ -1,9 +1,9 @@
 use crate::protocol::{
     AudioFormatV2, LossInterval, LossLedger, PacketEncoder, PacketType, PcmFormat,
-    HOST_TO_RECEIVER, MAX_PAYLOAD_LEN,
+    HOST_TO_RECEIVER, MAX_DATAGRAM_LEN, MAX_PAYLOAD_LEN,
 };
 #[cfg(test)]
-use crate::protocol::{PacketDecoder, ProtocolError, MAX_DATAGRAM_LEN};
+use crate::protocol::{PacketDecoder, ProtocolError};
 use crate::timing::CaptureSendTiming;
 #[cfg(test)]
 use std::collections::VecDeque;
@@ -169,9 +169,18 @@ fn send_loss_ledger_if_due(
     snapshot: SourceFrameSnapshot,
     acknowledged_revision: Option<u64>,
     tx: &mut LossLedgerTxState,
+    packet: &mut Vec<u8>,
 ) -> Result<(), String> {
     if let Some(payload) = prepare_loss_ledger_payload(snapshot, acknowledged_revision, tx)? {
-        send_packet(socket, remote, encoder, PacketType::LossLedger, 0, &payload)?;
+        send_packet(
+            socket,
+            remote,
+            encoder,
+            PacketType::LossLedger,
+            0,
+            &payload,
+            packet,
+        )?;
     }
     Ok(())
 }
@@ -1632,6 +1641,7 @@ fn send_float_loop(
         PacketEncoder::new_v2(&material.key, material.session_id, HOST_TO_RECEIVER, format)
             .map_err(|error| error.to_string())?;
     let mut stats = NetworkStats::default();
+    let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
     send_packet(
         &socket,
         remote,
@@ -1639,6 +1649,7 @@ fn send_float_loop(
         PacketType::Format,
         0,
         &format.encode().map_err(|error| error.to_string())?,
+        &mut packet,
     )?;
     stats.packets_sent = 1;
     let mut samples = Vec::with_capacity(MAX_CAPTURE_FRAMES * FLOAT_QUEUE_CHANNELS as usize);
@@ -1659,6 +1670,7 @@ fn send_float_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             continue;
@@ -1718,6 +1730,7 @@ fn send_float_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             send_packet_with(
@@ -1725,6 +1738,7 @@ fn send_float_loop(
                 PacketType::Audio,
                 frame_index,
                 &payload,
+                &mut packet,
                 |packet| {
                     let started = Instant::now();
                     let sent = send_datagram(&socket, remote, packet);
@@ -1741,6 +1755,7 @@ fn send_float_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             stats.packets_sent = stats.packets_sent.saturating_add(1);
@@ -1958,6 +1973,7 @@ fn send_loop(
         if send_format { 0 } else { 1 },
     );
     let format_payload = format.encode().map_err(|error| error.to_string())?;
+    let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
     if send_format {
         send_packet(
             &socket,
@@ -1966,6 +1982,7 @@ fn send_loop(
             PacketType::Format,
             0,
             &format_payload,
+            &mut packet,
         )?;
     }
 
@@ -1994,6 +2011,7 @@ fn send_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             continue;
@@ -2042,6 +2060,7 @@ fn send_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             send_packet_with(
@@ -2049,6 +2068,7 @@ fn send_loop(
                 PacketType::Audio,
                 frame_index,
                 &payload,
+                &mut packet,
                 |packet| {
                     let started = Instant::now();
                     let sent = send_datagram(&socket, remote, packet);
@@ -2065,6 +2085,7 @@ fn send_loop(
                     queue.source_frame_snapshot(),
                     queue.acknowledged_source_revision(),
                     &mut ledger_tx,
+                    &mut packet,
                 )?;
             }
             stats.packets_sent = stats.packets_sent.saturating_add(1);
@@ -2085,10 +2106,16 @@ fn send_packet(
     packet_type: PacketType,
     frame_index: u64,
     payload: &[u8],
+    packet: &mut Vec<u8>,
 ) -> Result<(), String> {
-    send_packet_with(encoder, packet_type, frame_index, payload, |packet| {
-        send_datagram(socket, remote, packet)
-    })
+    send_packet_with(
+        encoder,
+        packet_type,
+        frame_index,
+        payload,
+        packet,
+        |packet| send_datagram(socket, remote, packet),
+    )
 }
 
 fn send_datagram(socket: &UdpSocket, remote: SocketAddr, packet: &[u8]) -> std::io::Result<usize> {
@@ -2107,14 +2134,15 @@ fn send_packet_with(
     packet_type: PacketType,
     frame_index: u64,
     payload: &[u8],
+    packet: &mut Vec<u8>,
     mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
 ) -> Result<(), String> {
     for attempt in 0..UDP_SEND_ATTEMPTS {
         // Re-encode each attempt so an ambiguous send error never replays a GCM nonce/ciphertext.
-        let packet = encoder
-            .encode_next(packet_type, frame_index, payload)
+        encoder
+            .encode_next_into(packet_type, frame_index, payload, packet)
             .map_err(|error| error.to_string())?;
-        match send(&packet) {
+        match send(packet) {
             Ok(sent) if sent == packet.len() => return Ok(()),
             Ok(_) => return Err("UDP datagram was not sent atomically.".into()),
             Err(error)

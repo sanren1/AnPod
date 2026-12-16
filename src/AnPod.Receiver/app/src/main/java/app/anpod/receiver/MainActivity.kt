@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.PendingIntent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -18,6 +19,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.net.Uri
 import android.widget.Toast
@@ -45,6 +47,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -146,6 +149,7 @@ open class MainActivity : ComponentActivity() {
     private var connectionChoice by mutableStateOf(ConnectionChoice.USB_DIRECT)
     private var usbDirectAvailable by mutableStateOf(false)
     private var usbPermissionPending by mutableStateOf(false)
+    private var batteryOptimizationIgnored by mutableStateOf(true)
     internal data class PendingUsbPermission(val generation: Long, val accessory: UsbAccessory, val action: String)
     private var pendingUsbPermission: PendingUsbPermission? = null
     private var usbPermissionReceiver: BroadcastReceiver? = null
@@ -244,6 +248,22 @@ open class MainActivity : ComponentActivity() {
         startActivity(intent)
     }
 
+    private fun refreshBatteryOptimizationStatus() {
+        batteryOptimizationIgnored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) ?: true
+        } else true
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+    }
+
     private fun maybeEnterAod() {
         if (!aodEnabled) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
@@ -267,8 +287,14 @@ open class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        refreshBatteryOptimizationStatus()
         bound = bindService(Intent(this, ReceiverService::class.java), connection, Context.BIND_AUTO_CREATE)
         mainHandler.post(refreshTask)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryOptimizationStatus()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -365,7 +391,10 @@ open class MainActivity : ComponentActivity() {
                     onToggleAod = { updateAodEnabled(it) },
                     onOpenAod = { openAod() },
                     onCopyDiagnostics = { copyDiagnostics(it) },
-                    onOpenNotificationSettings = { openNotificationSettings() }
+                    onOpenNotificationSettings = { openNotificationSettings() },
+                    batteryOptimizationIgnored = batteryOptimizationIgnored,
+                    onOpenBatteryOptimizationSettings = { openBatteryOptimizationSettings() },
+                    onForgetPairedComputer = { fingerprint -> forgetPairedComputer(fingerprint) }
                 )
             }
         }
@@ -667,6 +696,16 @@ open class MainActivity : ComponentActivity() {
         refresh()
     }
 
+    private fun forgetPairedComputer(expectedBindingFingerprint: String) {
+        val service = receiver ?: run { localMessage = getString(R.string.receiver_service_not_ready_retry); return }
+        if (!activityStarted || !bound || expectedBindingFingerprint.isEmpty()) return
+        cancelPendingConnection()
+        if (pendingUsbPermission != null) cancelUsbPermission()
+        localMessage = if (service.forgetPairedComputer(expectedBindingFingerprint)) ""
+            else getString(R.string.forget_paired_computer_failed)
+        refresh()
+    }
+
 }
 
 @Composable
@@ -713,9 +752,13 @@ private fun ReceiverScreen(
     onToggleAod: (Boolean) -> Unit,
     onOpenAod: () -> Unit,
     onCopyDiagnostics: (String) -> Unit,
-    onOpenNotificationSettings: () -> Unit
+    onOpenNotificationSettings: () -> Unit,
+    batteryOptimizationIgnored: Boolean,
+    onOpenBatteryOptimizationSettings: () -> Unit,
+    onForgetPairedComputer: (String) -> Unit
 ) {
     var trustConfirmationTarget by remember { mutableStateOf<BackgroundTrustTarget?>(null) }
+    var forgetConfirmationFingerprint by remember { mutableStateOf<String?>(null) }
     var otherSettingsExpanded by remember { mutableStateOf(false) }
     var aodSettingsOpen by remember { mutableStateOf(false) }
     val currentTrustTarget = snapshot?.takeIf {
@@ -724,6 +767,13 @@ private fun ReceiverScreen(
     }?.let { BackgroundTrustTarget(it.operationId, it.operationGeneration, it.bindingFingerprint) }
     LaunchedEffect(trustConfirmationTarget, currentTrustTarget) {
         if (trustConfirmationTarget != null && trustConfirmationTarget != currentTrustTarget) trustConfirmationTarget = null
+    }
+    LaunchedEffect(forgetConfirmationFingerprint, snapshot?.bindingState, snapshot?.bindingFingerprint, serviceConnected) {
+        if (forgetConfirmationFingerprint != null && (!serviceConnected
+                || snapshot?.bindingState != "saved"
+                || snapshot.bindingFingerprint != forgetConfirmationFingerprint)) {
+            forgetConfirmationFingerprint = null
+        }
     }
     val permissionPendingMessage = stringResource(R.string.usb_direct_permission_pending)
     val permissionCancelledMessage = stringResource(R.string.usb_direct_cancelled)
@@ -933,6 +983,28 @@ private fun ReceiverScreen(
                 }
             }
 
+            if (shouldShowBatteryOptimizationGuidance(
+                    batteryOptimizationIgnored, connectionChoice, bound, backgroundStandbyEnabled
+                )) {
+                Card(colors = methodCardColor) {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.battery_optimization_title),
+                            style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            stringResource(R.string.battery_optimization_description),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedButton(
+                            onClick = onOpenBatteryOptimizationSettings,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        ) {
+                            Text(stringResource(R.string.battery_optimization_action))
+                        }
+                    }
+                }
+            }
+
             Card(colors = methodCardColor) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { otherSettingsExpanded = !otherSettingsExpanded },
@@ -1002,6 +1074,30 @@ private fun ReceiverScreen(
                                 }
                                 else -> Text(stringResource(R.string.background_standby_requires_idle_receiver), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            if (bound && snapshot != null && snapshot.bindingFingerprint.isNotEmpty()) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                Text(stringResource(R.string.paired_computer_section_title),
+                                    style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    stringResource(
+                                        R.string.background_binding_fingerprint_short,
+                                        snapshot.bindingFingerprint.take(8),
+                                        snapshot.bindingFingerprint.takeLast(8)
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedButton(
+                                    onClick = { forgetConfirmationFingerprint = snapshot.bindingFingerprint },
+                                    enabled = serviceConnected,
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                ) {
+                                    Text(
+                                        stringResource(R.string.forget_paired_computer),
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1057,6 +1153,51 @@ private fun ReceiverScreen(
             },
             dismissButton = {
                 TextButton(onClick = { trustConfirmationTarget = null }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(R.string.dialog_cancel))
+                }
+            }
+        )
+    }
+    val confirmedForgetFingerprint = forgetConfirmationFingerprint
+    if (confirmedForgetFingerprint != null && serviceConnected
+        && snapshot?.bindingState == "saved"
+        && snapshot.bindingFingerprint == confirmedForgetFingerprint) {
+        AlertDialog(
+            onDismissRequest = { forgetConfirmationFingerprint = null },
+            title = { Text(stringResource(R.string.confirm_forget_paired_computer_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.confirm_forget_paired_computer_message))
+                    Text(
+                        stringResource(
+                            R.string.background_binding_fingerprint_short,
+                            confirmedForgetFingerprint.take(8),
+                            confirmedForgetFingerprint.takeLast(8)
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        forgetConfirmationFingerprint = null
+                        onForgetPairedComputer(confirmedForgetFingerprint)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text(
+                        stringResource(R.string.forget_paired_computer),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { forgetConfirmationFingerprint = null },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text(stringResource(R.string.dialog_cancel))
                 }
             }
@@ -1191,6 +1332,13 @@ internal fun shouldShowUsbDirectGuidance(
     displayedChoice: ConnectionChoice?,
     selectionLocked: Boolean
 ) = !selectionLocked && displayedChoice == ConnectionChoice.USB_DIRECT
+
+internal fun shouldShowBatteryOptimizationGuidance(
+    ignoringBatteryOptimizations: Boolean,
+    connectionChoice: ConnectionChoice,
+    bound: Boolean,
+    backgroundStandbyEnabled: Boolean
+): Boolean = !ignoringBatteryOptimizations && (bound || backgroundStandbyEnabled || connectionChoice == ConnectionChoice.WIFI)
 
 internal fun isInformationalUsbPermissionMessage(message: String, pending: String, cancelled: String) =
     message == pending || message == cancelled

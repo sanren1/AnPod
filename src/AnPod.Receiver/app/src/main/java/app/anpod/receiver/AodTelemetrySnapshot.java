@@ -22,6 +22,7 @@ final class AodTelemetrySnapshot {
     final String actualOutputEngine;
     final boolean receivedAudioRecently;
     final long sampledAtElapsedNanos;
+    final boolean sessionEndedExplicitly;
 
     AodTelemetrySnapshot(long sessionGeneration, DisplayStatus status, Transport transport,
             Long recvAudioPayloadBps, Float receiverBufferMs, Float lossPercent,
@@ -29,7 +30,7 @@ final class AodTelemetrySnapshot {
             boolean receivedAudioRecently, long sampledAtElapsedNanos) {
         this(sessionGeneration, status, transport, recvAudioPayloadBps, receiverBufferMs,
                 lossPercent, null, null, -1, outputSampleRate, outputChannels, underrunCount,
-                actualOutputEngine, receivedAudioRecently, sampledAtElapsedNanos);
+                actualOutputEngine, receivedAudioRecently, sampledAtElapsedNanos, false);
     }
 
     AodTelemetrySnapshot(long sessionGeneration, DisplayStatus status, Transport transport,
@@ -37,6 +38,17 @@ final class AodTelemetrySnapshot {
             Float lossPercent10s, Float cumulativeLossPercent, long lossUnknownFrames,
             int outputSampleRate, int outputChannels, int underrunCount, String actualOutputEngine,
             boolean receivedAudioRecently, long sampledAtElapsedNanos) {
+        this(sessionGeneration, status, transport, recvAudioPayloadBps, receiverBufferMs,
+                lossPercent, lossPercent10s, cumulativeLossPercent, lossUnknownFrames,
+                outputSampleRate, outputChannels, underrunCount, actualOutputEngine,
+                receivedAudioRecently, sampledAtElapsedNanos, false);
+    }
+
+    AodTelemetrySnapshot(long sessionGeneration, DisplayStatus status, Transport transport,
+            Long recvAudioPayloadBps, Float receiverBufferMs, Float lossPercent,
+            Float lossPercent10s, Float cumulativeLossPercent, long lossUnknownFrames,
+            int outputSampleRate, int outputChannels, int underrunCount, String actualOutputEngine,
+            boolean receivedAudioRecently, long sampledAtElapsedNanos, boolean sessionEndedExplicitly) {
         this.sessionGeneration = sessionGeneration;
         this.status = status;
         this.transport = transport;
@@ -52,6 +64,7 @@ final class AodTelemetrySnapshot {
         this.actualOutputEngine = actualOutputEngine;
         this.receivedAudioRecently = receivedAudioRecently;
         this.sampledAtElapsedNanos = sampledAtElapsedNanos;
+        this.sessionEndedExplicitly = sessionEndedExplicitly;
     }
 
     boolean hasAudioFormatData() {

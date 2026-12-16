@@ -552,9 +552,10 @@ std::unique_ptr<AnpdIngress> makeIngress(Capture& c, const Key32& key = filled<3
 bool anpdFloat32BitsExact() {
     Capture cap;
     auto ingress = makeIngress(cap);
-    if (!ingress || AnpdIngress::create(kSid, filled<32>(0x0b), *AudioFormatV2::forProfile(1, 1), cap.sink()) ||
+    if (!ingress || !AnpdIngress::create(kSid, filled<32>(0x0b), *AudioFormatV2::forProfile(1, 1), cap.sink()) ||
+        AnpdIngress::create(kSid, filled<32>(0x0b), *AudioFormatV2::forProfile(2, 1), cap.sink()) ||
         AnpdIngress::create(kSid, filled<32>(0x0b), *AudioFormatV2::forProfile(3, 1), cap.sink()))
-        return false;  // only Float32 profiles are accepted
+        return false;  // PCM16 (profile 1) and Float32 (profiles 4/5) are accepted; PCM24 (2/3) rejected
     Bytes format = fromHex(kJavaFormatPacket);
     Bytes audio = fromHex(kJavaFloatPacket);
     if (ingress->accept(format) != AnpdIngress::Result::Format || ingress->accept(audio) != AnpdIngress::Result::Audio)

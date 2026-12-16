@@ -146,6 +146,17 @@
     <string name="aod_disconnected">Not connected</string>
     <string name="aod_connected">Connected</string>
     <string name="aod_receiving">Receiving</string>
+    <string name="aod_reconnecting">Reconnecting</string>
+    <string name="aod_close">Close</string>
+    <string name="aod_volume_change_denied">Android does not allow volume changes here. Use the volume buttons.</string>
+    <string name="aod_volume_fixed">This device’s media volume is fixed by the system.</string>
+    <string name="aod_metric_protocol_value">Protocol %1$s</string>
+    <string name="aod_metric_receive_rate_value">Recv %1$s</string>
+    <string name="aod_metric_buffer_value">Buffer %1$s</string>
+    <string name="aod_metric_loss_value">Loss %1$s</string>
+    <string name="aod_metric_audio_format_value">Format %1$s</string>
+    <string name="aod_metric_underruns_value">Underruns %1$s</string>
+    <string name="aod_metric_output_engine_value">Output %1$s</string>
     <string name="aod_not_running">Connect to the computer before opening the always-on screen.</string>
     <string name="state_not_connected">Not connected</string>
     <string name="state_waiting_for_computer">Waiting for computer</string>
@@ -184,4 +195,12 @@
     <string name="hide_other_connection_methods">Hide other connection methods</string>
     <string name="other_settings">Other settings</string>
     <string name="hide_other_settings">Hide other settings</string>
+    <string name="battery_optimization_title">Battery optimization</string>
+    <string name="battery_optimization_description">Disable battery optimization for AnPod to prevent background or screen-off disconnects.</string>
+    <string name="battery_optimization_action">Open battery settings</string>
+    <string name="paired_computer_section_title">Paired computer</string>
+    <string name="forget_paired_computer">Forget paired PC</string>
+    <string name="confirm_forget_paired_computer_title">Forget paired computer?</string>
+    <string name="confirm_forget_paired_computer_message">Forgetting this computer will stop any active connection and clear the saved pairing and background authorization on this phone. You will need to pair with a cable again.</string>
+    <string name="forget_paired_computer_failed">Could not forget the paired computer. Refresh the status and try again.</string>
 </resources>

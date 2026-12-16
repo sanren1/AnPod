@@ -446,3 +446,71 @@ fn v2_packet_validation_does_not_commit_failed_sequences_and_enforces_frame_limi
         ProtocolError::Oversize
     );
 }
+
+#[test]
+fn encode_into_matches_encode_at_byte_for_byte_and_reuses_buffer() {
+    let key: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7));
+    let session_id = 0x1234_5678_9abc_def0;
+
+    // ANPD v1
+    let mut v1_into = PacketEncoder::new(&key, session_id, HOST_TO_RECEIVER);
+    let v1_alloc = PacketEncoder::new(&key, session_id, HOST_TO_RECEIVER);
+    let mut buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    let initial_ptr = buf.as_ptr();
+    let initial_cap = buf.capacity();
+
+    let fmt_payload = PcmFormat {
+        sample_rate: 48_000,
+        channels: 2,
+    }
+    .encode()
+    .unwrap();
+    v1_into
+        .encode_next_into(PacketType::Format, 0, &fmt_payload, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        v1_alloc
+            .encode_at(0, PacketType::Format, 0, &fmt_payload)
+            .unwrap()
+    );
+
+    let audio_payload: Vec<u8> = (0..960).map(|i| (i % 251) as u8).collect();
+    v1_into
+        .encode_next_into(PacketType::Audio, 240, &audio_payload, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        v1_alloc
+            .encode_at(1, PacketType::Audio, 240, &audio_payload)
+            .unwrap()
+    );
+
+    // ANPD v2
+    let format = AudioFormatV2::for_profile(4, 1).unwrap();
+    let mut v2_into = PacketEncoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let v2_alloc = PacketEncoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let v2_audio: Vec<u8> = (0..1024).map(|i| ((i * 3) % 255) as u8).collect();
+    v2_into
+        .encode_next_into(PacketType::Format, 0, &format.encode().unwrap(), &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        v2_alloc
+            .encode_at(0, PacketType::Format, 0, &format.encode().unwrap())
+            .unwrap()
+    );
+    v2_into
+        .encode_next_into(PacketType::Audio, 480, &v2_audio, &mut buf)
+        .unwrap();
+    assert_eq!(
+        buf,
+        v2_alloc
+            .encode_at(1, PacketType::Audio, 480, &v2_audio)
+            .unwrap()
+    );
+
+    // Buffer was reused without reallocation.
+    assert_eq!(buf.as_ptr(), initial_ptr);
+    assert_eq!(buf.capacity(), initial_cap);
+}

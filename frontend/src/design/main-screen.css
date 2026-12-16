@@ -25,7 +25,6 @@
 .transport-switch { min-height: 48px; }
 .transport-switch button, .mode-switch button { min-width: 0; display: inline-flex; justify-content: center; align-items: center; gap: 7px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); cursor: pointer; }
 .transport-switch button { min-height: 36px; padding: 5px 8px; }
-.transport-switch button[aria-pressed="true"], .mode-switch button[aria-pressed="true"] { border-color: var(--line); background: var(--surface); color: var(--text); box-shadow: 0 1px 3px #19243a1c; font-weight: 650; }
 .transport-switch button:disabled, .mode-switch button:disabled { opacity: 0.62; }
 .protocol-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 8px; }
 .protocol-switch button { min-width: 0; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); background: var(--surface); cursor: pointer; }

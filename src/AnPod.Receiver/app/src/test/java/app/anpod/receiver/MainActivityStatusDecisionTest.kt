@@ -242,4 +242,72 @@ class MainActivityStatusDecisionTest {
         assertEquals(R.string.next_step_resume_playback, next("paused"))
         assertEquals(R.string.next_step_play_on_computer, next("authenticated"))
     }
+
+    @Test
+    fun batteryOptimizationGuidanceShowsOnlyWhenOptimizationIsEnabledAndRelevant() {
+        assertFalse(shouldShowBatteryOptimizationGuidance(
+            ignoringBatteryOptimizations = true,
+            connectionChoice = ConnectionChoice.WIFI,
+            bound = true,
+            backgroundStandbyEnabled = true
+        ))
+        assertFalse(shouldShowBatteryOptimizationGuidance(
+            ignoringBatteryOptimizations = false,
+            connectionChoice = ConnectionChoice.USB_DIRECT,
+            bound = false,
+            backgroundStandbyEnabled = false
+        ))
+        assertTrue(shouldShowBatteryOptimizationGuidance(
+            ignoringBatteryOptimizations = false,
+            connectionChoice = ConnectionChoice.WIFI,
+            bound = false,
+            backgroundStandbyEnabled = false
+        ))
+        assertTrue(shouldShowBatteryOptimizationGuidance(
+            ignoringBatteryOptimizations = false,
+            connectionChoice = ConnectionChoice.USB_DIRECT,
+            bound = true,
+            backgroundStandbyEnabled = false
+        ))
+        assertTrue(shouldShowBatteryOptimizationGuidance(
+            ignoringBatteryOptimizations = false,
+            connectionChoice = ConnectionChoice.USB_DIRECT,
+            bound = false,
+            backgroundStandbyEnabled = true
+        ))
+    }
+
+    @Test
+    fun forgetPairedComputerStopsActiveSessionAndClearsBindingStore() {
+        val app = RuntimeEnvironment.getApplication()
+        val binding = PairingProtocol.BindingMaterial.generate()
+        val store = BindingStore(app.filesDir)
+        val service = Robolectric.buildService(ReceiverService::class.java).create().get()
+        try {
+            store.createOrConfirm(binding)
+            val commitment = store.status().commitment
+            assertEquals("saved", store.status().state)
+            assertTrue(service.uiOperation.begin("active-owner"))
+            ReflectionHelpers.setField(service, "currentOperationGeneration", 99L)
+            val genField = ReflectionHelpers.getField<java.util.concurrent.atomic.AtomicLong>(
+                service, "networkBootstrapGeneration"
+            )
+            genField.set(99L)
+            ReflectionHelpers.setField(service, "backgroundStandbyEnabled", true)
+            val binder = ReceiverUiBinder(service)
+
+            assertFalse(binder.forgetPairedComputer("0".repeat(64)))
+            assertEquals("saved", store.status().state)
+
+            assertTrue(binder.forgetPairedComputer(commitment))
+            assertEquals("empty", store.status().state)
+            assertFalse(service.backgroundStandbyEnabled)
+            assertTrue(service.isExplicitSessionStop())
+            assertEquals(ReceiverUiOperation.STOPPED, service.uiOperation.phase())
+        } finally {
+            try { store.removeIfMatches(store.status().commitment) } catch (_: Exception) { }
+            binding.close()
+            service.onDestroy()
+        }
+    }
 }

@@ -641,25 +641,40 @@ fn transient_udp_send_retries_are_bounded_and_never_replay_ciphertext() {
     let mut encoder = PacketEncoder::new(&[7; 32], 9, HOST_TO_RECEIVER);
     let mut attempts = 0;
     let mut packets = Vec::new();
-    send_packet_with(&mut encoder, PacketType::Audio, 0, &[1, 2], |packet| {
-        attempts += 1;
-        packets.push(packet.to_vec());
-        if attempts < 3 {
-            Err(std::io::ErrorKind::WouldBlock.into())
-        } else {
-            Ok(packet.len())
-        }
-    })
+    let mut packet_buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
+    send_packet_with(
+        &mut encoder,
+        PacketType::Audio,
+        0,
+        &[1, 2],
+        &mut packet_buf,
+        |packet| {
+            attempts += 1;
+            packets.push(packet.to_vec());
+            if attempts < 3 {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(packet.len())
+            }
+        },
+    )
     .unwrap();
     assert_eq!(attempts, 3);
     assert_ne!(packets[0], packets[1]);
     assert_ne!(packets[1], packets[2]);
 
     attempts = 0;
-    let error = send_packet_with(&mut encoder, PacketType::Audio, 240, &[3, 4], |_| {
-        attempts += 1;
-        Err(std::io::ErrorKind::WouldBlock.into())
-    })
+    let error = send_packet_with(
+        &mut encoder,
+        PacketType::Audio,
+        240,
+        &[3, 4],
+        &mut packet_buf,
+        |_| {
+            attempts += 1;
+            Err(std::io::ErrorKind::WouldBlock.into())
+        },
+    )
     .unwrap_err();
     assert_eq!(attempts, UDP_SEND_ATTEMPTS);
     assert!(!error.is_empty());

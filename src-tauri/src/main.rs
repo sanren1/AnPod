@@ -296,10 +296,12 @@ async fn receiver_update_candidate(
 }
 
 #[tauri::command]
-fn network_interfaces(
-    state: State<'_, AppState>,
+async fn network_interfaces(
+    _state: State<'_, AppState>,
 ) -> Result<Vec<network_interface::Ipv4Interface>, String> {
-    state.network_interfaces()
+    tokio::task::spawn_blocking(network_interface::enumerate_private_ipv4)
+        .await
+        .map_err(|error| format!("读取网络接口失败：{error}"))?
 }
 
 #[tauri::command]
@@ -497,8 +499,8 @@ fn open_logs(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
-    state.export_diagnostics()
+async fn export_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    state.export_diagnostics().await
 }
 
 #[tauri::command]
@@ -746,15 +748,29 @@ fn main() {
             ) {
                 state.log_launch_at_login_error(&error);
             }
+            let hdc_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(state) = hdc_app.try_state::<AppState>() {
+                    state.probe_hdc_path().await;
+                }
+            });
             let monitor_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    if let Some(state) = monitor_app.try_state::<AppState>() {
-                        state.monitor_once(&monitor_app).await;
+                while let Some(state) = monitor_app.try_state::<AppState>() {
+                    let hidden = monitor_app
+                        .get_webview_window("main")
+                        .is_some_and(|window| !window.is_visible().unwrap_or(true));
+                    let snapshot = state.snapshot();
+                    let poll_interval = if hidden
+                        && !snapshot.can_disconnect
+                        && !snapshot.wireless_connection_offers.active
+                    {
+                        std::time::Duration::from_secs(10)
                     } else {
-                        break;
-                    }
+                        std::time::Duration::from_secs(2)
+                    };
+                    tokio::time::sleep(poll_interval).await;
+                    state.monitor_once(&monitor_app).await;
                 }
             });
             let rate_app = app.handle().clone();

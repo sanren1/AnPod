@@ -468,6 +468,17 @@ impl DiagnosticsTimelineBuffer {
             .is_none_or(|last| now.saturating_duration_since(last) >= DIAGNOSTICS_INTERVAL)
     }
 
+    fn is_idle_unchanged(&self, snapshot: &AppSnapshot) -> bool {
+        self.samples.back().is_some_and(|prev| {
+            prev.session_generation.is_none()
+                && prev.state == snapshot.state
+                && prev.transport == snapshot.transport
+                && prev.output == snapshot.output
+                && prev.playback_mode == snapshot.settings.playback_mode
+                && prev.audio_quality == snapshot.settings.audio_quality
+        })
+    }
+
     fn push(&mut self, sample: DiagnosticsTimelineSample, now: Instant) {
         if !self.is_due(now) {
             return;
@@ -486,14 +497,25 @@ impl DiagnosticsTimelineBuffer {
             self.truncated = true;
             self.samples_omitted = self.samples_omitted.saturating_add(1);
         }
+        let idle_unchanged = sample.session_generation.is_none()
+            && self.samples.back().is_some_and(|prev| {
+                prev.session_generation.is_none()
+                    && prev.state == sample.state
+                    && prev.transport == sample.transport
+                    && prev.output == sample.output
+                    && prev.playback_mode == sample.playback_mode
+                    && prev.audio_quality == sample.audio_quality
+            });
         for event in diagnostics_log::timeline_events(self.samples.back(), &sample) {
             crate::applog::write(event.level, event.module, event.event, event.detail);
         }
         let session_opening = self.in_session_opening(sample.session_generation, now);
-        if let Ok(json) = serde_json::to_string(&sample) {
-            crate::applog::timeline(&json);
-            if session_opening {
-                crate::applog::session_start_timeline(&json);
+        if !idle_unchanged {
+            if let Ok(json) = serde_json::to_string(&sample) {
+                crate::applog::timeline(&json);
+                if session_opening {
+                    crate::applog::session_start_timeline(&json);
+                }
             }
         }
         self.samples.push_back(sample);
@@ -547,6 +569,21 @@ fn diagnostics_export(snapshot: &AppSnapshot, timeline: DiagnosticsTimeline) -> 
         timeline,
         recent_log: Vec::new(),
     }
+}
+
+fn write_diagnostics_export(
+    mut export: DiagnosticsExport,
+    data_dir: &Path,
+) -> Result<String, String> {
+    export.recent_log = crate::applog::recent_export_lines(DIAGNOSTICS_EXPORT_LOG_LINES);
+    let directory = data_dir.join("exports");
+    fs::create_dir_all(&directory).map_err(|e| format!("无法创建诊断导出目录：{e}"))?;
+    let path = directory.join(format!("diagnostics-{}.json", unix_seconds()));
+    let body =
+        serde_json::to_vec_pretty(&export).map_err(|e| format!("无法序列化诊断数据：{e}"))?;
+    fs::write(&path, body).map_err(|e| format!("无法写入诊断文件：{e}"))?;
+    crate::applog::info("diagnostics", "exported", "");
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn diagnostics_generation_is_consistent(
@@ -976,7 +1013,7 @@ pub struct AppState {
     audio: AudioActor,
     data_dir: PathBuf,
     adb_path: PathBuf,
-    hdc_path: Option<PathBuf>,
+    hdc_path: Mutex<Option<PathBuf>>,
     hdc_server_started: AtomicBool,
     receiver_apk_path: PathBuf,
     receiver_metadata_path: PathBuf,
@@ -1267,14 +1304,7 @@ impl AppState {
             audio: AudioActor::new(audio_path, data_dir.join("muted-endpoints.txt")),
             data_dir,
             adb_path,
-            hdc_path: if cfg!(test) {
-                None
-            } else {
-                crate::hdc::locate_hdc(
-                    env::var_os("PATH").as_deref(),
-                    crate::hdc::deveco_install_location(),
-                )
-            },
+            hdc_path: Mutex::new(None),
             hdc_server_started: AtomicBool::new(false),
             receiver_apk_path,
             receiver_metadata_path,
@@ -1504,14 +1534,18 @@ impl AppState {
         drop(session);
         let now = Instant::now();
         // Timing histograms are drained on read, so only read them for a
-        // sample the timeline will keep.
-        if !self
-            .diagnostics_timeline
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_due(now)
+        // sample the timeline will keep. Also skip redundant idle samples so
+        // idle mode does not write to disk every 2 seconds.
         {
-            return;
+            let timeline = self
+                .diagnostics_timeline
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !timeline.is_due(now)
+                || (session_generation.is_none() && timeline.is_idle_unchanged(&snapshot))
+            {
+                return;
+            }
         }
         let capture_send_timing = queue
             .as_ref()
@@ -1776,11 +1810,43 @@ impl AppState {
         self.refresh_devices_with_cancel(None).await
     }
 
+    pub(crate) fn hdc_path(&self) -> Option<PathBuf> {
+        self.hdc_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub async fn probe_hdc_path(&self) {
+        if cfg!(test) || self.hdc_path().is_some() {
+            return;
+        }
+        let located = tokio::task::spawn_blocking(|| {
+            crate::hdc::locate_hdc(
+                env::var_os("PATH").as_deref(),
+                crate::hdc::deveco_install_location(),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(path) = located {
+            let mut slot = self
+                .hdc_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(path);
+            }
+        }
+    }
+
     pub async fn refresh_devices_from_ui(&self) -> Result<AppSnapshot, String> {
         let _gate = self.gate.lock().await;
         if self.usb_direct_configuration_active() {
             return Ok(self.snapshot());
         }
+        self.probe_hdc_path().await;
         self.refresh_devices_with_cancel(None).await
     }
 
@@ -1870,9 +1936,9 @@ impl AppState {
                 }
             }
         }
-        let hdc_devices = match &self.hdc_path {
+        let hdc_devices = match self.hdc_path() {
             Some(hdc) if !self.usb_direct_configuration_active() => {
-                crate::hdc::scan_hdc(hdc, &self.hdc_server_started, cancel).await
+                crate::hdc::scan_hdc(&hdc, &self.hdc_server_started, cancel).await
             }
             _ => None,
         };
@@ -1923,12 +1989,10 @@ impl AppState {
 
     /// Stops the hdc server only if this process was the one that started it.
     pub fn stop_hdc_server(&self) {
-        if let Some(hdc) = self
-            .hdc_path
-            .as_deref()
-            .filter(|_| self.hdc_server_started.load(Ordering::Relaxed))
-        {
-            crate::hdc::kill_hdc_server(hdc);
+        if self.hdc_server_started.load(Ordering::Relaxed) {
+            if let Some(hdc) = self.hdc_path() {
+                crate::hdc::kill_hdc_server(&hdc);
+            }
         }
     }
 
@@ -1941,8 +2005,7 @@ impl AppState {
             .map_err(|_| "无法打开日志文件夹。".into())
     }
 
-    /// Writes a sanitised diagnostics snapshot and returns its absolute path.
-    pub fn export_diagnostics(&self) -> Result<String, String> {
+    fn prepare_diagnostics_export(&self) -> (DiagnosticsExport, PathBuf) {
         let timeline = self
             .diagnostics_timeline
             .lock()
@@ -1953,15 +2016,16 @@ impl AppState {
             .startup_diagnostics
             .as_ref()
             .map(StartupDiagnosticsCapture::export);
-        export.recent_log = crate::applog::recent_export_lines(DIAGNOSTICS_EXPORT_LOG_LINES);
-        let directory = self.data_dir.join("exports");
-        fs::create_dir_all(&directory).map_err(|e| format!("无法创建诊断导出目录：{e}"))?;
-        let path = directory.join(format!("diagnostics-{}.json", unix_seconds()));
-        let body =
-            serde_json::to_vec_pretty(&export).map_err(|e| format!("无法序列化诊断数据：{e}"))?;
-        fs::write(&path, body).map_err(|e| format!("无法写入诊断文件：{e}"))?;
-        crate::applog::info("diagnostics", "exported", "");
-        Ok(path.to_string_lossy().into_owned())
+        (export, self.data_dir.clone())
+    }
+
+    /// Writes a sanitised diagnostics snapshot on a blocking worker thread and
+    /// returns its absolute path.
+    pub async fn export_diagnostics(&self) -> Result<String, String> {
+        let (export, data_dir) = self.prepare_diagnostics_export();
+        tokio::task::spawn_blocking(move || write_diagnostics_export(export, &data_dir))
+            .await
+            .map_err(|e| format!("无法导出诊断文件：{e}"))?
     }
 
     pub async fn cancel_operation(&self, app: &AppHandle) -> AppSnapshot {

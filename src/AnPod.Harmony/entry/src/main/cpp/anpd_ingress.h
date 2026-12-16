@@ -1,7 +1,7 @@
 // Port of the V2 Float32 path of UdpPacketDecoder.java, AnpdAudioIngress.java (record stream) and
 // AnpdLossLedger.java. ANPD datagram: "ANPD" | 2 | type | 0 0 | sessionId u64 | sequence u64 |
 // sampleFrameIndex u64 | payload length u16 | AES-256-GCM(payload) | tag[16]; the 34 header bytes are the AAD
-// and the nonce is 0x414e5048 | sequence (big-endian). Only profiles with Float32 samples are accepted.
+// and the nonce is 0x414e5048 | sequence (big-endian). Profiles with PCM16 (1) or Float32 (3) samples are accepted.
 #pragma once
 
 #include "aod_sampler.h"
@@ -74,7 +74,7 @@ public:
     // false means the consumer dropped it (counted in droppedFrames()).
     using FloatSink = std::function<bool(uint64_t, std::span<const float>, uint32_t)>;
 
-    // nullptr unless the locked format carries Float32 samples (v2 sampleFormat 3) and the sink is set.
+    // nullptr unless the locked format carries PCM16 (sampleFormat 1) or Float32 (sampleFormat 3) samples and the sink is set.
     static std::unique_ptr<AnpdIngress> create(uint64_t sessionId, const Key32& hostToReceiverAudioKey,
                                                const AudioFormatV2& format, FloatSink sink);
     ~AnpdIngress();
@@ -95,10 +95,22 @@ public:
     const LossLedgerStore& lossLedger() const { return ledger_; }
 
 private:
+    struct ReorderEntry {
+        uint64_t frameIndex = 0;
+        uint32_t frames = 0;
+        int64_t arrivedAtNanos = 0;
+        std::vector<float> samples;
+    };
+    static constexpr size_t kMaxReorderPackets = 4;
+
     AnpdIngress(uint64_t sessionId, const Key32& key, const AudioFormatV2& format, FloatSink sink);
     bool wouldAccept(uint64_t sequence) const;
     void commit(uint64_t sequence);
     Result acceptFloat(uint8_t type, uint64_t sequence, uint64_t frameIndex, std::span<const uint8_t> payload);
+    void emitToSink(uint64_t frameIndex, std::span<const float> pcm, uint32_t frames, int64_t arrivedAtNanos);
+    void drainContiguousReorder();
+    void flushAllReorder();
+    void deliverOrdered(uint64_t frameIndex, std::span<const float> pcm, uint32_t frames, int64_t arrivedAtNanos);
 
     const uint64_t sessionId_;
     Key32 key_;
@@ -110,6 +122,9 @@ private:
     bool hasHighest_ = false;
     uint64_t highest_ = 0;
     uint64_t replayBits_ = 0;
+    bool hasExpectedFrame_ = false;
+    uint64_t expectedFrameIndex_ = 0;
+    std::vector<ReorderEntry> reorderBuffer_;
     std::atomic<bool> hasAuthenticatedAudio_{false};
     std::atomic<int64_t> lastAuthenticatedAudioAtNanos_{0};
     std::atomic<uint64_t> authenticatedAudioFrames_{0};

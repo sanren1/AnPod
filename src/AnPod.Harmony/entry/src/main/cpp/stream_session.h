@@ -2,7 +2,7 @@
 // AoaReceiverCoordinator.java (authenticate + controlLoop). Peer: AoaOwner::connect_adb_stream in
 // src-tauri/src/aoa_owner.rs. ANPU records carry the P5-A v2 handshake (on the ADB-stream derived binding),
 // HMAC'd P5-C control frames (strictly sequential: any replay or gap ends the session) and ANPD audio.
-// Wired audio is Float32 only (profiles 4 / 5); any other negotiated format is rejected at capabilities.
+// Supports Standard PCM16 (profile 1) and Float32 (profiles 4 / 5); other negotiated formats are rejected at capabilities.
 #pragma once
 
 #include "anpd_ingress.h"

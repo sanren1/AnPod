@@ -25,7 +25,7 @@ final class ReceiverUiState {
             aodSampler.reset(now);
             return new AodTelemetrySnapshot(-1, AodTelemetrySnapshot.DisplayStatus.DISCONNECTED,
                     AodTelemetrySnapshot.Transport.UNKNOWN, null, null, null,
-                    -1, -1, -1, "unknown", false, now);
+                    null, null, -1, -1, -1, -1, "unknown", false, now, service.isExplicitSessionStop());
         }
         if (session.id != aodSessionId) {
             aodSessionId = session.id;

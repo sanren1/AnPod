@@ -5,6 +5,14 @@ import { bindingReferenceLabel, invokeApp } from "../appRuntime";
 import type { AoaTarget } from "../appTypes";
 import { ErrorDetails, Modal } from "./Modal";
 
+function sameAoaTargets(a: AoaTarget[], b: AoaTarget[]): boolean {
+  return a.length === b.length && a.every((item, i) => item.id === b[i].id && item.label === b[i].label);
+}
+
+function sameStrings(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i]);
+}
+
 export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindingReference, onStart, onCancelStart, onClose }: {
   disabled: boolean;
   lastUsbDirectTargetId: string | null;
@@ -84,7 +92,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
     if (mounted.current) {
       if (targetsResult.status === "fulfilled") {
         const nextTargets = targetsResult.value;
-        setTargets(nextTargets);
+        setTargets(prev => sameAoaTargets(prev, nextTargets) ? prev : nextTargets);
         const currentTarget = targetIdRef.current;
         if (currentTarget && !nextTargets.some(target => target.id === currentTarget)) {
           selectTarget("");
@@ -115,7 +123,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
       }
       if (bindingsResult.status === "fulfilled") {
         const nextBindings = bindingsResult.value;
-        setBindings(nextBindings);
+        setBindings(prev => sameStrings(prev, nextBindings) ? prev : nextBindings);
         const currentBinding = bindingReferenceRef.current;
         if (currentBinding && !nextBindings.includes(currentBinding)) {
           selectBinding("");
@@ -136,7 +144,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
       }
       if (switchTargetsResult.status === "fulfilled") {
         const nextSwitchTargets = switchTargetsResult.value;
-        setSwitchTargets(nextSwitchTargets);
+        setSwitchTargets(prev => sameAoaTargets(prev, nextSwitchTargets) ? prev : nextSwitchTargets);
         const currentSwitchTarget = switchTargetIdRef.current;
         if (currentSwitchTarget && !nextSwitchTargets.some(target => target.id === currentSwitchTarget)) {
           selectSwitchTarget("");

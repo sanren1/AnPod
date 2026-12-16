@@ -27,7 +27,10 @@ int64_t nowNanos() {
         .count();
 }
 
-bool float32Wired(const AudioFormatV2& f) { return (f.profile == 4 || f.profile == 5) && f.sampleFormat == 3; }
+bool supportedAudioFormat(const AudioFormatV2& f) {
+    return (f.profile == 1 && f.sampleFormat == 1) ||
+           ((f.profile == 4 || f.profile == 5) && f.sampleFormat == 3);
+}
 
 uint32_t readU32(std::span<const uint8_t> b, size_t at) {
     return uint32_t{b[at]} << 24 | uint32_t{b[at + 1]} << 16 | uint32_t{b[at + 2]} << 8 | b[at + 3];
@@ -177,9 +180,16 @@ uint16_t StreamSession::bindUdp(uint16_t hostPort) {
     local.sin_port = 0;
     peer.sin_port = htons(hostPort);
     udpFd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (udpFd_ < 0 || ::bind(udpFd_, reinterpret_cast<sockaddr*>(&local), size) != 0 ||
+    if (udpFd_ < 0) return 0;
+    int rcvBufBytes = 256 * 1024;
+    (void)::setsockopt(udpFd_, SOL_SOCKET, SO_RCVBUF, &rcvBufBytes, sizeof(rcvBufBytes));
+    if (::bind(udpFd_, reinterpret_cast<sockaddr*>(&local), size) != 0 ||
         ::connect(udpFd_, reinterpret_cast<sockaddr*>(&peer), size) != 0 ||
-        ::getsockname(udpFd_, reinterpret_cast<sockaddr*>(&local), &size) != 0) return 0;
+        ::getsockname(udpFd_, reinterpret_cast<sockaddr*>(&local), &size) != 0) {
+        ::close(udpFd_);
+        udpFd_ = -1;
+        return 0;
+    }
     return ntohs(local.sin_port);
 }
 
@@ -269,15 +279,17 @@ std::string StreamSession::controlLoop() {
             uint16_t requestedControl = static_cast<uint16_t>(payload[0] << 8 | payload[1]);
             uint8_t requestedAudio = payload[2];
             uint32_t required = readU32(payload, 4);
-            bool supportedFormat = float32Wired(format_);
+            bool supportedFormat = supportedAudioFormat(format_);
+            bool isFloat32 = format_.sampleFormat == 3;
             uint32_t supported = p5c::kCapAuthenticatedStatus | p5c::kCapPlaybackProgress | p5c::kCapTerminalCause |
                                  (supportedFormat ? p5c::kCapAudioV2 | p5c::kCapAudioFloat32 | (wireless ? 0 : p5c::kCapAudioAdbStream)
                                                   : 0);
             if (intentNonce_) supported |= p5c::kCapConnectionIntent;
-            constexpr uint32_t kWiredRequired = p5c::kCapAudioAdbStream | p5c::kCapAudioV2 | p5c::kCapAudioFloat32;
+            uint32_t wiredRequired = p5c::kCapAudioAdbStream | p5c::kCapAudioV2 |
+                                     (isFloat32 ? p5c::kCapAudioFloat32 : 0);
             bool compatible = requestedControl == p5c::kManagementControlMajor &&
                               requestedAudio == p5c::kAudioProtocolMajor && (required & ~supported) == 0 &&
-                              supportedFormat && (wireless || (required & kWiredRequired) == kWiredRequired);
+                              supportedFormat && (wireless || (required & wiredRequired) == wiredRequired);
             Bytes info = p5c::capabilitiesInfoPayload(command->sequence, p5c::kManagementControlMajor,
                                                       p5c::kAudioProtocolMajor,
                                                       compatible ? kResultOk : kResultRejected, supported, kVersionCode);
@@ -285,7 +297,7 @@ std::string StreamSession::controlLoop() {
                                                             sessionId_, ackSequence++, p5c::kCapabilitiesInfo, info)))
                 return "control write failed";
             if (!supportedFormat)
-                return "audio needs a Float32 profile (HiFi or Hi-Res), negotiated profile " +
+                return "audio needs Standard (PCM16) or a Float32 profile (HiFi or Hi-Res), negotiated profile " +
                        std::to_string(format_.profile);
             if (!compatible) return "capabilities rejected";
             capabilitiesAccepted = true;
@@ -343,7 +355,8 @@ std::string StreamSession::controlLoop() {
                 if (!sink_.open(format_)) {
                     // Answered RESULT_FAILED like Java, so the PC reports a START failure, then the session ends.
                     std::string reason = sink_.failureReason();
-                    endError = kOutputOpenError + std::to_string(format_.sampleRate) + " Hz Float32 " +
+                    endError = kOutputOpenError + std::to_string(format_.sampleRate) + " Hz " +
+                               (format_.sampleFormat == 1 ? "PCM16 " : "Float32 ") +
                                std::to_string(format_.channels) + "ch " + (format_.mode == 1 ? "fast" : "normal") +
                                (reason.empty() ? "" : ": " + reason);
                     result = kResultFailed;
