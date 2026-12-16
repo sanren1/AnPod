@@ -244,12 +244,12 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   useEffect(() => {
     invalidateBindingReset();
     const next = usbDevices.some(device => device.serial === serial) ? serial
-      : receiverManagerOnly && usbDevices.some(device => device.serial === initialReceiverSerial) ? initialReceiverSerial
+      : (receiverManagerOnly || setupWizard) && usbDevices.some(device => device.serial === initialReceiverSerial) ? initialReceiverSerial
         : receiverManagerOnly && usbDevices.length === 1 ? usbDevices[0].serial
         : !receiverManagerOnly && usbDevices.length === 1 ? usbDevices[0].serial : "";
     setSerial(next);
     onReceiverSerialChange(next);
-  }, [receiverDeviceKey, receiverManagerOnly, initialReceiverSerial]);
+  }, [receiverDeviceKey, receiverManagerOnly, setupWizard, initialReceiverSerial]);
   const readReceiverInterfaces = async (deviceSerial: string, generation: number) => {
     const values = await invokeApp<ReceiverIpv4Interface[]>("receiver_network_interfaces", { serial: deviceSerial });
     if (receiverGeneration.current !== generation || serialRef.current !== deviceSerial) return;

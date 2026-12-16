@@ -198,6 +198,10 @@
 .help-dialog > .dialog-secondary { display: flex; margin: 18px 16px 0 auto; }
 .diagnostics-dialog { width: min(560px, calc(100vw - 28px)); }
 .diagnostic-overview { margin: 15px 18px 0; }
+.diagnostic-check { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.diagnostic-check h3 { margin: 0; font-size: 15px; }
+.diagnostic-overview > p[role="status"] { margin: 6px 0; line-height: 1.5; }
+.diagnostic-overview .dialog-footnote { margin: 0 0 12px; }
 .diagnostic-overview dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; }
 .diagnostic-overview dl > div { min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .diagnostic-overview dl > div:first-child { grid-column: 1 / -1; }

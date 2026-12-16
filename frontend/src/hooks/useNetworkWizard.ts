@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { preflight, preflightMessage } from "../preflight";
 import { strings } from "../strings";
 import { isDesktop, invokeApp, hasActiveSession, endpointFitsInterface } from "../appRuntime";
 import type { Snapshot, PrivateIpv4Interface, NetworkCandidate, HostDiscoverySnapshot, NetworkStartRequest, OperationResult, Panel, ConfirmRequest } from "../appTypes";
 
 /** Wireless (LAN) connection flow: network dialog state, starting/cancelling a network start, and the
  * phone connection-offer listener. */
-export function useNetworkWizard({ active, apply, cancelOperationLockRef, cleanupPending, notify, panel, panelRef, setCancelPending, setConfirm, setNetworkDialogError, setPanel, setSnapshot, setWorking, snapshot, snapshotRefreshGenerationRef, wirelessUdpMode, working }: {
+export function useNetworkWizard({ active, apply, bindingProfiles, cancelOperationLockRef, cleanupPending, notify, panel, panelRef, setCancelPending, setConfirm, setNetworkDialogError, setPanel, setSnapshot, setWorking, snapshot, snapshotRefreshGenerationRef, wirelessUdpMode, working }: {
   active: boolean;
+  bindingProfiles: Record<string, { platform?: string }> | null;
   apply: (value: Snapshot) => void;
   cancelOperationLockRef: RefObject<boolean>;
   cleanupPending: boolean;
@@ -89,13 +91,17 @@ export function useNetworkWizard({ active, apply, cancelOperationLockRef, cleanu
   useEffect(() => {
     if (networkStartPending && panel !== networkStartPanel.current) void cancelNetworkStart();
   }, [panel, networkStartPending]);
-  const startNetworkOperation = async (operation: () => Promise<Snapshot>) => {
+  const startNetworkOperation = async (operation: () => Promise<Snapshot>, bindingReference?: string, serial?: string) => {
     const generation = ++networkStartGeneration.current;
     networkStartPendingRef.current = true;
     networkStartPanel.current = panelRef.current;
     setNetworkStartPending(true);
     setWorking(true);
     try {
+      const platform = bindingReference ? bindingProfiles?.[bindingReference]?.platform ?? "android" : "android";
+      const check = await preflight({ platform, route: "udp", bindingReference, serial });
+      if (generation !== networkStartGeneration.current || panelRef.current !== networkStartPanel.current) return null;
+      if (check.status !== "ready") throw new Error(preflightMessage(check));
       const next = await operation();
       if (generation !== networkStartGeneration.current) return null;
       apply(next);
@@ -116,7 +122,7 @@ export function useNetworkWizard({ active, apply, cancelOperationLockRef, cleanu
     const generation = networkStartGeneration.current + 1;
     try {
       return await startNetworkOperation(
-        () => invokeApp<Snapshot>("start_network_audio", { ...request }),
+        () => invokeApp<Snapshot>("start_network_audio", { ...request }), request.bindingReference, request.bootstrapSerial,
       );
     } catch (error) {
       if (!String(error).includes("receiver_requires_connection_offer:")) throw error;
@@ -396,7 +402,7 @@ export function useNetworkWizard({ active, apply, cancelOperationLockRef, cleanu
     setNetworkDialogError("");
     try {
       const next = await startNetworkOperation(
-        () => invokeApp<Snapshot>("accept_wireless_connection_offer", { offerId, bindingReference }),
+        () => invokeApp<Snapshot>("accept_wireless_connection_offer", { offerId, bindingReference }), bindingReference,
       );
       if (!next) return;
       setPanel(null);

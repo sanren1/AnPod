@@ -5,6 +5,22 @@
 .home-choice-section .fluid-segmented-control > button { min-height: 38px; padding: 4px 5px; border-radius: 8px; font-size: 13px; line-height: 18px; }
 .home-quality-section { padding-bottom: 8px; }
 
+/* Keep all four controls visible above the playback dock in the default window. */
+@media (max-height: 660px) {
+  .main-scroll { padding-block: 5px; }
+  .main-scroll .connection-section, .main-scroll .home-choice-section, .wired-mode-section .mode-row {
+    display: grid; grid-template-columns: 22% minmax(0, 1fr); gap: 0 8px; align-items: center;
+  }
+  .main-scroll .connection-section { padding: 0; margin-top: 5px; }
+  .main-scroll .wired-mode-section { margin-top: 2px; }
+  .wired-mode-section .mode-row .fluid-segmented-control { width: 100%; }
+  .main-scroll .home-choice-section { padding: 3px 0 0; }
+  .main-scroll .home-choice-section > h2, .wired-mode-section .mode-row h3 { margin: 0; }
+  .main-scroll .dialog-footnote, .main-scroll .connection-hint { grid-column: 1 / -1; }
+  .app-shell .status-hero { padding-block: 5px; gap: 2px; }
+  .app-shell .status-hero > .text-button { min-height: 30px; }
+}
+
 /* Refresh the existing connection controls without changing their snapshot-confirmed behavior. */
 .fluid-segmented-control.transport-switch { min-height: 40px; border-radius: 11px; }
 .fluid-segmented-control.mode-switch { width: 100%; min-height: 44px; border-radius: 10px; }
@@ -46,6 +62,10 @@
 .status-hero { gap: 5px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .status-hero .status-line { min-height: 26px; gap: 9px; color: var(--text); font-size: 15px; font-weight: 650; }
 .status-hero .status-dot { width: 9px; height: 9px; }
+.status-line .icon-button { margin-left: auto; flex-shrink: 0; }
+.status-hero .playback-format { min-width: 0; max-width: 100%; justify-self: start; }
+.playback-format span { overflow: hidden; text-overflow: ellipsis; }
+.playback-format svg { flex-shrink: 0; transform: rotate(-90deg); }
 .status-hero .main-action { min-height: 44px; margin: 1px 0 0; border-radius: 10px; font-size: 15px; }
 .status-hero .status-description { margin: 0; }
 .status-hero .primary-button:not(.main-action) { min-height: 42px; }

@@ -1798,6 +1798,25 @@ async fn wireless_adb_resolves_the_unique_paired_usb_binding_across_ip_changes()
     let material = test_binding_material();
     write_test_binding_file(&binding_dir.join(format!("{reference}.dat")), &material).unwrap();
     let usb = FakeAdb::with_serial(true, files.digest.clone(), "USB-PAIRED");
+    for phone in [None, Some("ff".repeat(32))] {
+        usb.0.lock().unwrap().binding_commitment = phone.clone();
+        let error = adb_binding_material_with(
+            &usb,
+            "USB-PAIRED",
+            "usb",
+            &data_dir,
+            &files.apk,
+            &files.metadata,
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("pairing must be checked");
+        assert!(matches!(
+            (phone, error),
+            (None, AdbBindingError::Unpaired) | (Some(_), AdbBindingError::Mismatch(_))
+        ));
+    }
     usb.0.lock().unwrap().binding_commitment = Some(hex_digest(&material.commitment()));
     let (usb_reference, usb_material) = adb_binding_material_with(
         &usb,
@@ -1846,7 +1865,7 @@ async fn wireless_adb_rejects_wrong_or_ambiguous_binding_commitments() {
     write_test_binding_file(&binding_dir.join(format!("{reference}.dat")), &material).unwrap();
     let adb = FakeAdb::with_serial(true, files.digest.clone(), "192.0.2.20:5555");
     adb.0.lock().unwrap().binding_commitment = Some("ff".repeat(32));
-    assert!(adb_binding_material_with(
+    assert!(matches!(adb_binding_material_with(
         &adb,
         "192.0.2.20:5555",
         "wifi",
@@ -1855,15 +1874,12 @@ async fn wireless_adb_rejects_wrong_or_ambiguous_binding_commitments() {
         &files.metadata,
         &CancellationToken::new(),
     )
-    .await
-    .err()
-    .unwrap()
-    .contains("没有唯一匹配"));
+    .await, Err(AdbBindingError::Mismatch(detail)) if detail.contains("没有唯一匹配")));
 
     let duplicate = binding_reference_for("USB-OTHER", TEST_USER);
     write_test_binding_file(&binding_dir.join(format!("{duplicate}.dat")), &material).unwrap();
     adb.0.lock().unwrap().binding_commitment = Some(hex_digest(&material.commitment()));
-    assert!(adb_binding_material_with(
+    assert!(matches!(adb_binding_material_with(
         &adb,
         "192.0.2.20:5555",
         "wifi",
@@ -1872,10 +1888,7 @@ async fn wireless_adb_rejects_wrong_or_ambiguous_binding_commitments() {
         &files.metadata,
         &CancellationToken::new(),
     )
-    .await
-    .err()
-    .unwrap()
-    .contains("匹配多个"));
+    .await, Err(AdbBindingError::Mismatch(detail)) if detail.contains("匹配多个")));
 }
 
 #[tokio::test]

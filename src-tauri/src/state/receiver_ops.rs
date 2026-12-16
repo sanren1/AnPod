@@ -1,6 +1,164 @@
 use super::*;
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preflight {
+    pub status: String,
+    pub detail: Option<String>,
+    pub installed_version: Option<u32>,
+}
+
+impl Preflight {
+    pub fn new(status: &str) -> Self {
+        Self {
+            status: status.into(),
+            detail: None,
+            installed_version: None,
+        }
+    }
+}
+
 impl AppState {
+    pub async fn preflight_connection(
+        &self,
+        target: &ConnectionTarget,
+    ) -> Result<Preflight, String> {
+        Ok(self
+            .check_connection(target, &CancellationToken::new())
+            .await
+            .unwrap_or_else(|error| Preflight {
+                detail: Some(error),
+                ..Preflight::new("unknown")
+            }))
+    }
+
+    pub(super) async fn check_connection(
+        &self,
+        target: &ConnectionTarget,
+        cancel: &CancellationToken,
+    ) -> Result<Preflight, String> {
+        token_check(cancel)?;
+        let binding = target.binding_reference.as_deref();
+        let route = target.route.as_str();
+        if route == "aoa" || (route == "udp" && target.serial.is_none()) {
+            let Some(reference) = binding else {
+                return Ok(Preflight::new("pair"));
+            };
+            let profiles = self.receiver_binding_profiles()?;
+            let Some(profile) = profiles.get(reference) else {
+                return Ok(Preflight::new("identityMismatch"));
+            };
+            if profile.platform != target.platform {
+                return Ok(Preflight::new("identityMismatch"));
+            }
+            if route == "aoa" {
+                let Some(id) = target.target_id.as_ref() else {
+                    return Ok(Preflight::new("chooseDevice"));
+                };
+                if !self
+                    .list_aoa_targets()
+                    .await?
+                    .iter()
+                    .any(|item| &item.id == id)
+                {
+                    return Ok(Preflight::new("offline"));
+                }
+            }
+            // A fresh UDP discovery or incoming offer can precede the presence cache.
+            // Authentication on the chosen endpoint remains mandatory.
+            return Ok(Preflight::new("ready"));
+        }
+        let Some(serial) = target.serial.as_deref() else {
+            return Ok(Preflight::new("chooseDevice"));
+        };
+        let device = self
+            .view
+            .lock()
+            .expect("view lock")
+            .devices
+            .iter()
+            .find(|d| d.serial == serial)
+            .cloned();
+        let Some(device) = device else {
+            return Ok(Preflight::new("offline"));
+        };
+        let actual = if connects_over_hdc(&device) {
+            "hdc"
+        } else if device.transport == "wifi" {
+            "wifiAdb"
+        } else {
+            "usbAdb"
+        };
+        let bootstrap = route == "udp" && actual == "usbAdb";
+        if device.platform != target.platform || (route != actual && !bootstrap) {
+            return Ok(Preflight::new("identityMismatch"));
+        }
+        if !device.connectable {
+            return Ok(Preflight::new(if device.state == "unauthorized" {
+                "authorize"
+            } else {
+                "offline"
+            }));
+        }
+        if route == "hdc" || target.backend.as_deref() == Some("legacy") {
+            return Ok(Preflight::new("ready"));
+        }
+        let Some(version) =
+            receiver::installed_version_code(&self.adb_path, serial, cancel).await?
+        else {
+            return Ok(Preflight::new("install"));
+        };
+        let mut result = Preflight {
+            installed_version: Some(version),
+            ..Preflight::new("ready")
+        };
+        if route == "usbAdb" {
+            let reference = receiver::binding_reference(&self.adb_path, serial, cancel).await?;
+            if binding.is_some_and(|expected| expected != reference) {
+                result.status = "identityMismatch".into();
+                return Ok(result);
+            }
+            if !self.receiver_binding_references()?.contains(&reference) {
+                result.status = "pair".into();
+                return Ok(result);
+            }
+        }
+        let (bundled, _, _) = receiver::local_upgrade_candidate(
+            &self.receiver_apk_path,
+            &self.receiver_metadata_path,
+        )?;
+        if version < bundled {
+            result.status = "upgrade".into();
+        } else if route == "wifiAdb" && self.receiver_binding_choices(true)?.is_empty() {
+            result.status = "pair".into();
+        } else if !bootstrap {
+            use receiver::AdbBindingError;
+            match receiver::adb_binding_material(
+                &self.adb_path,
+                serial,
+                &device.transport,
+                &self.data_dir,
+                &self.receiver_apk_path,
+                &self.receiver_metadata_path,
+                cancel,
+            )
+            .await
+            {
+                Ok((reference, _)) if binding.is_some_and(|expected| expected != reference) => {
+                    result.status = "identityMismatch".into();
+                }
+                Ok(_) => {}
+                Err(AdbBindingError::Unpaired) => result.status = "pair".into(),
+                Err(AdbBindingError::Mismatch(detail)) => {
+                    result.status = "identityMismatch".into();
+                    result.detail = Some(detail.into());
+                }
+                Err(AdbBindingError::Query(error)) => return Err(error),
+            }
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn begin_receiver_operation<'a>(
         &'a self,
         reject_active_audio: bool,
@@ -435,6 +593,10 @@ impl AppState {
                 self.drop_offer_listener_for(&expected.binding_reference);
             }
         }
+        let result = result.and_then(|reset| {
+            self.clear_connection_history(&expected.binding_reference)?;
+            Ok(reset)
+        });
         self.finish_operation(generation);
         result
     }

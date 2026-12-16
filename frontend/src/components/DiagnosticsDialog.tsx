@@ -2,11 +2,20 @@ import { useState } from "react";
 import { Copy, Download, ExternalLink } from "lucide-react";
 import { strings } from "../strings";
 import type { Snapshot } from "../appTypes";
-import { invokeApp, hasActiveSession, intendedConnectionLabel, actualConnectionLabel, bindingReferenceLabel, playbackModeLabel, readableStatus, CAP_PLAYBACK_PROGRESS } from "../appRuntime";
+import { invokeApp, silenceAdvice, hasActiveSession, intendedConnectionLabel, actualConnectionLabel, bindingReferenceLabel, playbackModeLabel, readableStatus, CAP_PLAYBACK_PROGRESS } from "../appRuntime";
 import { Modal } from "./Modal";
 import { ErrorDetails } from "./Modal";
 
-export function DiagnosticsDialog({ snapshot, onClose, returnFocusTarget }: { snapshot: Snapshot; onClose: () => void; returnFocusTarget?: () => HTMLElement | null }) {
+export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTarget }: { snapshot: Snapshot; onRecheck: () => Promise<void>; onClose: () => void; returnFocusTarget?: () => HTMLElement | null }) {
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
+  const recheck = async () => {
+    setChecking(true);
+    setCheckError("");
+    try { await onRecheck(); }
+    catch (error) { setCheckError(String(error)); }
+    finally { setChecking(false); }
+  };
   const capabilities = snapshot.sessionCapabilities;
   const diagnostic = snapshot.playbackDiagnostics;
   const [exporting, setExporting] = useState(false);
@@ -94,6 +103,13 @@ export function DiagnosticsDialog({ snapshot, onClose, returnFocusTarget }: { sn
   </section>;
   return <Modal title={strings.diagnostics.dialogTitle} onClose={onClose} className="diagnostics-dialog" returnFocusTarget={returnFocusTarget}>
     <section className="diagnostic-overview" aria-label={strings.diagnostics.currentState}>
+      <div className="diagnostic-check">
+        <h3>{strings.app.silenceTitle}</h3>
+        <button className="text-button" type="button" disabled={checking} onClick={() => void recheck()}>{checking ? strings.app.checking : strings.app.recheck}</button>
+      </div>
+      <p role="status">{silenceAdvice(snapshot)}</p>
+      <p className="dialog-footnote">{strings.app.checkSource}</p>
+      {checkError && <ErrorDetails summary={strings.app.checkFailed} details={checkError} />}
       <dl><div><dt>{strings.diagnostics.state}</dt><dd>{readableStatus(snapshot, snapshot.canDisconnect && snapshot.state === "error")}</dd></div>
         <div><dt>{strings.diagnostics.actualConnection}</dt><dd>{active ? actualConnectionLabel(snapshot) : strings.diagnostics.notConnected}</dd></div>
         <div><dt>{strings.diagnostics.playbackMode}</dt><dd>{playbackModeLabel(snapshot.settings.playbackMode)}</dd></div></dl>

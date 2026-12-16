@@ -199,6 +199,7 @@ impl AppState {
                 .forget(reference);
             self.drop_offer_listener_for(reference);
         }
+        let result = result.and_then(|_| self.clear_connection_history(reference));
         self.finish_operation(generation);
         result
     }
@@ -212,6 +213,7 @@ impl AppState {
             .and_then(hdc_fport_remove_result)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_hdc_stream_inner(
         &self,
         app: &AppHandle,
@@ -220,6 +222,7 @@ impl AppState {
         token: &CancellationToken,
         play_on_phone: bool,
         settings: AppSettings,
+        allow_pairing: bool,
     ) -> Result<String, String> {
         let profile = hdc_wired_profile(&settings)?;
         let result = self
@@ -231,6 +234,7 @@ impl AppState {
                 play_on_phone,
                 settings,
                 profile,
+                allow_pairing,
             )
             .await;
         match &result {
@@ -254,6 +258,7 @@ impl AppState {
         play_on_phone: bool,
         settings: AppSettings,
         profile: u8,
+        allow_pairing: bool,
     ) -> Result<String, String> {
         use crate::aoa_owner::AoaOwner;
 
@@ -367,9 +372,13 @@ impl AppState {
         let (mut stream, material) = if pc_has_material && tablet_has_binding {
             (stream, material)
         } else {
+            if !allow_pairing {
+                return Err("平板配对已失效，请通过 USB 选择平板并重新配对。".into());
+            }
             // Spec 15.5: one side lost its binding, so pair afresh. The tablet pins the
             // hostId it was launched with, so a re-pair keeps it and renews everything else.
             forget_harmony_binding(&self.data_dir, &reference)?;
+            self.clear_connection_history(&reference)?;
             let material = if pc_has_material {
                 material
                     .regenerate_keeping_host()

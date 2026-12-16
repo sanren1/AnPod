@@ -1,12 +1,13 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
-import { invokeApp } from "../appRuntime";
+import { adbTarget, preflight, preflightMessage } from "../preflight";
+import { invokeApp, requiresSetup } from "../appRuntime";
 import type { Device, Snapshot, Panel } from "../appTypes";
 import type { useNetworkWizard } from "./useNetworkWizard";
 import type { useReceiverInstall } from "./useReceiverInstall";
 
 /** Main button and direct connect/disconnect actions, including the cancellable connection start. */
-export function useMainAction({ active, apply, cancelNetworkStart, cancelOperationLockRef, cleanupPending, dismissNotice, mainListenerGenerationRef, mainListenerPending, networkStartPending, notify, offerListenerChoice, openAoaDialog, openNetworkDialog, pairedPhoneCount, receiverOperationBusy, selected, setBackgroundStartMode, setCancelPending, setMainListenerPending, setPanel, setWorking, snapshot, startMainScreenWaiting, stopOfferListener, wiredMode, wirelessUdpMode, working }: {
+export function useMainAction({ active, apply, cancelNetworkStart, cancelOperationLockRef, cleanupPending, dismissNotice, mainListenerGenerationRef, mainListenerPending, networkStartPending, notify, offerListenerChoice, openAoaDialog, openNetworkDialog, pairedPhoneCount, chooseFirst, checks, panelRef, setReceiverManagerSerial, receiverOperationBusy, selected, setBackgroundStartMode, setCancelPending, setMainListenerPending, setPanel, setWorking, snapshot, startMainScreenWaiting, stopOfferListener, wiredMode, wirelessUdpMode, working }: {
   active: boolean;
   apply: (value: Snapshot) => void;
   cancelNetworkStart: ReturnType<typeof useNetworkWizard>["cancelNetworkStart"];
@@ -21,6 +22,10 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
   openAoaDialog: (disconnectCurrent?: boolean) => Promise<void>;
   openNetworkDialog: ReturnType<typeof useNetworkWizard>["openNetworkDialog"];
   pairedPhoneCount: number | null;
+  chooseFirst: boolean;
+  checks: Record<string, import("../appTypes").Preflight>;
+  panelRef: RefObject<Panel | null>;
+  setReceiverManagerSerial: (serial: string) => void;
   receiverOperationBusy: ReturnType<typeof useReceiverInstall>["receiverOperationBusy"];
   selected: Device | undefined;
   setBackgroundStartMode: ReturnType<typeof useNetworkWizard>["setBackgroundStartMode"];
@@ -37,6 +42,16 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
 }) {
   const cancellableConnectionStart = useRef(false);
   const connectionStartGeneration = useRef(0);
+  const beginStart = () => {
+    cancellableConnectionStart.current = true;
+    setWorking(true);
+    return ++connectionStartGeneration.current;
+  };
+  const finishStart = (generation: number) => {
+    if (generation !== connectionStartGeneration.current) return;
+    cancellableConnectionStart.current = false;
+    setWorking(false);
+  };
   const cancelPendingConnection = async () => {
     if (cancelOperationLockRef.current) return;
     cancelOperationLockRef.current = true;
@@ -47,8 +62,7 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       cancellableConnectionStart.current = false;
       setWorking(false);
       apply(cancelled);
-    } catch (error) { throw error; }
-    finally { cancelOperationLockRef.current = false; setCancelPending(false); }
+    } finally { cancelOperationLockRef.current = false; setCancelPending(false); }
   };
   const setOutput = async (output: "computer" | "phone") => {
     if (!snapshot) return;
@@ -61,24 +75,7 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       setPanel(snapshot.connectionTransport === "wireless" ? "pair" : "help");
       return;
     }
-    if (output === "phone" && !active && selected) {
-      const generation = ++connectionStartGeneration.current;
-      cancellableConnectionStart.current = true;
-      setWorking(true);
-      try {
-        const result = await invokeApp<{ success: boolean; message: string; snapshot: Snapshot }>("connect_device", { serial: selected.serial });
-        if (connectionStartGeneration.current !== generation) return;
-        apply(result.snapshot);
-        if (!result.success) notify(result.message);
-      } catch (error) { if (connectionStartGeneration.current === generation) notify(String(error)); }
-      finally {
-        if (connectionStartGeneration.current === generation) {
-          cancellableConnectionStart.current = false;
-          setWorking(false);
-        }
-      }
-      return;
-    }
+    if (output === "phone" && !active && selected) return connect("connect_device");
     setWorking(true);
     try { apply(await invokeApp<Snapshot>("set_output", { output })); }
     catch (error) { notify(String(error)); }
@@ -96,7 +93,23 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
     finally { setWorking(false); }
   };
 
-  const needsFirstSetup = pairedPhoneCount === 0 && !active && !cleanupPending && !selected?.connectable;
+  const direct = snapshot?.connectionTransport === "usb" && wiredMode === "aoa";
+  const legacy = !direct && snapshot?.settings.audioBackend === "legacy";
+  const usb = snapshot?.connectionTransport === "usb" && selected && selected.transport !== "wifi" && selected.platform !== "harmony" ? selected : undefined;
+  const needsFirstSetup = !active && !cleanupPending && !chooseFirst && !legacy && (usb?.connectable
+    ? requiresSetup(checks[usb.serial]?.status, pairedPhoneCount)
+    : !selected && pairedPhoneCount === 0);
+  const setup = (serial = "") => {
+    setBackgroundStartMode(false);
+    setReceiverManagerSerial(serial);
+    setPanel("setup");
+  };
+  const openDirect = () => {
+    if (chooseFirst) setPanel("device");
+    else if (usb) void connect("aoa");
+    else if (needsFirstSetup) setup();
+    else void openAoaDialog();
+  };
   const runMainAction = () => {
     if (!snapshot) return;
     if (networkStartPending) {
@@ -109,42 +122,56 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       void stopOfferListener();
     } else if (cleanupPending || (active && (snapshot.state === "managementOnly" || snapshot.output === "phone"))) {
       void disconnect();
-    } else if (needsFirstSetup) {
-      setBackgroundStartMode(false);
-      setPanel("setup");
-    } else if (!active && snapshot.connectionTransport === "usb" && wiredMode === "aoa") {
-      void openAoaDialog();
+    } else if (!active && direct) {
+      openDirect();
+    } else if (!active && chooseFirst && !wirelessUdpMode) {
+      setPanel("device");
+    } else if (needsFirstSetup && !usb) {
+      setup();
     } else if (!active && wirelessUdpMode) {
       void startMainScreenWaiting();
-    } else if (active || selected?.connectable) {
+    } else if (active || selected) {
       void setOutput("phone");
     } else {
       setPanel(snapshot.connectionTransport === "usb" ? "help" : "pair");
     }
   };
 
-  const connectOnly = async () => {
+  const currentSerial = useRef(selected?.serial);
+  useEffect(() => { currentSerial.current = selected?.serial; }, [selected?.serial]);
+  const connect = async (command: "connect_device_only" | "connect_device" | "aoa") => {
     if (!snapshot) return;
     if (wirelessUdpMode) {
       openNetworkDialog(); return;
     }
-    if (!selected?.connectable) return;
-    const generation = ++connectionStartGeneration.current;
-    cancellableConnectionStart.current = true;
-    setWorking(true);
+    if (!selected) return;
+    const panel = panelRef.current;
+    const generation = beginStart();
     try {
-      const result = await invokeApp<{ success: boolean; message: string; snapshot: Snapshot }>("connect_device_only", { serial: selected.serial });
+      const check = await preflight(adbTarget(selected, command === "aoa" ? "receiver" : snapshot.settings.audioBackend));
+      if (connectionStartGeneration.current !== generation || cancelOperationLockRef.current
+        || panelRef.current !== panel || currentSerial.current !== selected.serial) return;
+      if (requiresSetup(check.status, null)) return setup(usb?.serial);
+      if (check.status === "upgrade") {
+        setReceiverManagerSerial(usb?.serial ?? "");
+        setPanel("receiver");
+        return;
+      }
+      if (check.status !== "ready") {
+        notify(preflightMessage(check));
+        return;
+      }
+      if (command === "aoa") {
+        cancellableConnectionStart.current = false;
+        return await openAoaDialog();
+      }
+      const result = await invokeApp<{ success: boolean; message: string; snapshot: Snapshot }>(command, { serial: selected.serial });
       if (connectionStartGeneration.current !== generation) return;
       apply(result.snapshot);
       if (!result.success) notify(result.message);
     } catch (error) { if (connectionStartGeneration.current === generation) notify(String(error)); }
-    finally {
-      if (connectionStartGeneration.current === generation) {
-        cancellableConnectionStart.current = false;
-        setWorking(false);
-      }
-    }
+    finally { finishStart(generation); }
   };
 
-  return { cancelPendingConnection, cancellableConnectionStart, connectOnly, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput };
+  return { beginStart, finishStart, cancelPendingConnection, cancellableConnectionStart, connectOnly: () => connect("connect_device_only"), openDirect, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput };
 }

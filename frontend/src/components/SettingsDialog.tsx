@@ -4,15 +4,15 @@ import type { Settings, Snapshot } from "../appTypes";
 import { Smartphone } from "lucide-react";
 import { ErrorDetails, Modal } from "./Modal";
 import { SettingToggle } from "./SettingToggle";
-import { hasActiveSession } from "../appRuntime";
+import { formatNegotiatedAudio, hasActiveSession } from "../appRuntime";
 
 type SettingsTab = "general" | "audio" | "connection" | "about";
 export type PcUpdateState = { phase: "idle" | "checking" | "downloading" | "installing" | "ready" | "error"; currentVersion?: string; latestVersion?: string; available?: boolean; prepared?: boolean; releaseUrl?: string; assetName?: string; assetSize?: number; failedAction?: "check" | "download" | "install" | "open" | "status"; errorMessage?: string; installResult?: { status: "installed" | "failed" | "rolledBack" | "rollbackFailed"; message: string } };
 
-export function SettingsDialog({ snapshot, udpBackendFixed, aoaSession, busy, updateState, onCheckUpdate, onDownloadUpdate, onInstallUpdate, onOpenUpdateDownload, onOpenUpdateRelease, onLoadUpdateStatus, onSetOption, onOpenReceiverManager, onSave, onClose }: { snapshot: Snapshot; udpBackendFixed: boolean; aoaSession: boolean; busy: boolean; updateState: PcUpdateState; onCheckUpdate: () => void; onDownloadUpdate: () => void; onInstallUpdate: () => void; onOpenUpdateDownload: () => void; onOpenUpdateRelease: () => void; onLoadUpdateStatus: () => void; onSetOption: (kind: "wirelessProtocol" | "audioBackend", value: string) => Promise<void>; onOpenReceiverManager: () => void; onSave: (key: keyof Settings, value: unknown) => Promise<void>; onClose: () => void }) {
+export function SettingsDialog({ initialTab = "general", snapshot, udpBackendFixed, aoaSession, busy, updateState, onCheckUpdate, onDownloadUpdate, onInstallUpdate, onOpenUpdateDownload, onOpenUpdateRelease, onLoadUpdateStatus, onSetOption, onOpenReceiverManager, onSave, onClose }: { initialTab?: SettingsTab; snapshot: Snapshot; udpBackendFixed: boolean; aoaSession: boolean; busy: boolean; updateState: PcUpdateState; onCheckUpdate: () => void; onDownloadUpdate: () => void; onInstallUpdate: () => void; onOpenUpdateDownload: () => void; onOpenUpdateRelease: () => void; onLoadUpdateStatus: () => void; onSetOption: (kind: "wirelessProtocol" | "audioBackend", value: string) => Promise<void>; onOpenReceiverManager: () => void; onSave: (key: keyof Settings, value: unknown) => Promise<void>; onClose: () => void }) {
   const [savingKeys, setSavingKeys] = useState<Set<keyof Settings>>(() => new Set());
   const [saveError, setSaveError] = useState(false);
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const updateStatusLoaded = useRef(false);
   useEffect(() => {
@@ -39,17 +39,8 @@ export function SettingsDialog({ snapshot, udpBackendFixed, aoaSession, busy, up
     catch { setSaveError(true); }
     finally { setSavingKeys(current => { const next = new Set(current); next.delete(key); return next; }); }
   };
-  const negotiated = snapshot.negotiatedAudioFormat;
   const mix = snapshot.windowsMixFormat;
   const android = snapshot.androidOutputFormat;
-  const actualFormat = negotiated
-    ? [
-      `${negotiated.sampleRateHz / 1000} kHz`,
-      strings.app.audioSampleFormats[negotiated.sampleFormat],
-      `${negotiated.channels} ch`,
-      ...(negotiated.sampleFormat === "float32le" ? [] : [`${negotiated.validBitsPerSample} ${strings.app.validBits}`]),
-    ].join(" · ")
-    : strings.app.audioFormatNotConfirmed;
   const mixFormat = mix
     ? [
       mix.sampleRate === null ? strings.app.audioFormatUnknown : `${mix.sampleRate / 1000} kHz`,
@@ -98,7 +89,8 @@ export function SettingsDialog({ snapshot, udpBackendFixed, aoaSession, busy, up
       </section></div>
       <div className="settings-tab-panel" role="tabpanel" id="settings-panel-audio" aria-labelledby="settings-tab-audio" tabIndex={0} hidden={tab !== "audio"}><section className="settings-group settings-audio" aria-label={strings.app.settingsAudio}>
         <dl className="audio-quality-status">
-          <div><dt>{strings.app.actualTransportFormat}</dt><dd>{actualFormat}</dd></div>
+          <div><dt>{strings.app.requestedQuality}</dt><dd>{strings.app.audioQualityShortLabels[settings.audioQuality]}</dd></div>
+          <div><dt>{strings.app.actualTransportFormat}</dt><dd>{formatNegotiatedAudio(snapshot.negotiatedAudioFormat)}</dd></div>
           <div><dt>{strings.app.windowsMixFormat}</dt><dd>{mixFormat}</dd></div>
           <div><dt>{strings.app.androidOutputFormat}</dt><dd>{outputFormat}</dd></div>
         </dl>

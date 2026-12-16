@@ -275,13 +275,26 @@ impl AppState {
         target_id: &str,
         binding_reference: &str,
     ) -> Result<AppSnapshot, String> {
+        self.start_aoa_audio_reserved(app, target_id, binding_reference, None)
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn start_aoa_audio_reserved(
+        &self,
+        app: &AppHandle,
+        target_id: &str,
+        binding_reference: &str,
+        reservation: Option<(u64, CancellationToken)>,
+    ) -> Result<AppSnapshot, String> {
         if !valid_binding_reference(binding_reference) {
             return Err("请选择有效的已保存 Receiver 绑定。".into());
         }
         if load_binding_profile(&self.data_dir, binding_reference).platform != "android" {
             return Err("USB Direct 只能连接安卓手机绑定。".into());
         }
-        let (generation, token) = self.start_operation();
+        let reconnect = reservation.is_some();
+        let (generation, token) = reservation.unwrap_or_else(|| self.start_operation());
         crate::applog::info(
             "connect",
             "usb_direct.phase",
@@ -339,7 +352,8 @@ impl AppState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .settings
                 .clone();
-            if settings.preferred_transport != "Usb" || settings.wired_mode != "aoa" {
+            if !reconnect && (settings.preferred_transport != "Usb" || settings.wired_mode != "aoa")
+            {
                 return Err("请先选择 USB Direct 有线模式。".into());
             }
             validate_audio_quality(&settings.audio_quality)?;
@@ -378,10 +392,7 @@ impl AppState {
                 return Err(error);
             }
             token_check(&token)?;
-            if let Err(error) = self.remember_usb_direct_target(target_id, binding_reference) {
-                let _ = owner.stop();
-                return Err(error);
-            }
+
             let session_generation = NEXT_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed);
             let owner_snapshot = owner.snapshot();
             let cancel_signal = owner.cancel_signal();
@@ -440,6 +451,12 @@ impl AppState {
                 view.status_detail =
                     "已通过 USB Direct 完成 ANPB 绑定认证；音频使用独立 ANPD v2 会话。".into();
                 view.audio_bitrate_bps = Some(0);
+                self.remember_connection(
+                    &mut view,
+                    generation,
+                    &token,
+                    SuccessfulRoute::Direct(target_id, reconnect),
+                );
             }
             *self
                 .pcm_rate_sample

@@ -26,6 +26,37 @@ const snapshot = (overrides: Partial<Snapshot> = {}, settings: Partial<Snapshot[
   },
 });
 
+describe("playback snapshot", () => {
+  const streaming = snapshot({
+    state: "streaming", sessionSerial: "A", sessionGeneration: 1,
+    negotiatedAudioFormat: { codecVersion: 2, sampleFormat: "float32le", sampleRateHz: 48000,
+      channels: 2, validBitsPerSample: 32, bytesPerSample: 4, frameBytes: 8 },
+  }, { audioQuality: "hires" });
+
+  it("uses the current negotiated format without carrying over the previous session or guessing Hi-Res", () => {
+    expect(runtime.formatNegotiatedAudio(streaming.negotiatedAudioFormat)).toBe("48 kHz · Float32LE · 2 ch");
+    const next = snapshot({ sessionSerial: "B", sessionGeneration: 2 }, streaming.settings);
+    expect(runtime.formatNegotiatedAudio(next.negotiatedAudioFormat)).toBe(strings.app.audioFormatNotConfirmed);
+    expect(runtime.formatNegotiatedAudio(snapshot().negotiatedAudioFormat)).toBe(strings.app.audioFormatNotConfirmed);
+  });
+
+  it("prioritizes the session and output over receiver progress", () => {
+    const playing = { ...streaming, playbackDiagnostics: { playbackAdvancing: true } as Snapshot["playbackDiagnostics"] };
+    expect(runtime.silenceAdvice(snapshot())).toBe(strings.app.checkConnection);
+    expect(runtime.silenceAdvice({ ...playing, output: "computer" })).toBe(strings.app.checkOutput);
+    expect(runtime.silenceAdvice({ ...playing, state: "paused" })).toBe(strings.app.checkPaused);
+    expect(runtime.silenceAdvice({ ...playing, state: "managementOnly", output: "computer" })).toBe(strings.app.checkManagement);
+    expect(runtime.silenceAdvice(snapshot({ state: "reconnecting" }))).toBe(strings.app.checkRecovery);
+    expect(runtime.silenceAdvice(playing)).toBe(strings.app.checkAudibility);
+    expect(runtime.silenceAdvice(playing)).toMatch(/无法确认.*出声|cannot confirm.*sound/i);
+  });
+
+  it("does not infer progress from a format and distinguishes missing from stalled progress", () => {
+    expect(runtime.silenceAdvice(streaming)).toBe(strings.app.checkUnknown);
+    expect(runtime.silenceAdvice({ ...streaming, playbackDiagnostics: { playbackAdvancing: false } as Snapshot["playbackDiagnostics"] })).toBe(strings.app.checkStalled);
+  });
+});
+
 describe("IPv4 helpers", () => {
   it("validates endpoints", () => {
     expect(runtime.isIpv4Endpoint(" 192.168.1.5:5555 ")).toBe(true);
@@ -249,4 +280,13 @@ describe("offerBindingFor", () => {
     expect(runtime.offerBindingFor({ automaticBinding: "z" }, ["a"])).toBeNull();
     expect(runtime.offerBindingFor({ automaticBinding: null }, ["a", "b"])).toBeNull();
   });
+});
+
+it("首次设置按当前 USB 目标判断，其他手机的绑定不能替代本机配对", () => {
+  for (const count of [0, 1]) {
+    expect(runtime.requiresSetup("pair", count)).toBe(true);
+    expect(runtime.requiresSetup("install", count)).toBe(true);
+    expect(runtime.requiresSetup("ready", count)).toBe(false);
+    expect(runtime.requiresSetup("unknown", count)).toBe(false);
+  }
 });

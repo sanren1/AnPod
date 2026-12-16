@@ -468,7 +468,7 @@ impl AppState {
             self.recovering.store(false, Ordering::Release);
             return;
         }
-        let (same_session, adb_stream) = self
+        let (same_session, adb_stream, installed_receiver) = self
             .session
             .lock()
             .await
@@ -480,9 +480,10 @@ impl AppState {
                         && session.serial == serial
                         && session.reverse == session_key,
                     session.adb_stream_owner.is_some(),
+                    session.installed_receiver,
                 )
             })
-            .unwrap_or((false, false));
+            .unwrap_or_default();
         if !same_session {
             self.finish_operation(generation);
             self.recovering.store(false, Ordering::Release);
@@ -594,7 +595,18 @@ impl AppState {
                     .cloned()
                 {
                     if let Ok(result) = self
-                        .connect_locked(app, &device.serial, generation, &token, was_playing)
+                        .connect_target_locked(
+                            app,
+                            &device.serial,
+                            generation,
+                            &token,
+                            was_playing,
+                            Some(if installed_receiver {
+                                "receiver"
+                            } else {
+                                "legacy"
+                            }),
+                        )
                         .await
                     {
                         if result.success {

@@ -954,7 +954,14 @@ impl AppState {
             self.teardown(Some(app)).await?;
             let generation = self.operation_generation.load(Ordering::Acquire);
             let result = self
-                .connect_locked(app, &serial, generation, token, output == "phone")
+                .connect_target_locked(
+                    app,
+                    &serial,
+                    generation,
+                    token,
+                    output == "phone",
+                    Some("receiver"),
+                )
                 .await?;
             if result.success {
                 if output == "computer" {

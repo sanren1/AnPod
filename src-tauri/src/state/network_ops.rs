@@ -301,6 +301,7 @@ impl AppState {
                     else if management_only { "P5-A 与管理能力查询已认证；未启动 BIND、START 或 PCM。请通过授权 ADB 或手动安装兼容版本。" }
                     else { "P5-A 已认证；本机 PCM 已接入所选 LAN 接收会话。" }.into();
                 view.audio_bitrate_bps = if management_only { None } else { Some(0) };
+                self.remember_connection(&mut view, generation, &token, SuccessfulRoute::Udp);
             }
             *self.pcm_rate_sample.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.emit(app);

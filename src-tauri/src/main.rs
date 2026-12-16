@@ -113,6 +113,14 @@ async fn start_aoa_audio(
 }
 
 #[tauri::command]
+async fn reconnect_last(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<state::Preflight, String> {
+    log_command_error("reconnect_last", state.reconnect_last(&app).await)
+}
+
+#[tauri::command]
 async fn connect_device(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -250,6 +258,14 @@ fn receiver_binding_profiles(
 }
 
 #[tauri::command]
+async fn preflight_connection(
+    state: State<'_, AppState>,
+    target: state::ConnectionTarget,
+) -> Result<state::Preflight, String> {
+    state.preflight_connection(&target).await
+}
+
+#[tauri::command]
 async fn receiver_installed_version(
     state: State<'_, AppState>,
     serial: String,
@@ -336,10 +352,13 @@ fn receiver_binding_references(
 
 #[tauri::command]
 async fn forget_harmony_binding(
+    app: AppHandle,
     state: State<'_, AppState>,
     reference: String,
 ) -> Result<(), String> {
-    state.forget_harmony_binding(&reference).await
+    let result = state.forget_harmony_binding(&reference).await;
+    state.emit(&app);
+    result
 }
 
 #[tauri::command]
@@ -352,10 +371,13 @@ async fn receiver_binding_reset_preview(
 
 #[tauri::command]
 async fn receiver_reset_binding(
+    app: AppHandle,
     state: State<'_, AppState>,
     preview: receiver::BindingResetPreview,
 ) -> Result<receiver::BindingResetResult, String> {
-    state.receiver_reset_binding(preview).await
+    let result = state.receiver_reset_binding(preview).await;
+    state.emit(&app);
+    result
 }
 
 #[tauri::command]
@@ -631,6 +653,55 @@ fn claim_single_instance() -> Result<bool, String> {
     Ok(true)
 }
 
+fn tray_actions(s: &AppSnapshot, remembered: bool) -> [bool; 3] {
+    let idle = !s.busy
+        && !s.wireless_connection_offers.active
+        && !matches!(s.state.as_str(), "connecting" | "reconnecting");
+    [
+        idle && remembered
+            && !s.can_disconnect
+            && s.session_generation.is_none()
+            && s.session_connection_transport.is_none()
+            && s.session_serial.is_none()
+            && s.session_receiver_binding.is_none(),
+        idle && s.can_disconnect
+            && s.output == "phone"
+            && s.session_generation.is_some()
+            && !matches!(s.state.as_str(), "managementOnly" | "error"),
+        s.can_disconnect && (s.session_generation.is_some() || s.state == "error"),
+    ]
+}
+
+struct TrayActions {
+    items: [tauri::menu::MenuItem<tauri::Wry>; 3],
+    enabled: std::sync::Mutex<Option<[bool; 3]>>,
+}
+
+fn sync_tray(app: &AppHandle, snapshot: &AppSnapshot) {
+    if let Some(items) = app.try_state::<TrayActions>() {
+        let enabled = tray_actions(
+            snapshot,
+            snapshot.settings.last_successful_connection.is_some(),
+        );
+        let mut cached = items.enabled.lock().expect("tray state");
+        if *cached == Some(enabled) {
+            return;
+        }
+        let menu = items.items.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            for (item, enabled) in menu.iter().zip(enabled) {
+                if let Err(error) = item.set_enabled(enabled) {
+                    applog::warn("tray", "menu.update", format_args!("{error}"));
+                }
+            }
+        }) {
+            applog::warn("tray", "menu.dispatch", format_args!("{error}"));
+        } else {
+            *cached = Some(enabled);
+        }
+    }
+}
+
 #[cfg(not(test))]
 fn main() {
     let default_panic_hook = std::panic::take_hook();
@@ -657,6 +728,7 @@ fn main() {
             switch_aoa_mode,
             start_aoa_audio,
             select_device,
+            reconnect_last,
             connect_device,
             connect_device_only,
             switch_device,
@@ -671,6 +743,7 @@ fn main() {
             pair_qr,
             receiver_status,
             receiver_installed_version,
+            preflight_connection,
             receiver_binding_profiles,
             answer_harmony_pairing,
             receiver_install,
@@ -759,10 +832,32 @@ fn main() {
             }
             let show =
                 tauri::menu::MenuItem::with_id(app, "show", "打开 AnPod", true, None::<&str>)?;
+            let reconnect = tauri::menu::MenuItem::with_id(
+                app,
+                "reconnect_last",
+                "重连上次设备",
+                false,
+                None::<&str>,
+            )?;
+            let computer = tauri::menu::MenuItem::with_id(
+                app,
+                "switch_to_computer",
+                "切回电脑",
+                false,
+                None::<&str>,
+            )?;
             let disconnect =
                 tauri::menu::MenuItem::with_id(app, "disconnect", "断开连接", true, None::<&str>)?;
             let quit = tauri::menu::MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = tauri::menu::Menu::with_items(app, &[&show, &disconnect, &quit])?;
+            let menu = tauri::menu::Menu::with_items(
+                app,
+                &[&show, &reconnect, &computer, &disconnect, &quit],
+            )?;
+            app.manage(TrayActions {
+                items: [reconnect, computer, disconnect],
+                enabled: Default::default(),
+            });
+            sync_tray(app.handle(), &state.snapshot());
             let _tray = tauri::tray::TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()
@@ -778,11 +873,25 @@ fn main() {
                             let _ = window.set_focus();
                         }
                     }
-                    "disconnect" => {
+                    "reconnect_last" => {
+                        if let Err(error) = app.emit("anpod://tray-reconnect", ()) {
+                            applog::warn("tray", "reconnect", format_args!("{error}"));
+                        }
+                    }
+                    "disconnect" | "switch_to_computer" => {
+                        let switch = event.id().as_ref() == "switch_to_computer";
+                        let generation = app.state::<AppState>().snapshot().session_generation;
                         let app = (*app).clone();
                         tauri::async_runtime::spawn(async move {
                             if let Some(state) = app.try_state::<AppState>() {
-                                let _ = state.disconnect(&app).await;
+                                let result =
+                                    state.tray_session_action(&app, generation, switch).await;
+                                if let Err(error) = result {
+                                    let _ = app.emit("anpod://tray-error", error);
+                                    if let Some(window) = app.get_webview_window("main") {
+                                        let _ = show_main_window(window);
+                                    }
+                                }
                             }
                         });
                     }

@@ -938,6 +938,29 @@ pub async fn binding_reference(
     Ok(binding_reference_for(serial, &user))
 }
 
+#[derive(Debug)]
+pub enum AdbBindingError {
+    Unpaired,
+    Mismatch(&'static str),
+    Query(String),
+}
+
+impl From<String> for AdbBindingError {
+    fn from(message: String) -> Self {
+        Self::Query(message)
+    }
+}
+
+impl From<AdbBindingError> for String {
+    fn from(error: AdbBindingError) -> Self {
+        match error {
+            AdbBindingError::Unpaired => "Receiver 尚未保存配对绑定；请先使用 USB 配对。".into(),
+            AdbBindingError::Mismatch(message) => message.into(),
+            AdbBindingError::Query(message) => message,
+        }
+    }
+}
+
 pub async fn adb_binding_material(
     adb: &Path,
     serial: &str,
@@ -946,7 +969,7 @@ pub async fn adb_binding_material(
     apk: &Path,
     metadata_path: &Path,
     cancel: &CancellationToken,
-) -> Result<(String, crate::security::BindingMaterial), String> {
+) -> Result<(String, crate::security::BindingMaterial), AdbBindingError> {
     adb_binding_material_with(
         &SystemAdb(adb),
         serial,
@@ -967,26 +990,28 @@ async fn adb_binding_material_with(
     apk: &Path,
     metadata_path: &Path,
     cancel: &CancellationToken,
-) -> Result<(String, crate::security::BindingMaterial), String> {
+) -> Result<(String, crate::security::BindingMaterial), AdbBindingError> {
     use crate::security::BindingStore;
 
     if !matches!(transport, "usb" | "wifi") {
-        return Err("ADB Receiver transport was unsupported.".into());
+        return Err("ADB Receiver transport was unsupported.".to_string().into());
     }
     ensure_adb_device(adb, serial, cancel).await?;
     let user = current_android_user(adb, serial, cancel).await?;
     let metadata = read_artifact(apk, metadata_path)?;
     if !is_installed(adb, serial, &user, cancel).await? {
-        return Err("Receiver 尚未安装。".into());
+        return Err("Receiver 尚未安装。".to_string().into());
     }
     verify_installed_identity(adb, serial, &user, &metadata, cancel).await?;
     let commitment = match read_binding_state(adb, serial, &user, cancel).await? {
         BindingStatus::Saved(commitment) => commitment,
         BindingStatus::Pending => {
-            return Err("Receiver 绑定仍在写入；请完成手机上的绑定后重试。".into())
+            return Err("Receiver 绑定仍在写入；请完成手机上的绑定后重试。"
+                .to_string()
+                .into())
         }
-        BindingStatus::Empty => return Err("Receiver 尚未保存配对绑定；请先使用 USB 配对。".into()),
-        BindingStatus::Failed(message) => return Err(message.into()),
+        BindingStatus::Empty => return Err(AdbBindingError::Unpaired),
+        BindingStatus::Failed(message) => return Err(message.to_string().into()),
     };
     let directory = data_dir.join("receiver-bindings");
     if transport == "usb" {
@@ -995,7 +1020,9 @@ async fn adb_binding_material_with(
         let material = BindingStore::load(&path)
             .map_err(|_| "USB Receiver 的本机 DPAPI 绑定材料不可用。".to_string())?;
         if !hex_digest(&material.commitment()).eq_ignore_ascii_case(&commitment) {
-            return Err("USB Receiver 绑定摘要与此设备的本机材料不匹配。".into());
+            return Err(AdbBindingError::Mismatch(
+                "USB Receiver 绑定摘要与此设备的本机材料不匹配。",
+            ));
         }
         return Ok((reference, material));
     }
@@ -1024,12 +1051,12 @@ async fn adb_binding_material_with(
     }
     match matches.len() {
         1 => Ok(matches.pop().expect("one matched saved binding")),
-        0 => Err(
-            "无线 ADB Receiver 的绑定摘要没有唯一匹配的本机 DPAPI 材料；请先通过 USB 配对。".into(),
-        ),
-        _ => {
-            Err("无线 ADB Receiver 的绑定摘要匹配多个本机 DPAPI 材料；未选择其中任何一个。".into())
-        }
+        0 => Err(AdbBindingError::Mismatch(
+            "无线 ADB Receiver 的绑定摘要没有唯一匹配的本机 DPAPI 材料；请先通过 USB 配对。",
+        )),
+        _ => Err(AdbBindingError::Mismatch(
+            "无线 ADB Receiver 的绑定摘要匹配多个本机 DPAPI 材料；未选择其中任何一个。",
+        )),
     }
 }
 
@@ -2864,8 +2891,7 @@ async fn current_android_user(
     Ok(user.to_owned())
 }
 
-/// Installed Receiver versionCode, read without the device-operation slot. Only drives the
-/// update hint; installing or upgrading still verifies the APK digest.
+/// Read-only version query for preflight and update hints. APK verification remains separate.
 pub async fn installed_version_code(
     adb: &Path,
     serial: &str,
@@ -2893,7 +2919,19 @@ pub async fn installed_version_code(
     if !result.success {
         return Err(adb_error(&result));
     }
-    Ok(listed_version_code(&result.stdout))
+    let version = listed_version_code(&result.stdout);
+    if version.is_none()
+        && result.stdout.lines().any(|line| {
+            let package = line
+                .trim()
+                .strip_prefix("package:")
+                .and_then(|name| name.split_whitespace().next());
+            !line.trim().is_empty() && (package.is_none() || package == Some(PACKAGE))
+        })
+    {
+        return Err("无法确认接收端版本，请检查设备后重试。".into());
+    }
+    Ok(version)
 }
 
 fn listed_version_code(output: &str) -> Option<u32> {

@@ -5,6 +5,7 @@ export type Device = {
 };
 export type AoaTarget = { id: string; label: string };
 export type Settings = {
+  lastSuccessfulConnection?: (ConnectionTarget & { displayName: string }) | null;
   schemaVersion: number; lastDeviceId: string | null;
   minimizeToTray: boolean; launchAtLogin: boolean; preferredTransport: "Usb" | "Wifi";
   wiredMode: "adb" | "aoa"; lastUsbDirectTargetId: string | null; lastUsbDirectBindingReference: string | null;
@@ -93,5 +94,19 @@ export type BackgroundTrustStatus = {
 };
 export type OperationResult = { success: boolean; message: string; snapshot: Snapshot };
 
-export type Panel = "device" | "settings" | "pair" | "network" | "receiver" | "setup" | "aoa" | "help" | "diagnostics";
+export type Panel = "device" | "settings" | "audio" | "pair" | "network" | "receiver" | "setup" | "aoa" | "help" | "diagnostics";
 export type ConfirmRequest = { kind: "transport" | "wirelessProtocol" | "audioBackend" | "playback" | "wiredMode" | "device" | "network" | "receiverUsb" | "aoa"; value: string };
+
+export type ConnectionTarget = {
+  platform: string;
+  route: "usbAdb" | "wifiAdb" | "aoa" | "udp" | "hdc";
+  backend?: string | null;
+  serial?: string | null;
+  bindingReference?: string | null;
+  targetId?: string | null;
+};
+export type Preflight = {
+  status: "ready" | "chooseDevice" | "authorize" | "install" | "upgrade" | "pair" | "offline" | "identityMismatch" | "unknown" | "requestOffer";
+  detail?: string | null;
+  installedVersion?: number | null;
+};

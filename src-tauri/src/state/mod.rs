@@ -3,12 +3,14 @@ pub(crate) use helpers::*;
 mod aoa_ops;
 mod audio_ops;
 mod connect_ops;
+use connect_ops::SuccessfulRoute;
 mod diagnostics_log;
 mod discovery_ops;
 mod hdc_ops;
 mod monitor_ops;
 mod network_ops;
 mod receiver_ops;
+pub use receiver_ops::Preflight;
 mod teardown_ops;
 mod wifi_ops;
 
@@ -104,6 +106,26 @@ where
     run().await
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTarget {
+    pub platform: String,
+    pub route: String,
+    pub backend: Option<String>,
+    pub serial: Option<String>,
+    pub binding_reference: Option<String>,
+    pub target_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LastSuccessfulConnection {
+    #[serde(flatten)]
+    pub target: ConnectionTarget,
+    pub display_name: String,
+    pub physical_id: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -111,6 +133,8 @@ pub struct AppSettings {
     pub schema_version: u32,
     #[serde(default)]
     pub last_device_id: Option<String>,
+    #[serde(default)]
+    pub last_successful_connection: Option<LastSuccessfulConnection>,
     #[serde(default = "yes")]
     pub minimize_to_tray: bool,
     #[serde(default)]
@@ -179,6 +203,7 @@ impl Default for AppSettings {
         Self {
             schema_version: 1,
             last_device_id: None,
+            last_successful_connection: None,
             minimize_to_tray: true,
             launch_at_login: false,
             preferred_transport: usb(),
@@ -803,12 +828,13 @@ impl AdbRecoveryAttemptOps for AppStateAdbRecoveryAttemptOps<'_> {
         Box::pin(async move {
             match self
                 .state
-                .connect_locked(
+                .connect_target_locked(
                     self.app,
                     &device.serial,
                     self.operation_generation,
                     cancel,
                     self.was_playing,
+                    Some("receiver"),
                 )
                 .await
             {
@@ -1639,8 +1665,10 @@ impl AppState {
         }
     }
 
-    fn emit(&self, app: &AppHandle) {
-        let _ = app.emit("anpod://snapshot", self.snapshot());
+    pub(crate) fn emit(&self, app: &AppHandle) {
+        let snapshot = self.snapshot();
+        crate::sync_tray(app, &snapshot);
+        let _ = app.emit("anpod://snapshot", snapshot);
     }
 
     async fn update_usb_playback_status(
@@ -1743,24 +1771,6 @@ impl AppState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .settings = settings;
-    }
-
-    fn remember_usb_direct_target(
-        &self,
-        target_id: &str,
-        binding_reference: &str,
-    ) -> Result<(), String> {
-        let mut view = self
-            .view
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut settings = view.settings.clone();
-        settings.last_usb_direct_target_id = Some(target_id.into());
-        settings.last_usb_direct_binding_reference = Some(binding_reference.into());
-        let settings = normalize_settings(settings);
-        self.save_settings(&settings)?;
-        view.settings = settings;
-        Ok(())
     }
 
     fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
@@ -1929,12 +1939,10 @@ impl AppState {
                 .clone()
                 .or_else(|| view.settings.last_device_id.clone());
             view.devices = devices;
-            view.selected_serial = choose_selected_serial(
-                view.session_serial.clone(),
-                previous,
-                &view.devices,
-                &preferred,
-            );
+            if view.session_serial.is_none() {
+                view.selected_serial =
+                    choose_selected_serial(None, previous, &view.devices, &preferred);
+            }
             if view.state == "noDevice" || view.state == "ready" || view.state == "unauthorized" {
                 let selected = view
                     .devices

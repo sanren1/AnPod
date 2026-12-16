@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { strings } from "./strings";
-import type { Device, Snapshot, PrivateIpv4Interface, ReceiverIpv4Interface, NetworkInterfacePair, BackgroundTrustStatus } from "./appTypes";
+import type { Device, NegotiatedAudioFormat, Snapshot, PrivateIpv4Interface, ReceiverIpv4Interface, NetworkInterfacePair, BackgroundTrustStatus } from "./appTypes";
 
 export const isDesktop = "__TAURI_INTERNALS__" in window;
 export const invokeApp = <T,>(command: string, args?: Record<string, unknown>) => {
@@ -100,7 +100,30 @@ export const readableStatus = (snapshot: Snapshot, cleanupPending: boolean) => {
     reconnecting: strings.app.reconnectingShort, managementOnly: strings.app.managementOnly, error: strings.app.error,
   } satisfies Record<Snapshot["state"], string>)[snapshot.state];
 };
+export function formatNegotiatedAudio(negotiated: NegotiatedAudioFormat | null): string {
+  return negotiated
+    ? [
+      `${negotiated.sampleRateHz / 1000} kHz`,
+      strings.app.audioSampleFormats[negotiated.sampleFormat],
+      `${negotiated.channels} ch`,
+      ...(negotiated.sampleFormat === "float32le" ? [] : [`${negotiated.validBitsPerSample} ${strings.app.validBits}`]),
+    ].join(" · ")
+    : strings.app.audioFormatNotConfirmed;
+}
+
 export const CAP_PLAYBACK_PROGRESS = 1 << 3;
+
+export function silenceAdvice(snapshot: Snapshot): string {
+  if (snapshot.state === "reconnecting") return strings.app.checkRecovery;
+  if (!hasActiveSession(snapshot)) return strings.app.checkConnection;
+  if (snapshot.state === "managementOnly" || snapshot.sessionCapabilities?.audioCompatible === false)
+    return strings.app.checkManagement;
+  if (snapshot.output === "computer") return strings.app.checkOutput;
+  if (snapshot.state === "paused") return strings.app.checkPaused;
+  const progress = snapshot.playbackDiagnostics?.playbackAdvancing;
+  if (progress == null) return strings.app.checkUnknown;
+  return progress ? strings.app.checkAudibility : strings.app.checkStalled;
+}
 export const CAP_AOA_SESSION_RESTART = 1 << 9;
 export const needsReceiverUpdate = (message: string) => message.includes("RECEIVER_UPDATE_REQUIRED:");
 export const windowsRateMismatchHz = (message: string) => {
@@ -142,3 +165,6 @@ export const endpointFitsInterface = (endpoint: string, local: PrivateIpv4Interf
   const address = endpoint.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/)?.[1];
   return !!local && isIpv4Endpoint(endpoint) && !!address && sameIpv4Subnet(local.address, local.prefixLength, address, local.prefixLength);
 };
+
+export const requiresSetup = (status: import("./appTypes").Preflight["status"] | undefined, pairedCount: number | null) =>
+  status === "pair" || status === "install" || (status === undefined && pairedCount === 0);

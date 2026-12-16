@@ -742,6 +742,24 @@ fn sample_snapshot() -> AppSnapshot {
 }
 
 #[test]
+fn playback_ux_tray_actions_follow_output_and_session() {
+    let mut s = sample_snapshot();
+    assert_eq!(crate::tray_actions(&s, true), [false, true, true]);
+    s.output = "computer".into();
+    assert_eq!(crate::tray_actions(&s, true), [false, false, true]);
+    s.can_disconnect = false;
+    s.session_generation = None;
+    s.session_serial = None;
+    s.session_receiver_binding = None;
+    s.session_connection_transport = None;
+    s.state = "ready".into();
+    assert_eq!(crate::tray_actions(&s, false), [false; 3]);
+    assert_eq!(crate::tray_actions(&s, true), [true, false, false]);
+    s.busy = true;
+    assert_eq!(crate::tray_actions(&s, true), [false; 3]);
+}
+
+#[test]
 fn audio_quality_defaults_and_rejects_unavailable_profiles_without_changing_playback_mode() {
     let old_settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
     assert_eq!(old_settings.audio_quality, "standard");
@@ -1343,9 +1361,22 @@ fn adb_mode_quality_updates_are_atomic_and_usb_direct_memory_is_persisted() {
     state
         .update_setting("audioQuality", serde_json::json!("hifi"))
         .unwrap();
-    state
-        .remember_usb_direct_target("usb-target-private", "binding-private")
-        .unwrap();
+    let (generation, token) = state.start_operation();
+    state.current_session_generation.store(1, Ordering::Release);
+    {
+        let mut view = state.view.lock().unwrap();
+        view.session_active = true;
+        view.session_generation = Some(1);
+        view.session_transport = Some("aoa".into());
+        view.session_receiver_binding = Some("binding-private".into());
+        view.state = "phoneReady".into();
+        state.remember_connection(
+            &mut view,
+            generation,
+            &token,
+            SuccessfulRoute::Direct("usb-target-private", false),
+        );
+    }
     let snapshot = state.snapshot();
     assert_eq!(
         snapshot.settings.last_usb_direct_target_id.as_deref(),
@@ -1918,4 +1949,163 @@ fn session_start_window_covers_the_first_ten_minutes_of_each_generation() {
     assert!(buffer.in_session_opening(Some(2), start + Duration::from_secs(700)));
     assert!(!buffer.in_session_opening(None, start + Duration::from_secs(710)));
     assert!(buffer.in_session_opening(Some(2), start + Duration::from_secs(720)));
+}
+
+#[tokio::test]
+async fn playback_ux_preflight() {
+    let mut state = AppState::new();
+    state.adb_path = PathBuf::from("nonexistent-preflight-adb.exe");
+    let mut device = recovery_test_device("B", "usb", false);
+    device.state = "unauthorized".into();
+    state.view.lock().unwrap().devices = vec![device];
+    let mut target = ConnectionTarget {
+        route: "usbAdb".into(),
+        platform: "android".into(),
+        backend: Some("receiver".into()),
+        serial: Some("B".into()),
+        binding_reference: None,
+        target_id: None,
+    };
+    assert_eq!(
+        state.preflight_connection(&target).await.unwrap().status,
+        "authorize"
+    );
+    state.view.lock().unwrap().devices = vec![recovery_test_device("B", "usb", true)];
+    let failed = state.preflight_connection(&target).await.unwrap();
+    assert_eq!(failed.status, "unknown");
+    assert!(failed.detail.is_some());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        state.check_connection(&target, &cancelled).await.err(),
+        token_check(&cancelled).err()
+    );
+    target.backend = Some("legacy".into());
+    assert_eq!(
+        state.preflight_connection(&target).await.unwrap().status,
+        "ready"
+    );
+    let (state, phone, _) = phone_only_state("preflight");
+    target.route = "udp".into();
+    target.serial = None;
+    target.binding_reference = Some(phone);
+    target.platform = "harmony".into();
+    assert_eq!(
+        state.preflight_connection(&target).await.unwrap().status,
+        "identityMismatch"
+    );
+    fs::remove_dir_all(&state.data_dir).unwrap();
+}
+
+#[test]
+fn playback_ux_history() {
+    let (state, phone, other) = phone_only_state("playback-history");
+    let old: AppSettings =
+        serde_json::from_str(r#"{"lastDeviceId":"B","lastReceiverEndpoint":"192.0.2.1:1234"}"#)
+            .unwrap();
+    assert!(old.last_successful_connection.is_none());
+    let (generation, token) = state.start_operation();
+    state.current_session_generation.store(2, Ordering::Release);
+    {
+        let mut view = state.view.lock().unwrap();
+        view.session_active = true;
+        view.session_generation = Some(2);
+        view.session_transport = Some("lan".into());
+        view.session_receiver_binding = Some(phone.clone());
+        view.state = "phoneReady".into();
+        state.remember_connection(&mut view, generation, &token, SuccessfulRoute::Udp);
+        view.session_receiver_binding = Some(other.clone());
+        view.state = "managementOnly".into();
+        state.remember_connection(&mut view, generation, &token, SuccessfulRoute::Udp);
+        view.state = "phoneReady".into();
+        state.remember_connection(&mut view, generation + 1, &token, SuccessfulRoute::Udp);
+        token.cancel();
+        state.remember_connection(&mut view, generation, &token, SuccessfulRoute::Udp);
+    }
+    state.load_settings();
+    state.clear_connection_history(&other).unwrap();
+    let history = state
+        .snapshot()
+        .settings
+        .last_successful_connection
+        .unwrap();
+    assert_eq!(history.target.binding_reference.as_ref(), Some(&phone));
+    assert_eq!(history.display_name, "Pixel");
+    state.clear_connection_history(&phone).unwrap();
+    state.load_settings();
+    assert!(state
+        .snapshot()
+        .settings
+        .last_successful_connection
+        .is_none());
+    fs::remove_dir_all(&state.data_dir).unwrap();
+}
+
+#[test]
+fn playback_ux_reconnect() {
+    let mut a = recovery_test_device("192.0.2.2:5555", "wifi", true);
+    let mut b = recovery_test_device("192.0.2.1:5555", "wifi", true);
+    a.physical_id = Some("A".into());
+    b.physical_id = Some("B".into());
+    a.model = "Pixel".into();
+    b.model = "Pixel".into();
+    let mut history: LastSuccessfulConnection = serde_json::from_str(r#"{"platform":"android","route":"wifiAdb","serial":"192.0.2.1:5555","physicalId":"A","displayName":"Pixel","backend":"legacy"}"#).unwrap();
+    assert!(history.resolve_device(std::slice::from_ref(&b)).is_none());
+    let devices = [b, a];
+    assert_eq!(
+        history.resolve_device(&devices).unwrap().serial,
+        "192.0.2.2:5555"
+    );
+    let (state, _, _) = phone_only_state("reconnect-selection");
+    let (generation, token) = state.start_operation();
+    state.current_session_generation.store(2, Ordering::Release);
+    {
+        let mut view = state.view.lock().unwrap();
+        view.selected_serial = Some(devices[0].serial.clone());
+        view.settings.last_device_id = view.selected_serial.clone();
+        view.session_active = true;
+        view.session_generation = Some(2);
+        view.session_serial = Some(devices[1].serial.clone());
+        view.state = "connected".into();
+        state.remember_connection(
+            &mut view,
+            generation,
+            &token,
+            SuccessfulRoute::Device(&devices[1], "legacy", true),
+        );
+    }
+    state.load_settings();
+    let snapshot = state.snapshot();
+    assert_eq!(snapshot.selected_serial.as_deref(), Some("192.0.2.1:5555"));
+    assert_eq!(snapshot.settings.last_device_id, snapshot.selected_serial);
+    assert_eq!(
+        snapshot
+            .settings
+            .last_successful_connection
+            .unwrap()
+            .target
+            .serial,
+        snapshot.session_serial
+    );
+    fs::remove_dir_all(&state.data_dir).unwrap();
+    history.physical_id = None;
+    assert!(history.resolve_device(&devices).is_none());
+}
+
+#[tokio::test]
+async fn playback_ux_tray_rechecks_session_after_waiting_for_gate() {
+    let state = AppState::new();
+    let gate = state.gate.lock().await;
+    let pending = state.tray_session_guard(Some(3), false);
+    {
+        let mut view = state.view.lock().unwrap();
+        view.session_generation = Some(4);
+        view.session_active = true;
+        view.output = "phone".into();
+    }
+    drop(gate);
+    assert!(pending.await.is_none());
+    assert!(state.tray_session_guard(Some(4), false).await.is_some());
+    state.view.lock().unwrap().output = "computer".into();
+    assert!(state.tray_session_guard(Some(4), true).await.is_none());
 }

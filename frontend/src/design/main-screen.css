@@ -12,6 +12,9 @@
 .status-description { min-height: 24px; margin: 7px 0 0; color: var(--muted); line-height: 20px; overflow-wrap: anywhere; }
 .status-description.actionable-error { color: var(--danger); }
 .device-section { padding-bottom: 0; }
+.reconnect-last { width: 100%; font-size: 13px; }
+.reconnect-last span { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.reconnect-last:disabled { opacity: .6; cursor: default; }
 .connection-section { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 0 10px; margin-top: 8px; padding: 4px 0 12px; }
 .connection-section > .section-title { grid-column: 1; grid-row: 1; }
 .connection-section > .fluid-segmented-control { grid-column: 2; grid-row: 1; }
