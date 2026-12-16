@@ -468,7 +468,7 @@ impl AppState {
             self.recovering.store(false, Ordering::Release);
             return;
         }
-        let (same_session, adb_stream, installed_receiver) = self
+        let (same_session, adb_stream) = self
             .session
             .lock()
             .await
@@ -480,7 +480,6 @@ impl AppState {
                         && session.serial == serial
                         && session.reverse == session_key,
                     session.adb_stream_owner.is_some(),
-                    session.installed_receiver,
                 )
             })
             .unwrap_or_default();
@@ -601,11 +600,7 @@ impl AppState {
                             generation,
                             &token,
                             was_playing,
-                            Some(if installed_receiver {
-                                "receiver"
-                            } else {
-                                "legacy"
-                            }),
+                            Some("receiver"),
                         )
                         .await
                     {

@@ -10,7 +10,7 @@ beforeAll(async () => { runtime = await import("./appRuntime"); });
 const snapshot = (overrides: Partial<Snapshot> = {}, settings: Partial<Snapshot["settings"]> = {}): Snapshot => ({
   state: "ready", message: "", deviceName: null, devices: [], selectedSerial: null, sessionSerial: null,
   sessionReceiverBinding: null, sessionTransport: null, sessionGeneration: null,
-  sessionConnectionTransport: null, sessionWirelessProtocol: null, sessionAndroidVersion: null,
+  sessionConnectionTransport: null, sessionAndroidVersion: null,
   connectionTransport: "usb", transport: "usb", presence: [], sessionCapabilities: null,
   wirelessConnectionOffers: { active: false, interfaceAddress: null, interfacePrefixLength: null, offers: [] },
   playbackDiagnostics: null, negotiatedAudioFormat: null, windowsMixFormat: null, androidOutputFormat: null,
@@ -19,8 +19,8 @@ const snapshot = (overrides: Partial<Snapshot> = {}, settings: Partial<Snapshot[
   ...overrides,
   settings: {
     schemaVersion: 1, lastDeviceId: null, minimizeToTray: false, launchAtLogin: false, preferredTransport: "Usb",
-    wiredMode: "adb", lastUsbDirectTargetId: null, lastUsbDirectBindingReference: null, wirelessProtocol: "udp",
-    audioBackend: "receiver", lastWirelessEndpoint: null, lastReceiverEndpoint: null, audioQuality: "standard",
+    wiredMode: "adb", lastUsbDirectTargetId: null, lastUsbDirectBindingReference: null,
+    lastWirelessEndpoint: null, lastReceiverEndpoint: null, audioQuality: "standard",
     playbackMode: "Balanced", appearanceTheme: "System",
     ...settings,
   },
@@ -106,19 +106,22 @@ describe("error message parsing", () => {
 
 describe("connection and quality", () => {
   it("labels intended and actual transports separately", () => {
-    const value = snapshot({ connectionTransport: "wireless", sessionConnectionTransport: "usbDirect" }, { wirelessProtocol: "adb" });
-    expect(runtime.intendedConnectionLabel(value)).toBe(strings.connection.adb);
+    const value = snapshot({ connectionTransport: "wireless", sessionConnectionTransport: "usbDirect" });
+    expect(runtime.intendedConnectionLabel(value)).toBe(strings.connection.udp);
     expect(runtime.actualConnectionLabel(value)).toBe(strings.connection.usbDirect);
     expect(runtime.actualConnectionLabel(snapshot())).toBe(strings.connection.unknown);
   });
 
-  it("limits the legacy ADB backend to standard quality", () => {
-    const legacyUsb = snapshot({}, { audioBackend: "legacy" });
-    expect(runtime.canSetAudioQuality(legacyUsb, "standard")).toBe(true);
-    expect(runtime.canSetAudioQuality(legacyUsb, "hires")).toBe(false);
-    expect(runtime.canSetAudioQuality(snapshot({ sessionTransport: "aoa" }, { audioBackend: "legacy" }), "hires")).toBe(true);
-    expect(runtime.canSetAudioQuality(snapshot({}, { audioBackend: "legacy", wiredMode: "aoa" }), "hires")).toBe(true);
-    expect(runtime.canSetAudioQuality(snapshot({ canChangeModes: false }), "standard")).toBe(false);
+  it("allows audio quality changes whenever modes can change", () => {
+    expect(runtime.canSetAudioQuality(snapshot({ canChangeModes: true }))).toBe(true);
+    expect(runtime.canSetAudioQuality(snapshot({ canChangeModes: false }))).toBe(false);
+  });
+
+  it("filters devices for usb transport only", () => {
+    const usb = { serial: "u1", platform: "android", transport: "usb", state: "device", manufacturer: "", model: "", androidVersion: "15", osVersion: "15", apiLevel: "35", displayName: "USB", statusText: "", connectable: true } as const;
+    const wifi = { ...usb, serial: "w1", transport: "wifi", displayName: "WiFi" } as const;
+    expect(runtime.byTransport(snapshot({ connectionTransport: "usb", devices: [usb, wifi] }))).toEqual([usb]);
+    expect(runtime.byTransport(snapshot({ connectionTransport: "wireless", devices: [usb, wifi] }))).toEqual([]);
   });
 
   it("detects an active session from any session field", () => {
@@ -198,15 +201,6 @@ describe("HarmonyOS wired mode", () => {
   });
 });
 
-it("selects UDP for a paired Harmony target while preserving the saved Android preference", () => {
-  const saved = snapshot({}, { wirelessProtocol: "adb" }).settings;
-  const profiles = { tablet: { platform: "harmony" }, legacy: {} };
-  expect(runtime.bindingWirelessProtocol(saved.wirelessProtocol, profiles, "tablet")).toBe("udp");
-  expect(runtime.bindingWirelessProtocol(saved.wirelessProtocol, profiles, "legacy")).toBe("adb");
-  expect(runtime.bindingWirelessProtocol(saved.wirelessProtocol, profiles, null)).toBe("adb");
-  expect(saved.wirelessProtocol).toBe("adb");
-});
-
 it("offers the PC-side forget entry only for tablet bindings", () => {
   const profiles = { phone: { platform: "android" }, legacy: {}, tablet: { platform: "harmony" } };
   expect(runtime.harmonyBindingReferences(profiles)).toEqual(["tablet"]);
@@ -218,13 +212,6 @@ it("explains a tablet START rejection instead of the generic failure", () => {
   expect(runtime.noticeSummary("RECEIVER_UPDATE_REQUIRED: x")).toBe(strings.app.receiverUpdateRequired);
   expect(runtime.noticeSummary("FORMAT_RATE_MISMATCH: actualHz=48000")).toBe(strings.app.hiresRateMismatch(48000));
   expect(runtime.noticeSummary("other")).toBe(strings.app.operationNotCompleted);
-});
-
-it("lets a tablet target choose Hi-Fi even when ADB + legacy is saved", () => {
-  const saved = snapshot({ connectionTransport: "wireless" }, { preferredTransport: "Wifi", wirelessProtocol: "adb", audioBackend: "legacy" });
-  expect(runtime.canSetAudioQuality(saved, "hifi")).toBe(false);
-  expect(runtime.canSetAudioQuality(saved, "hifi", "udp")).toBe(true);
-  expect(saved.settings.wirelessProtocol).toBe("adb");
 });
 
 it("never shows the internal tablet prefixes", () => {

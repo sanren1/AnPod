@@ -107,10 +107,34 @@ static void testReopenKeepsRingWithinFrameBudget() {
     assert(actualBridgeRingFrames(budget, requestedRing, 192, 529, 128) == -1);
 }
 
+static void testGainRampEliminatesClicks() {
+    SpscFloatRing ring;
+    assert(ring.initialize(16, 1, 4));
+    const float ones[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    assert(ring.write(ones, 8) == 8);
+    float output[8]{};
+    assert(ring.render(output, 6, false, 1.0f) == 6);
+    assert(output[0] == 0.25f && output[1] == 0.50f && output[2] == 0.75f
+            && output[3] == 1.0f && output[4] == 1.0f && output[5] == 1.0f);
+
+    // Ducking down to 0.5f ramps smoothly over 2 frames.
+    assert(ring.write(ones, 6) == 6);
+    assert(ring.render(output, 4, false, 0.5f) == 4);
+    assert(output[0] == 0.75f && output[1] == 0.50f && output[2] == 0.50f && output[3] == 0.50f);
+
+    // Muting ramps smoothly to 0.0f, then stops consuming ring frames.
+    assert(ring.render(output, 4, true, 0.5f) == 4);
+    assert(output[0] == 0.25f && output[1] == 0.0f && output[2] == 0.0f && output[3] == 0.0f);
+    assert(ring.write(ones, 2) == 2);
+    assert(ring.render(output, 2, true, 0.5f) == 0);
+    assert(ring.pendingFrames() == 2);
+}
+
 int main() {
     testPartialFullWrapAndSilence();
     testSequenceCounterWrapUsesIndependentPhysicalIndex();
     testSingleProducerConsumerOrder();
     testReopenKeepsRingWithinFrameBudget();
+    testGainRampEliminatesClicks();
     std::cout << "SpscFloatRing tests passed\n";
 }

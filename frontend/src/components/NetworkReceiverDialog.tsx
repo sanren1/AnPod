@@ -3,7 +3,7 @@ import { LoaderCircle, Search } from "lucide-react";
 import { createDialogOfferListener } from "../dialogOfferListener";
 import { strings } from "../strings";
 import type { Device, Snapshot, PrivateIpv4Interface, ReceiverIpv4Interface, ReceiverStatus, NetworkCandidate, ReceiverPackageCandidate, BindingResetPreview, BindingResetResult, ReceiverUsbOperation, ReceiverUsbOperationResult, ReceiverInstallProgress, HostDiscoverySnapshot, NetworkStartRequest, BackgroundTrustTarget, BackgroundTrustStatus } from "../appTypes";
-import { invokeApp, errorDetail, bindingWirelessProtocol, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, harmonyDiscoverySummary, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
+import { invokeApp, errorDetail, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, harmonyDiscoverySummary, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
 import { Modal } from "./Modal";
 import { ErrorDetails } from "./Modal";
 import { BindingReferenceList } from "./BindingReferenceList";
@@ -13,7 +13,7 @@ import { NetworkSetupWizard } from "./NetworkSetupWizard";
 import { ReceiverAppManager } from "./ReceiverAppManager";
 import { ConfirmDialog } from "./ConfirmDialog";
 
-export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroundChoicePrefill, networkRecoveryMode, onConnect, preferredBindingReference, setupWizard, usbDevices, usbSeenDevices, receiverManagerOnly, initialReceiverSerial, requiredChoices, disabled, receiverOperationBusy, receiverOperationResult, receiverOperationProgress, audioSessionActive, bindingProfiles, offers, error, onError, onStart, onSetOfferListener, onAcceptOffer, onReceiverSerialChange, onRefreshDevices, onReceiverOperation, onAddPhone, onAddDevice, onRestoreOfferListener, onOpenReceiverManager, onClose }: {
+export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroundChoicePrefill, networkRecoveryMode, onConnect, preferredBindingReference, setupWizard, usbDevices, usbSeenDevices, receiverManagerOnly, initialReceiverSerial, requiredChoices, disabled, receiverOperationBusy, receiverOperationResult, receiverOperationProgress, audioSessionActive, bindingProfiles, offers, error, onError, onStart, onSetOfferListener, onAcceptOffer, onReceiverSerialChange, onRefreshDevices, onReceiverOperation, onAddDevice, onRestoreOfferListener, onOpenReceiverManager, onClose }: {
   snapshot: Snapshot;
   backgroundStartMode: boolean; backgroundChoicePrefill: { localAddress: string; bindingReference: string };
   networkRecoveryMode: boolean; onConnect: (bindingReference?: string, localAddress?: string) => void; preferredBindingReference: string;
@@ -24,7 +24,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   usbDevices: Device[]; usbSeenDevices: Device[]; disabled: boolean; receiverOperationBusy: boolean; receiverOperationResult: ReceiverUsbOperationResult | null; receiverOperationProgress: ReceiverInstallProgress | null; audioSessionActive: boolean; bindingProfiles: Record<string, { platform?: string }>; offers: HostDiscoverySnapshot; error: string; onError: (error: string) => void;
   onStart: (request: NetworkStartRequest) => void; onSetOfferListener: (localAddress: string, allowed: boolean, bindingReference?: string, silent?: boolean) => Promise<boolean>;
   onAcceptOffer: (offerId: string, bindingReference: string) => void; onReceiverSerialChange: (serial: string) => void;
-  onRefreshDevices: () => void; onReceiverOperation: (operation: ReceiverUsbOperation) => void; onAddPhone: () => void; onAddDevice: () => void; onRestoreOfferListener: () => void; onOpenReceiverManager: () => void; onClose: () => void;
+  onRefreshDevices: () => void; onReceiverOperation: (operation: ReceiverUsbOperation) => void; onAddDevice: () => void; onRestoreOfferListener: () => void; onOpenReceiverManager: () => void; onClose: () => void;
 }) {
   const [method, setMethod] = useState<"bootstrap" | "paired">(backgroundStartMode ? "paired" : "bootstrap");
   const [setupStep, setSetupStep] = useState<1 | 2 | 3>(1);
@@ -45,7 +45,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const [receiverError, setReceiverError] = useState("");
   const [updateCandidate, setUpdateCandidate] = useState<ReceiverPackageCandidate | null>(null);
   const [updateCandidateError, setUpdateCandidateError] = useState("");
-  const udpMode = snapshot.connectionTransport === "wireless" && bindingWirelessProtocol(snapshot.settings.wirelessProtocol, bindingProfiles, bindingReference) === "udp";
+  const udpMode = snapshot.connectionTransport === "wireless";
   const [candidateLoading, setCandidateLoading] = useState(false);
   const [localError, setLocalError] = useState("");
   // Waiting for a phone that taps "连接电脑" starts while the dialog is open and is undone on close.
@@ -139,8 +139,17 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
           if (interfacesResult.value.some(value => value.address === backgroundChoicePrefill.localAddress)) return backgroundChoicePrefill.localAddress;
           backgroundChoiceInvalidated.current.interfaceAddress = true; return "";
         }
-        return !requiredChoices.interfaceAddress && interfacesResult.value.some(value => value.address === offers.interfaceAddress) ? offers.interfaceAddress ?? ""
-          : !requiredChoices.interfaceAddress && interfacesResult.value.length === 1 ? interfacesResult.value[0].address : "";
+        if (!requiredChoices.interfaceAddress && interfacesResult.value.some(value => value.address === offers.interfaceAddress)) {
+          return offers.interfaceAddress ?? "";
+        }
+        if (!requiredChoices.interfaceAddress && interfacesResult.value.length > 0) {
+          const onlineAddress = (snapshot.presence ?? []).find(entry => entry.online && entry.lastAddress)?.lastAddress;
+          const matching = onlineAddress
+            ? interfacesResult.value.find(iface => sameIpv4Subnet(iface.address, iface.prefixLength, onlineAddress, iface.prefixLength))
+            : undefined;
+          return matching?.address ?? interfacesResult.value[0].address;
+        }
+        return "";
       });
       if (interfacesResult.value.length === 0) errors.push(strings.network.unavailableComputerInterface);
     } else errors.push(String(interfacesResult.reason));
@@ -325,8 +334,14 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   useEffect(() => {
     if (receiverManagerOnly) return;
     if (method === "paired") {
-      if (!interfaces.some(value => value.address === localAddress)) setLocalAddress(backgroundStartMode && backgroundChoiceInvalidated.current.interfaceAddress
-        ? "" : !requiredChoices.interfaceAddress && interfaces.length === 1 ? interfaces[0].address : "");
+      if (!interfaces.some(value => value.address === localAddress)) {
+        const onlineAddress = (snapshot.presence ?? []).find(entry => entry.online && entry.lastAddress)?.lastAddress;
+        const matching = onlineAddress
+          ? interfaces.find(iface => sameIpv4Subnet(iface.address, iface.prefixLength, onlineAddress, iface.prefixLength))
+          : undefined;
+        setLocalAddress(backgroundStartMode && backgroundChoiceInvalidated.current.interfaceAddress
+          ? "" : !requiredChoices.interfaceAddress && interfaces.length > 0 ? (matching?.address ?? interfaces[0].address) : "");
+      }
       return;
     }
     if (receiverStatus?.installed !== true) return;
@@ -429,7 +444,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
     ? !!serial && receiverStatus?.installed === true && !!selectedBootstrapPair
     : !!bindingReference && endpointFitsInterface(peer, selectedLocalInterface);
   const backgroundTrustTarget: BackgroundTrustTarget | null = audioSessionActive
-    && snapshot.sessionConnectionTransport === "wireless" && snapshot.sessionWirelessProtocol === "udp"
+    && snapshot.sessionConnectionTransport === "wireless"
     && snapshot.sessionReceiverBinding && typeof snapshot.sessionGeneration === "number" && Number.isSafeInteger(snapshot.sessionGeneration)
       ? { target: "activeSession", bindingReference: snapshot.sessionReceiverBinding, sessionGeneration: snapshot.sessionGeneration }
       : !audioSessionActive && bindingReference && localAddress && endpointFitsInterface(peer, selectedLocalInterface)
@@ -505,7 +520,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const pairedServiceStopped = method === "paired" && !!serial && receiverStatus?.installed === true && !receiverStatus.serviceActive;
 
   const unauthorizedUsb = usbSeenDevices.some(device => device.state === "unauthorized" || device.statusText.includes("未授权"));
-  const rowRefs = bindings.filter(reference => bindingWirelessProtocol(snapshot.settings.wirelessProtocol, bindingProfiles, reference) === "udp");
+  const rowRefs = bindings;
   const listenerBinding = rowRefs.length === 1 ? rowRefs[0] : rowRefs.includes(bindingReference) ? bindingReference : rowRefs[0] ?? "";
   const liveOffers = offers.offers.filter(offer => !dismissedOffers.includes(offer.id));
   const offerBinding = offerBindingFor(offers, rowRefs);
@@ -611,9 +626,6 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
       {!receiverManagerOnly && !backgroundStartMode && <div className="network-methods" role="group" aria-label={strings.network.receiverConnectionMode}>
           <button type="button" aria-pressed={method === "bootstrap"} disabled={busy || backgroundStartMode} onClick={() => { methodManuallySelected.current = true; setMethod("bootstrap"); onError(""); setLocalError(""); }}>{strings.network.usbFirstBinding}</button>
         <button type="button" aria-pressed={method === "paired"} disabled={busy || bindings.length === 0} onClick={() => { methodManuallySelected.current = true; setMethod("paired"); onError(""); setLocalError(""); }}>{strings.network.connectPairedPhone}</button>
-      </div>}
-      {!receiverManagerOnly && snapshot.connectionTransport === "wireless" && snapshot.settings.wirelessProtocol === "adb" && <div className="network-entry-actions">
-        <button className="text-button" type="button" disabled={busy} onClick={onAddPhone}>{strings.app.addPhone}</button>
       </div>}
       {!receiverManagerOnly && <label className="network-field">{strings.network.computerInterface}
         <select required value={localAddress} disabled={busy} onChange={event => { setLocalAddress(event.target.value); setCandidates([]); if (backgroundStartMode || !peerManuallyEdited.current) { peerSelectionSource.current = null; peerManuallyEdited.current = false; setPeer(""); } backgroundChoiceInvalidated.current.interfaceAddress = false; setLocalError(""); onError(""); }} aria-invalid={!!shownError && !localAddress || undefined} aria-describedby={shownError ? "network-flow-error" : undefined}>
@@ -723,7 +735,18 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
         interfaces={interfaces} localAddress={localAddress} setLocalAddress={setLocalAddress} receiverAddress={receiverAddress}
         setReceiverAddress={setReceiverAddress} receiverInterfaces={receiverInterfaces} compatibleReceiverInterfaces={compatibleReceiverInterfaces}
         hasValidBootstrapPairs={validBootstrapPairs.length > 0} singleBootstrapPair={validBootstrapPairs.length === 1} localError={localError} loadNetworkInfo={loadNetworkInfo}
-        canStart={canStart} onInstallOrUpgrade={requestUsbOperation} onClearErrors={() => { setLocalError(""); onError(""); }}
+        canStart={canStart} onInstallOrUpgrade={requestUsbOperation} onUsbPair={async (targetSerial: string) => {
+          setLoading(true); setLocalError(""); onError("");
+          try {
+            await invokeApp<string>("pair_usb_receiver", { serial: targetSerial });
+            await loadNetworkInfo();
+            onClose();
+          } catch (pairError) {
+            setLocalError(String(pairError));
+          } finally {
+            setLoading(false);
+          }
+        }} onClearErrors={() => { setLocalError(""); onError(""); }}
       />}
       {!setupWizard && receiverManagerOnly && advanced}
       {!setupWizard && !receiverManagerOnly && deviceList}

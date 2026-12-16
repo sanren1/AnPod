@@ -14,9 +14,7 @@ import android.hardware.usb.UsbManager;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
-import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioTrack;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.net.wifi.WifiManager;
@@ -29,6 +27,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.Process;
 import android.os.Binder;
 
@@ -65,7 +64,6 @@ import java.util.UUID;
  */
 public final class ReceiverService extends Service {
     private static final Object OBOE_OUTPUT_LOCK = new Object();
-    private static String pendingOboeFallbackReason = "";
     private static OboePlaybackOutput deferredOboeClose;
     public static final String ACTION_UI_START_NETWORK_AUDIO = "app.anpod.receiver.action.UI_START_NETWORK_AUDIO";
     public static final String ACTION_UI_START_AOA_AUDIO = "app.anpod.receiver.action.UI_START_AOA_AUDIO";
@@ -1625,7 +1623,6 @@ public final class ReceiverService extends Service {
             sourceFrameOutputMap.beginSourceSegment(sourceCaptureTail(session), sourceSettledThrough(session),
                     session.request.sourceSampleRate());
         else sourceFrameOutputMap.beginSourceSegment(0L);
-        session.requestedOutputEngine = requestedOutputEnginePreference();
         session.actualOutputEngine = "unknown";
         currentAudio = session;
         synchronized (STATUS_LOCK) {
@@ -2465,7 +2462,9 @@ public final class ReceiverService extends Service {
                 }
             }
         } catch (IOException | RuntimeException error) {
-            if (!noteOboeRuntimeFailureIfActive(session, output, error)) return;
+            synchronized (session) {
+                if (currentAudio != session || session.cancelled || session.playbackOutput != output) return;
+            }
             session.focusState.cancel();
             IOException failure = new IOException("Audio pause/resume failed: " + describeFailure(error), error);
             cancelAudio(session, failure.getMessage());
@@ -2476,20 +2475,22 @@ public final class ReceiverService extends Service {
     private void receiveFloatAudio(AudioSession session) {
         UdpPacketDecoder.AudioFormatV2 sourceFormat = session.request.formatV2();
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
-        AudioTrack track = null;
         PlaybackOutput output = null;
         AudioManager manager = null;
         AudioFocusRequest focusRequest = null;
         AudioManager.OnAudioFocusChangeListener focusListener = null;
+        BroadcastReceiver noisyReceiver = null;
         FloatPcmFrameQueue queue = null;
         UdpReceiver receiver = null;
         Thread networkThread = null;
         WifiManager.WifiLock wifiLock = null;
+        PowerManager.WakeLock wakeLock = null;
         String failure = "";
         try {
             if (!supportsAudioFormatV2(sourceFormat))
                 throw new IOException("Unsupported audio format for playback");
             ensureRunning(session);
+            wakeLock = acquirePlaybackWakeLock();
             boolean lowLatency = "lowlatency".equalsIgnoreCase(session.request.playbackMode);
             if (session.request.aoaContext != null) {
                 queue = session.request.aoaContext.floatQueue;
@@ -2523,80 +2524,31 @@ public final class ReceiverService extends Service {
                 }
             }
 
-            output = openOboeOutputIfRequested(session, sourceFormat.sampleRate, sourceFormat.channels,
+            output = openOboeOutput(session, sourceFormat.sampleRate, sourceFormat.channels,
                     lowLatency, Math.max(1, sourceFormat.sampleRate / 200));
-            OpenedV2Track openedTrack = null;
-            if (output == null) {
-                openedTrack = openV2AudioTrack(sourceFormat.sampleRate, AudioFormat.CHANNEL_OUT_STEREO,
-                        sourceFormat.sampleFormat == 3);
-                output = new AudioTrackPlaybackOutput(openedTrack.track, openedTrack.formatCode, openedTrack.frameBytes);
-                recordOutputOpened(session, output);
-            }
-            track = output.audioTrack();
             synchronized (session) {
                 ensureRunning(session);
                 session.playbackOutput = output;
-                session.audioTrack = track;
                 session.trackWrittenFrames = 0;
-                if (track != null) session.playbackActivity.resetPlaybackHead(track.getPlaybackHeadPosition());
                 session.openedTrackFormatV2 = output.formatCode();
                 session.openedTrackChannelsV2 = output.channels();
                 session.openedTrackSampleRateV2 = output.sampleRate();
             }
 
-            int capacityFrames;
-            int requestedBufferFrames;
-            int acceptedBufferFrames;
-            int effectiveFrames;
-            int thresholdFrames;
-            String configuredMode;
-            if (track != null) {
-                capacityFrames = output.capacityFrames();
-                requestedBufferFrames = Pcm16FrameStream.requestedAudioTrackBufferFrames(
-                        sourceFormat.sampleRate, Math.max(1, capacityFrames), lowLatency);
-                acceptedBufferFrames = Build.VERSION.SDK_INT >= 24
-                        ? track.setBufferSizeInFrames(requestedBufferFrames) : -1;
-                effectiveFrames = output.effectiveBufferFrames();
-                int requestedStartFrames = 0;
-                boolean thresholdLimited = false;
-                thresholdFrames = -1;
-                if (Build.VERSION.SDK_INT >= 31 && lowLatency && acceptedBufferFrames >= 0) {
-                    requestedStartFrames = Math.min(acceptedBufferFrames, Math.max(1,
-                            sourceFormat.sampleRate * Pcm16FrameStream.LOW_LATENCY_START_THRESHOLD_MS / 1000));
-                    int acceptedStartFrames = track.setStartThresholdInFrames(requestedStartFrames);
-                    thresholdLimited = acceptedStartFrames < 0 || acceptedStartFrames != requestedStartFrames;
-                    thresholdFrames = output.startThresholdFrames();
-                }
-                configuredMode = acceptedBufferFrames < 0 ? "balanced-fallback"
-                        : acceptedBufferFrames == requestedBufferFrames && !thresholdLimited
-                                ? (lowLatency ? "low-latency" : "balanced")
-                                : (lowLatency ? "low-latency-limited" : "balanced-limited");
-                if (lowLatency && requestedStartFrames > 0 && thresholdFrames != requestedStartFrames)
-                    configuredMode = "low-latency-limited";
-            } else {
-                int budgetMs = lowLatency ? Pcm16FrameStream.LOW_LATENCY_AUDIO_TRACK_BUFFER_MS
-                        : Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS;
-                requestedBufferFrames = sourceFormat.sampleRate * budgetMs / 1000;
-                capacityFrames = output.capacityFrames();
-                acceptedBufferFrames = output.effectiveBufferFrames();
-                effectiveFrames = output.effectiveBufferFrames();
-                thresholdFrames = -1;
-                configuredMode = lowLatency ? "low-latency" : "balanced";
-            }
+            int capacityFrames = output.capacityFrames();
+            int requestedBufferFrames = output.info()[11];
+            int acceptedBufferFrames = output.effectiveBufferFrames();
+            int effectiveFrames = output.effectiveBufferFrames();
+            int thresholdFrames = -1;
+            String configuredMode = lowLatency ? "low-latency" : "balanced";
             publishMode(session, configuredMode);
-            int minBufferFrames = openedTrack == null ? Math.max(1, sourceFormat.sampleRate / 200)
-                    : Math.max(1, (openedTrack.minBufferBytes + openedTrack.frameBytes - 1)
-                            / openedTrack.frameBytes);
-            int preRollFrames = lowLatency && thresholdFrames > 0
-                    ? Math.min(effectiveFrames, thresholdFrames) : Math.min(effectiveFrames, minBufferFrames);
-            if (output instanceof OboePlaybackOutput) {
-                preRollFrames = Math.min(preRollFrames, output.ringCapacityFrames());
-                if (preRollFrames < output.framesPerBurst())
-                    throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
-                requestedBufferFrames = output.info()[11];
-                acceptedBufferFrames = output.effectiveBufferFrames();
-                effectiveFrames = output.effectiveBufferFrames();
+            int minBufferFrames = Math.max(1, sourceFormat.sampleRate / 200);
+            int preRollFrames = Math.min(Math.min(effectiveFrames, minBufferFrames), output.ringCapacityFrames());
+            if (preRollFrames < output.framesPerBurst()) {
+                preRollFrames = Math.min(output.ringCapacityFrames(), output.framesPerBurst());
             }
+            if (preRollFrames < output.framesPerBurst())
+                throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
             publishMetrics(session, output.sampleRate(), output.channels(), capacityFrames,
                     requestedBufferFrames, acceptedBufferFrames, effectiveFrames, thresholdFrames,
                     output.underrunCount(), preRollFrames, configuredMode);
@@ -2604,13 +2556,12 @@ public final class ReceiverService extends Service {
 
             int chunkFrames = Math.max(1, sourceFormat.sampleRate / 200);
             float[] samples = new float[(chunkFrames + 1) * sourceFormat.channels];
-            byte[] packed = openedTrack != null && openedTrack.formatCode == 2
-                    ? new byte[(chunkFrames + 1) * openedTrack.frameBytes] : null;
             manager = getSystemService(AudioManager.class);
             final AudioSession focusSession = session;
             final PlaybackOutput focusOutput = output;
             focusListener = change -> handler.post(() ->
                     handleAudioFocusChange(focusSession, focusOutput, change));
+            noisyReceiver = registerBecomingNoisyReceiver(session);
             boolean focusRequested = false;
             while (true) {
                 V2PreRollProgress preRoll = new V2PreRollProgress(session.focusState.writeGeneration());
@@ -2622,7 +2573,7 @@ public final class ReceiverService extends Service {
                             Math.min(chunkFrames, preRollFrames - preRoll.completedFrames()));
                     if (count < 0) throw new IOException("FloatAudioStreamEndedBeforePlayback");
                     boolean complete = writeV2Frames(session, output, samples, count,
-                            queue.lastReadFrames(), packed,
+                            queue.lastReadFrames(), null,
                             blockGeneration, queue.lastReadFrameIndex(), queue.lastReadSynthetic(),
                             queue.lastReadFrames() == count);
                     long currentGeneration = session.focusState.writeGeneration();
@@ -2651,8 +2602,6 @@ public final class ReceiverService extends Service {
                     if (session.focusState.canPlay()) {
                         output.play();
                         markOutputEpoch(session);
-                        if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING)
-                            throw new IOException("AudioTrack did not start");
                         session.trackPlaying = true;
                         session.focusState.markTrackPlaying();
                     }
@@ -2717,7 +2666,7 @@ public final class ReceiverService extends Service {
                     outputFrames = queue.adjustDrift(samples, count, chunkFrames + 1, adjustment);
                     drift.commit(adjustment);
                 }
-                writeFloatDriftAdjustedFrames(session, output, queue, samples, outputFrames, packed,
+                writeFloatDriftAdjustedFrames(session, output, queue, samples, outputFrames, null,
                         blockGeneration, adjustment);
                 observedDriftResetGeneration = session.driftResetGeneration;
                 observedConcealedFrames = concealedFrames;
@@ -2737,26 +2686,23 @@ public final class ReceiverService extends Service {
                 }
             }
         } catch (IOException | RuntimeException error) {
-            noteOboeRuntimeFailure(session, error);
             failure = session.cancelled ? session.stopReason : describeFailure(error);
         } finally {
             session.trackPlaying = false;
+            unregisterBecomingNoisyReceiver(noisyReceiver);
             String trackReleaseFailure = "";
             synchronized (session) {
                 if (output != null) {
                     try { output.close(); }
                     catch (IOException | RuntimeException error) {
-                        noteOboeRuntimeFailure(session, error);
                         try { output.close(); }
                         catch (IOException | RuntimeException retryError) {
                             error.addSuppressed(retryError);
-                            noteOboeRuntimeFailure(session, retryError);
                             retainDeferredOboeClose(output);
                             trackReleaseFailure = "Audio output close failed: " + describeFailure(error);
                         }
                     }
                 }
-                if (session.audioTrack == track) session.audioTrack = null;
                 if (session.playbackOutput == output) session.playbackOutput = null;
                 session.openedTrackFormatV2 = 0;
                 session.openedTrackChannelsV2 = 0;
@@ -2771,6 +2717,8 @@ public final class ReceiverService extends Service {
                 try { if (wifiLock.isHeld()) wifiLock.release(); }
                 catch (RuntimeException error) { failure = appendFailure(failure, "WiFiLockRelease: " + describeFailure(error)); }
             }
+            String wakeLockFailure = releasePlaybackWakeLock(wakeLock);
+            if (!wakeLockFailure.isEmpty()) failure = appendFailure(failure, wakeLockFailure);
             joinNetworkThread(networkThread);
             recordSettledLossSnapshot(session);
             session.request.destroy();
@@ -2808,43 +2756,69 @@ public final class ReceiverService extends Service {
         return supportsPcm24AudioFormatV2(format) || supportsFloat32AudioFormatV2(format);
     }
 
-    String requestedOutputEnginePreference() {
-        String value = getSharedPreferences("anpod_receiver", MODE_PRIVATE)
-                .getString("output_engine", "oboeExperimental");
-        return "oboeExperimental".equals(value) ? "oboeExperimental" : "audioTrack";
-    }
-
-    PlaybackOutput openOboeOutputIfRequested(AudioSession session, int sampleRate, int channels,
-            boolean lowLatency, int maxWriteFrames) {
-        if (!"oboeExperimental".equals(session.requestedOutputEngine)) return null;
-        boolean previousClosed = retryDeferredOboeClose();
-        String nextSessionReason;
-        synchronized (OBOE_OUTPUT_LOCK) {
-            nextSessionReason = pendingOboeFallbackReason;
-            pendingOboeFallbackReason = "";
-        }
-        if (!nextSessionReason.isEmpty()) {
-            session.outputFallbackReason = nextSessionReason;
-            return null;
-        }
-        if (!previousClosed) {
-            session.outputFallbackReason = "Previous Oboe stream has not closed; using AudioTrack";
-            return null;
+    PlaybackOutput openOboeOutput(AudioSession session, int sampleRate, int channels,
+            boolean lowLatency, int maxWriteFrames) throws IOException {
+        if (!retryDeferredOboeClose()) {
+            throw new IOException("Previous Oboe stream has not closed");
         }
         int budgetMs = lowLatency ? Pcm16FrameStream.LOW_LATENCY_AUDIO_TRACK_BUFFER_MS
                 : Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS;
         int totalBudgetFrames = sampleRate * budgetMs / 1000;
         try {
             PlaybackOutput output = OboePlaybackOutput.open(sampleRate, channels, totalBudgetFrames, maxWriteFrames);
-            session.playbackOutput = output;
-            session.actualOutputEngine = output.engine();
-            session.outputEpoch = 1;
-            session.outputFallbackReason = "";
+            recordOutputOpened(session, output);
             return output;
-        } catch (IOException | RuntimeException | UnsatisfiedLinkError error) {
-            session.outputFallbackReason = describeFailure(error);
-            return null;
+        } catch (UnsatisfiedLinkError error) {
+            throw new IOException("Oboe native library unavailable", error);
         }
+    }
+
+    private PowerManager.WakeLock acquirePlaybackWakeLock() {
+        PowerManager powerManager = getSystemService(PowerManager.class);
+        if (powerManager == null) return null;
+        PowerManager.WakeLock lock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "AnPod:AudioPlayback");
+        lock.setReferenceCounted(false);
+        lock.acquire();
+        return lock;
+    }
+
+    private static String releasePlaybackWakeLock(PowerManager.WakeLock lock) {
+        if (lock == null) return "";
+        try {
+            if (lock.isHeld()) lock.release();
+            return "";
+        } catch (RuntimeException error) {
+            return "WakeLockRelease: " + describeFailure(error);
+        }
+    }
+
+    private BroadcastReceiver registerBecomingNoisyReceiver(AudioSession session) {
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context context, Intent intent) {
+                if (!AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) return;
+                if (currentAudio != session || session.cancelled) return;
+                PlaybackOutput activeOutput = session.playbackOutput;
+                if (activeOutput != null) {
+                    try { activeOutput.requestPause(); }
+                    catch (IOException | RuntimeException ignored) { }
+                }
+                cancelAudio(session, "AudioBecomingNoisy");
+            }
+        };
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(receiver, filter);
+        }
+        return receiver;
+    }
+
+    private void unregisterBecomingNoisyReceiver(BroadcastReceiver receiver) {
+        if (receiver == null) return;
+        try { unregisterReceiver(receiver); }
+        catch (IllegalArgumentException ignored) { }
     }
 
     private static boolean retryDeferredOboeClose() {
@@ -2869,122 +2843,10 @@ public final class ReceiverService extends Service {
         }
     }
 
-    static void noteOboeRuntimeFailure(AudioSession session, Throwable error) {
-        if (!(error instanceof OboeOutputException)
-                || !"oboeExperimental".equals(session.actualOutputEngine)) return;
-        String reason = describeFailure((Exception) error);
-        session.outputFallbackReason = reason;
-        synchronized (OBOE_OUTPUT_LOCK) {
-            if (pendingOboeFallbackReason.isEmpty()) pendingOboeFallbackReason = reason;
-        }
-    }
-
-    private static boolean noteOboeRuntimeFailureIfActive(AudioSession session, PlaybackOutput output,
-            Throwable error) {
-        synchronized (session) {
-            if (currentAudio != session || session.cancelled || session.playbackOutput != output) return false;
-            noteOboeRuntimeFailure(session, error);
-            return true;
-        }
-    }
-
-    static String pendingOboeFallbackReasonForUi() {
-        synchronized (OBOE_OUTPUT_LOCK) { return pendingOboeFallbackReason; }
-    }
-
     static void recordOutputOpened(AudioSession session, PlaybackOutput output) {
         session.playbackOutput = output;
-        session.audioTrack = output.audioTrack();
         session.actualOutputEngine = output.engine();
         session.outputEpoch = 1;
-    }
-
-    static OpenedV2Track openV2AudioTrack(int sampleRate, int channelMask) throws IOException {
-        return openV2AudioTrack(sampleRate, channelMask, false);
-    }
-
-    static OpenedV2Track openV2AudioTrack(int sampleRate, int channelMask, boolean preferFloat)
-            throws IOException {
-        return chooseV2AudioTrack(Build.VERSION.SDK_INT, sampleRate, channelMask, preferFloat,
-                ReceiverService::buildV2AudioTrack);
-    }
-
-    interface V2TrackOpener {
-        OpenedV2Track open(int sampleRate, int channelMask, int encoding, int formatCode) throws IOException;
-    }
-
-    static OpenedV2Track chooseV2AudioTrack(int sdk, int sampleRate, int channelMask,
-            V2TrackOpener opener) throws IOException {
-        return chooseV2AudioTrack(sdk, sampleRate, channelMask, false, opener);
-    }
-
-    static OpenedV2Track chooseV2AudioTrack(int sdk, int sampleRate, int channelMask,
-            boolean preferFloat, V2TrackOpener opener) throws IOException {
-        if (preferFloat) {
-            try { return opener.open(sampleRate, channelMask, AudioFormat.ENCODING_PCM_FLOAT, 3); }
-            catch (IOException | RuntimeException error) {
-                throw error instanceof IOException ? (IOException) error
-                        : new IOException("Float32 AudioTrack could not be opened", error);
-            }
-        }
-        IOException packed24Failure = null;
-        if (sdk >= 31) {
-            try { return opener.open(sampleRate, channelMask, AudioFormat.ENCODING_PCM_24BIT_PACKED, 2); }
-            catch (IOException | RuntimeException error) {
-                packed24Failure = error instanceof IOException
-                        ? (IOException) error : new IOException("Packed PCM24 AudioTrack could not be opened", error);
-            }
-        }
-        try { return opener.open(sampleRate, channelMask, AudioFormat.ENCODING_PCM_FLOAT, 3); }
-        catch (IOException | RuntimeException floatFailure) {
-            IOException failure = new IOException("Neither packed PCM24 nor Float32 AudioTrack is supported", floatFailure);
-            if (packed24Failure != null) failure.addSuppressed(packed24Failure);
-            throw failure;
-        }
-    }
-
-    private static OpenedV2Track buildV2AudioTrack(int sampleRate, int channelMask, int encoding, int formatCode)
-            throws IOException {
-        int minBufferBytes;
-        try { minBufferBytes = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding); }
-        catch (RuntimeException error) { throw new IOException("AudioTrack format probe failed", error); }
-        if (minBufferBytes <= 0) throw new IOException("AudioTrack format is unsupported: " + encoding);
-        AudioTrack track = null;
-        try {
-            AudioTrack.Builder builder = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    .setAudioFormat(new AudioFormat.Builder().setEncoding(encoding)
-                            .setSampleRate(sampleRate).setChannelMask(channelMask).build())
-                    .setBufferSizeInBytes(minBufferBytes * 2).setTransferMode(AudioTrack.MODE_STREAM);
-            if (Build.VERSION.SDK_INT >= 26) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            track = builder.build();
-            if (track.getState() != AudioTrack.STATE_INITIALIZED || track.getAudioFormat() != encoding)
-                throw new IOException("AudioTrack initialized with a different format");
-            int channels = track.getChannelCount();
-            if (channels != 2) throw new IOException("AudioTrack did not open stereo output");
-            if (track.getSampleRate() != sampleRate)
-                throw new IOException("AudioTrack opened a different sample rate");
-            int frameBytes = channels * (encoding == AudioFormat.ENCODING_PCM_FLOAT ? 4 : 3);
-            return new OpenedV2Track(track, formatCode, minBufferBytes, frameBytes);
-        } catch (IOException | RuntimeException error) {
-            releaseTrack(track);
-            if (error instanceof IOException) throw (IOException) error;
-            throw new IOException("AudioTrack format could not be opened: " + encoding, error);
-        }
-    }
-
-    static final class OpenedV2Track {
-        final AudioTrack track;
-        final int formatCode;
-        final int minBufferBytes;
-        final int frameBytes;
-        OpenedV2Track(AudioTrack track, int formatCode, int minBufferBytes, int frameBytes) {
-            this.track = track;
-            this.formatCode = formatCode;
-            this.minBufferBytes = minBufferBytes;
-            this.frameBytes = frameBytes;
-        }
     }
 
     private static int readFloatFrames(FloatPcmFrameQueue queue, float[] samples, int maxFrames) throws IOException {
@@ -2993,43 +2855,6 @@ public final class ReceiverService extends Service {
             Thread.currentThread().interrupt();
             throw new IOException("Float32 playback worker interrupted", interrupted);
         }
-    }
-
-    boolean writeV2Frames(AudioSession session, AudioTrack track, OpenedV2Track openedTrack,
-            float[] samples, int frameCount, byte[] packed, long generation) throws IOException {
-        if (frameCount <= 0) return true;
-        return writeV2WithGeneration(session.focusState, generation, frameCount, (offsetFrames, remainingFrames) -> {
-            ensureRunning(session);
-            int writtenFrames;
-            int writtenBytes;
-            if (openedTrack.formatCode == 2) {
-                Pcm24PackedCodec.encodeFromFloat(samples, offsetFrames * 2, remainingFrames * 2,
-                        packed, 0);
-                int written = track.write(packed, 0, remainingFrames * openedTrack.frameBytes,
-                        AudioTrack.WRITE_BLOCKING);
-                if (written <= 0) throw new IOException("AudioTrack packed PCM24 write failed: " + written);
-                if (written % openedTrack.frameBytes != 0)
-                    throw new IOException("AudioTrack returned a partial packed PCM24 frame");
-                writtenBytes = written;
-                writtenFrames = written / openedTrack.frameBytes;
-            } else {
-                int written = track.write(samples, offsetFrames * 2, remainingFrames * 2,
-                        AudioTrack.WRITE_BLOCKING);
-                if (written <= 0) throw new IOException("AudioTrack Float32 write failed: " + written);
-                if (written % 2 != 0) throw new IOException("AudioTrack returned a partial Float32 frame");
-                writtenBytes = written * Float.BYTES;
-                writtenFrames = written / 2;
-            }
-            synchronized (session) {
-                if (!session.focusState.acceptsWrite(generation)) return writtenFrames;
-                ensureRunning(session);
-                session.trackWrittenFrames += writtenFrames;
-                PCM_BYTES_WRITTEN.addAndGet(writtenBytes);
-                session.playbackActivity.noteSuccessfulWrite(System.nanoTime());
-            }
-            WAVEFORM.accept(samples, offsetFrames * 2, writtenFrames, 2, System.nanoTime());
-            return writtenFrames;
-        });
     }
 
     boolean writeV2Frames(AudioSession session, PlaybackOutput output, float[] samples,
@@ -3044,69 +2869,40 @@ public final class ReceiverService extends Service {
             boolean sourceSynthetic, boolean sourceMappingValid, boolean driftAdjusted) throws IOException {
         if (frameCount <= 0) return true;
         accountSettledPcDropGaps(session);
-        if (output instanceof OboePlaybackOutput) {
-            int offset = 0;
-            while (offset < frameCount) {
-                ensureRunning(session);
-                if (!session.focusState.acceptsWrite(generation)) return false;
-                int written = output.writeFloatFrames(samples, offset, frameCount - offset, packed);
-                if (written < 0 || written > frameCount - offset)
-                    throw new IOException("Oboe returned an invalid partial frame count: " + written);
-                if (written == 0) {
-                    java.util.concurrent.locks.LockSupport.parkNanos(250_000L);
-                    if (Thread.currentThread().isInterrupted())
-                        throw new IOException("Oboe output write interrupted");
-                    continue;
-                }
-                synchronized (session) {
-                    if (!session.focusState.acceptsWrite(generation)) return false;
-                    ensureRunning(session);
-                    int sourceOffset = sourceFramesThroughOutput(sourceFrameCount, frameCount, offset);
-                    int sourceEnd = sourceFramesThroughOutput(sourceFrameCount, frameCount, offset + written);
-                    if (sourceMappingValid) session.sourceFrameOutputMap.recordWrite(
-                            sourceFrameStart + offset, written, sourceSynthetic);
-                    else if (driftAdjusted) session.sourceFrameOutputMap.recordDriftAdjustedWrite(
-                            sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, written, sourceSynthetic);
-                    else if (sourceEnd > sourceOffset) session.sourceFrameOutputMap.recordUnknownWrite(
-                            sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, written);
-                    else session.sourceFrameOutputMap.recordUnknownOutput(written);
-                    session.trackWrittenFrames += written;
-                    PCM_BYTES_WRITTEN.addAndGet(written * output.channels() * Float.BYTES);
-                    session.playbackActivity.noteSuccessfulWrite(System.nanoTime());
-                }
-                WAVEFORM.accept(samples, offset * output.channels(), written, output.channels(), System.nanoTime());
-                offset += written;
-                if (!session.focusState.acceptsWrite(generation)) return false;
-            }
-            return true;
-        }
-        return writeV2WithGeneration(session.focusState, generation, frameCount, (offsetFrames, remainingFrames) -> {
+        int offset = 0;
+        while (offset < frameCount) {
             ensureRunning(session);
-            int writtenFrames = output.writeFloatFrames(samples, offsetFrames, remainingFrames, packed);
-            if (writtenFrames <= 0) throw new IOException("AudioTrack V2 write failed: " + writtenFrames);
+            if (!session.focusState.acceptsWrite(generation)) return false;
+            int written = output.writeFloatFrames(samples, offset, frameCount - offset, packed);
+            if (written < 0 || written > frameCount - offset)
+                throw new IOException("Oboe returned an invalid partial frame count: " + written);
+            if (written == 0) {
+                java.util.concurrent.locks.LockSupport.parkNanos(1_500_000L);
+                if (Thread.currentThread().isInterrupted())
+                    throw new IOException("Oboe output write interrupted");
+                continue;
+            }
             synchronized (session) {
-                if (!session.focusState.acceptsWrite(generation)) return writtenFrames;
+                if (!session.focusState.acceptsWrite(generation)) return false;
                 ensureRunning(session);
-                int sourceOffset = sourceFramesThroughOutput(sourceFrameCount, frameCount, offsetFrames);
-                int sourceEnd = sourceFramesThroughOutput(sourceFrameCount, frameCount,
-                        offsetFrames + writtenFrames);
+                int sourceOffset = sourceFramesThroughOutput(sourceFrameCount, frameCount, offset);
+                int sourceEnd = sourceFramesThroughOutput(sourceFrameCount, frameCount, offset + written);
                 if (sourceMappingValid) session.sourceFrameOutputMap.recordWrite(
-                        sourceFrameStart + offsetFrames, writtenFrames, sourceSynthetic);
+                        sourceFrameStart + offset, written, sourceSynthetic);
                 else if (driftAdjusted) session.sourceFrameOutputMap.recordDriftAdjustedWrite(
-                        sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, writtenFrames,
-                        sourceSynthetic);
+                        sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, written, sourceSynthetic);
                 else if (sourceEnd > sourceOffset) session.sourceFrameOutputMap.recordUnknownWrite(
-                        sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, writtenFrames);
-                else session.sourceFrameOutputMap.recordUnknownOutput(writtenFrames);
-                session.trackWrittenFrames += writtenFrames;
-                PCM_BYTES_WRITTEN.addAndGet(writtenFrames * output.channels()
-                        * (output.formatCode() == 2 ? 3 : Float.BYTES));
+                        sourceFrameStart + sourceOffset, sourceEnd - sourceOffset, written);
+                else session.sourceFrameOutputMap.recordUnknownOutput(written);
+                session.trackWrittenFrames += written;
+                PCM_BYTES_WRITTEN.addAndGet(written * output.channels() * Float.BYTES);
                 session.playbackActivity.noteSuccessfulWrite(System.nanoTime());
             }
-            WAVEFORM.accept(samples, offsetFrames * output.channels(), writtenFrames,
-                    output.channels(), System.nanoTime());
-            return writtenFrames;
-        });
+            WAVEFORM.accept(samples, offset * output.channels(), written, output.channels(), System.nanoTime());
+            offset += written;
+            if (!session.focusState.acceptsWrite(generation)) return false;
+        }
+        return true;
     }
 
     private static int sourceFramesThroughOutput(int sourceFrameCount, int outputFrameCount,
@@ -3169,25 +2965,25 @@ public final class ReceiverService extends Service {
     }
 
     private void receiveAudio(AudioSession session) {
-        if (!retryDeferredOboeClose())
-            session.outputFallbackReason = "Previous Oboe stream has not closed; retaining AudioTrack output";
         if (session.request.usesFloatV2Worker()) {
             receiveFloatAudio(session);
             return;
         }
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
-        AudioTrack track = null;
         PlaybackOutput output = null;
         AudioManager manager = null;
         AudioFocusRequest focusRequest = null;
         AudioManager.OnAudioFocusChangeListener focusListener = null;
+        BroadcastReceiver noisyReceiver = null;
         UdpPcmQueue udpQueue = null;
         UdpReceiver udpReceiver = null;
         Thread networkThread = null;
         WifiManager.WifiLock wifiLock = null;
+        PowerManager.WakeLock wakeLock = null;
         String failure = "";
         try {
             ensureRunning(session);
+            wakeLock = acquirePlaybackWakeLock();
             LocalSocket ownedSocket = session.request.usesPacketIngress() ? null : new LocalSocket();
             try (ownedSocket) {
                 InputStream input;
@@ -3244,89 +3040,18 @@ public final class ReceiverService extends Service {
                 if (sampleRate < 8000 || sampleRate > 192000 || (channels != 1 && channels != 2) || bits != 16)
                     throw new IOException("Unsupported PCM format");
 
-                int channelMask = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
-                int minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT);
-                if (minBuffer <= 0) throw new IOException("Unsupported AudioTrack format");
                 int frameBytes = channels * 2;
                 boolean lowLatency = "lowlatency".equalsIgnoreCase(session.request.playbackMode);
                 int maxWriteFrames = Math.max(1, sampleRate / 50);
-                output = openOboeOutputIfRequested(session, sampleRate, channels, lowLatency, maxWriteFrames);
-                int capacityFrames;
-                int requestedBufferFrames = -1;
-                int acceptedBufferFrames = -1;
-                int requestedStartFrames = -1;
-                boolean startThresholdRequestLimited = false;
-                String configuredMode;
-                int minBufferFrames = Math.max(1, (minBuffer + frameBytes - 1) / frameBytes);
-                if (output == null) synchronized (session) {
-                    ensureRunning(session);
-                    AudioTrack.Builder builder = new AudioTrack.Builder()
-                            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                            .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                    .setSampleRate(sampleRate).setChannelMask(channelMask).build())
-                            .setBufferSizeInBytes(minBuffer * 2).setTransferMode(AudioTrack.MODE_STREAM);
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-                    track = builder.build();
-                    if (track.getState() != AudioTrack.STATE_INITIALIZED) throw new IOException("AudioTrack initialization failed");
-                    session.audioTrack = track;
-                    output = new AudioTrackPlaybackOutput(track, 1, frameBytes);
-                    recordOutputOpened(session, output);
-                    session.trackWrittenFrames = 0;
-                    session.playbackActivity.resetPlaybackHead(track.getPlaybackHeadPosition());
-                    capacityFrames = Build.VERSION.SDK_INT >= 24
-                            ? track.getBufferCapacityInFrames() : track.getBufferSizeInFrames();
-                    if ("lowlatency".equalsIgnoreCase(session.request.playbackMode)) {
-                        if (Build.VERSION.SDK_INT >= 24 && capacityFrames > 0) {
-                            int desired = Math.max(1,
-                                    sampleRate * Pcm16FrameStream.LOW_LATENCY_AUDIO_TRACK_BUFFER_MS / 1000);
-                            requestedBufferFrames = Pcm16FrameStream.requestedAudioTrackBufferFrames(
-                                    sampleRate, capacityFrames, true);
-                            acceptedBufferFrames = track.setBufferSizeInFrames(requestedBufferFrames);
-                            if (acceptedBufferFrames < 0) configuredMode = "balanced-fallback";
-                            else {
-                                configuredMode = acceptedBufferFrames == requestedBufferFrames
-                                        && capacityFrames >= desired ? "low-latency" : "low-latency-limited";
-                                if (Build.VERSION.SDK_INT >= 31 && acceptedBufferFrames > 0) {
-                                    requestedStartFrames = Math.min(acceptedBufferFrames,
-                                            Math.max(1, sampleRate * Pcm16FrameStream.LOW_LATENCY_START_THRESHOLD_MS / 1000));
-                                    int acceptedStartFrames = track.setStartThresholdInFrames(requestedStartFrames);
-                                    startThresholdRequestLimited = acceptedStartFrames < 0
-                                            || acceptedStartFrames != requestedStartFrames;
-                                } else if (Build.VERSION.SDK_INT >= 31) startThresholdRequestLimited = true;
-                            }
-                        } else configuredMode = "balanced-fallback";
-                    } else if (Build.VERSION.SDK_INT >= 24 && capacityFrames > 0) {
-                        int desired = Math.max(1, sampleRate * Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS / 1000);
-                        requestedBufferFrames = Pcm16FrameStream.requestedAudioTrackBufferFrames(
-                                sampleRate, capacityFrames, false);
-                        acceptedBufferFrames = track.setBufferSizeInFrames(requestedBufferFrames);
-                        configuredMode = acceptedBufferFrames < 0 ? "balanced-fallback"
-                                : capacityFrames >= desired && acceptedBufferFrames == requestedBufferFrames
-                                        ? "balanced" : "balanced-limited";
-                    } else configuredMode = "balanced-system";
-                    int effectiveFrames = track.getBufferSizeInFrames();
-                    int thresholdFrames = Build.VERSION.SDK_INT >= 31 ? track.getStartThresholdInFrames() : -1;
-                    if (configuredMode.startsWith("low-latency")
-                            && (effectiveFrames != requestedBufferFrames
-                                    || (requestedStartFrames > 0 && thresholdFrames != requestedStartFrames)
-                                    || startThresholdRequestLimited)) {
-                        configuredMode = "low-latency-limited";
-                    } else if (configuredMode.equals("balanced") && effectiveFrames != requestedBufferFrames) {
-                        configuredMode = "balanced-limited";
-                    }
-                    publishMode(session, configuredMode);
-                } else {
-                    recordOutputOpened(session, output);
-                    session.trackWrittenFrames = 0;
-                    capacityFrames = output.capacityFrames();
-                    int budgetMs = lowLatency ? Pcm16FrameStream.LOW_LATENCY_AUDIO_TRACK_BUFFER_MS
-                            : Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS;
-                    requestedBufferFrames = sampleRate * budgetMs / 1000;
-                    acceptedBufferFrames = output.effectiveBufferFrames();
-                    configuredMode = lowLatency ? "low-latency" : "balanced";
-                    publishMode(session, configuredMode);
-                }
+                output = openOboeOutput(session, sampleRate, channels, lowLatency, maxWriteFrames);
+                session.trackWrittenFrames = 0;
+                int capacityFrames = output.capacityFrames();
+                int requestedBufferFrames = output.info()[11];
+                int acceptedBufferFrames = output.effectiveBufferFrames();
+                int effectiveFrames = output.effectiveBufferFrames();
+                int thresholdFrames = -1;
+                String configuredMode = lowLatency ? "low-latency" : "balanced";
+                publishMode(session, configuredMode);
                 if (session.request.formatV2() != null) {
                     session.openedTrackFormatV2 = output.formatCode();
                     session.openedTrackChannelsV2 = output.channels();
@@ -3335,7 +3060,7 @@ public final class ReceiverService extends Service {
 
                 int driftReserveFrames = Pcm16FrameStream.driftReserveFrames(sampleRate);
                 int driftReserveBytes = driftReserveFrames * frameBytes;
-                int sourceBufferBytes = Math.max(frameBytes, minBuffer + frameBytes - 1);
+                int sourceBufferBytes = Math.max(frameBytes, maxWriteFrames * frameBytes);
                 byte[] buffer = new byte[sourceBufferBytes + driftReserveBytes];
                 byte[] adjustedReadScratch = new byte[buffer.length];
                 Pcm16FrameStream pcm = new Pcm16FrameStream(channels);
@@ -3348,18 +3073,12 @@ public final class ReceiverService extends Service {
                         driftReadTargetFrames * frameBytes);
                 driftReadLimitBytes -= driftReadLimitBytes % frameBytes;
                 driftReadLimitBytes = Math.max(frameBytes, driftReadLimitBytes);
-                int effectiveFrames = output.effectiveBufferFrames();
-                int thresholdFrames = output.startThresholdFrames();
-                int preRollFrames = currentMode(session).startsWith("low-latency") && thresholdFrames > 0
-                        ? Math.min(effectiveFrames, thresholdFrames) : Math.min(effectiveFrames, minBufferFrames);
-                if (output instanceof OboePlaybackOutput) {
-                    preRollFrames = Math.min(preRollFrames, output.ringCapacityFrames());
-                    if (preRollFrames < output.framesPerBurst())
-                        throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
-                    requestedBufferFrames = output.info()[11];
-                    acceptedBufferFrames = output.effectiveBufferFrames();
-                    effectiveFrames = output.effectiveBufferFrames();
+                int preRollFrames = Math.min(Math.min(effectiveFrames, maxWriteFrames), output.ringCapacityFrames());
+                if (preRollFrames < output.framesPerBurst()) {
+                    preRollFrames = Math.min(output.ringCapacityFrames(), output.framesPerBurst());
                 }
+                if (preRollFrames < output.framesPerBurst())
+                    throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
                 publishMetrics(session, output.sampleRate(), output.channels(), capacityFrames, requestedBufferFrames,
                         acceptedBufferFrames, effectiveFrames, thresholdFrames,
                         output.underrunCount(), preRollFrames, currentMode(session));
@@ -3400,6 +3119,7 @@ public final class ReceiverService extends Service {
                 final PlaybackOutput focusOutput = output;
                 focusListener = change -> handler.post(() ->
                         handleAudioFocusChange(focusSession, focusOutput, change));
+                noisyReceiver = registerBecomingNoisyReceiver(session);
                 boolean driftStarted = false;
                 synchronized (session) {
                     ensureRunning(session);
@@ -3423,8 +3143,6 @@ public final class ReceiverService extends Service {
                         if (playbackHead >= 0) session.driftPlaybackHead.reset((int) playbackHead, driftStartNanos);
                         output.play();
                         markOutputEpoch(session);
-                        if (track != null && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING)
-                            throw new IOException("AudioTrack did not start");
                         session.trackPlaying = true;
                         session.focusState.markTrackPlaying();
                     }
@@ -3604,27 +3322,24 @@ public final class ReceiverService extends Service {
                 }
             }
         } catch (IOException | RuntimeException error) {
-            noteOboeRuntimeFailure(session, error);
             failure = session.cancelled ? session.stopReason : describeFailure(error);
         } finally {
             session.trackPlaying = false;
+            unregisterBecomingNoisyReceiver(noisyReceiver);
             String trackReleaseFailure;
             synchronized (session) {
                 trackReleaseFailure = "";
                 if (output != null) {
                     try { output.close(); }
                     catch (IOException | RuntimeException error) {
-                        noteOboeRuntimeFailure(session, error);
                         try { output.close(); }
                         catch (IOException | RuntimeException retryError) {
                             error.addSuppressed(retryError);
-                            noteOboeRuntimeFailure(session, retryError);
                             retainDeferredOboeClose(output);
                             trackReleaseFailure = "Audio output close failed: " + describeFailure(error);
                         }
                     }
                 }
-                if (session.audioTrack == track) session.audioTrack = null;
                 if (session.playbackOutput == output) session.playbackOutput = null;
                 if (session.request.formatV2() != null) {
                     session.openedTrackFormatV2 = 0;
@@ -3641,6 +3356,8 @@ public final class ReceiverService extends Service {
                 try { if (wifiLock.isHeld()) wifiLock.release(); }
                 catch (RuntimeException error) { failure = appendFailure(failure, "WiFiLockRelease: " + describeFailure(error)); }
             }
+            String wakeLockFailure = releasePlaybackWakeLock(wakeLock);
+            if (!wakeLockFailure.isEmpty()) failure = appendFailure(failure, wakeLockFailure);
             if (networkThread != null && networkThread != Thread.currentThread()) {
                 boolean interrupted = Thread.interrupted();
                 while (networkThread.isAlive()) {
@@ -3692,7 +3409,7 @@ public final class ReceiverService extends Service {
             }
             if (session.udpQueue == null) session.inputPcmBytes += length;
             int written = output.writePcm16(data, offset, length);
-            if (written == 0 && output instanceof OboePlaybackOutput) {
+            if (written == 0) {
                 if (!session.focusState.acceptsWrite(writeGeneration)) {
                     completed[0] = false;
                     return length;
@@ -3808,7 +3525,9 @@ public final class ReceiverService extends Service {
                 }
             }
         } catch (IOException | RuntimeException error) {
-            if (!noteOboeRuntimeFailureIfActive(session, output, error)) return;
+            synchronized (session) {
+                if (currentAudio != session || session.cancelled || session.playbackOutput != output) return;
+            }
             failure = "AudioFocusTransitionFailed: " + describeFailure(error);
         }
         if (!failure.isEmpty() && !"AudioFocusLost".equals(failure)) {
@@ -3867,7 +3586,6 @@ public final class ReceiverService extends Service {
             }
             return "";
         } catch (IOException | RuntimeException error) {
-            noteOboeRuntimeFailure(session, error);
             return "AudioFocusResumeFailed: " + describeFailure(error);
         }
     }
@@ -4020,13 +3738,8 @@ public final class ReceiverService extends Service {
             }
             session.focusState.cancel();
             session.notifyAll();
-            AudioTrack track = session.audioTrack;
-            if (track != null) {
-                try { track.stop(); }
-                catch (RuntimeException error) { stopFailure = "AudioTrackStopFailed: " + describeFailure(error); }
-            }
             output = session.playbackOutput;
-            if (output instanceof OboePlaybackOutput) {
+            if (output != null) {
                 // The worker closes and clears this output under the same session monitor.
                 // Keep the short mute request in that critical section so stop cannot pause
                 // an adapter that the worker has already closed.
@@ -4047,7 +3760,6 @@ public final class ReceiverService extends Service {
         }
         synchronized (STATUS_LOCK) { if (statusAudioId == session.id) audioActive = false; }
         if (outputPauseFailure != null) {
-            noteOboeRuntimeFailure(session, outputPauseFailure);
             synchronized (STATUS_LOCK) {
                 if (statusAudioId == session.id) startFailure = appendFailure(startFailure,
                         "Oboe pause request failed: " + describeFailure(outputPauseFailure));
@@ -4092,16 +3804,6 @@ public final class ReceiverService extends Service {
         }
     }
 
-    private static long trackPendingFrames(AudioSession session, AudioTrack track) {
-        if (track == null) return -1;
-        try {
-            long played = session.playbackActivity.playedFrames(track.getPlaybackHeadPosition());
-            return Pcm16FrameStream.pendingFrames(session.trackWrittenFrames, played);
-        } catch (RuntimeException unavailable) {
-            return -1;
-        }
-    }
-
     private static long outputPendingFrames(AudioSession session, PlaybackOutput output) {
         if (output == null) return -1;
         try {
@@ -4126,13 +3828,12 @@ public final class ReceiverService extends Service {
         if (session == null) return PlaybackMetrics.unknown();
         UdpPcmQueue queue = session.udpQueue;
         FloatPcmFrameQueue floatQueue = session.floatQueue;
-        AudioTrack track = session.audioTrack;
         PlaybackOutput output = session.playbackOutput;
         int jitter = queue == null ? -1 : queue.targetFrames();
         long expired = queue == null ? -1 : queue.expiredFrames();
         long queued = queue != null ? queue.queuedFrames()
                 : floatQueue != null ? floatQueue.queuedFrames() : -1;
-        long pending = output != null ? outputPendingFrames(session, output) : trackPendingFrames(session, track);
+        long pending = output != null ? outputPendingFrames(session, output) : -1;
         Boolean advancing = null;
         if (output != null) {
             try {
@@ -4215,8 +3916,7 @@ public final class ReceiverService extends Service {
             PlaybackOutput output = session.playbackOutput;
             if (output != null) {
                 outputEpoch = session.outputEpoch;
-                engine = "oboeExperimental".equals(session.actualOutputEngine) ? 2
-                        : "audioTrack".equals(session.actualOutputEngine) ? 1 : 0;
+                engine = "oboeExperimental".equals(session.actualOutputEngine) ? 2 : 0;
                 counters[7] = session.trackWrittenFrames;
                 try {
                     long position = output.playbackHeadPosition();
@@ -4418,16 +4118,6 @@ public final class ReceiverService extends Service {
         return description.substring(0, Math.min(description.length(), 180));
     }
 
-    static String releaseTrack(AudioTrack track) {
-        if (track == null) return "";
-        String failure = "";
-        try { track.pause(); } catch (RuntimeException error) { failure = appendFailure(failure, describeFailure(error)); }
-        try { track.flush(); } catch (RuntimeException error) { failure = appendFailure(failure, describeFailure(error)); }
-        try { track.stop(); } catch (RuntimeException error) { failure = appendFailure(failure, describeFailure(error)); }
-        try { track.release(); } catch (RuntimeException error) { failure = appendFailure(failure, describeFailure(error)); }
-        return failure;
-    }
-
     private static String abandonAudioFocus(AudioManager manager, AudioFocusRequest request,
             AudioManager.OnAudioFocusChangeListener listener) {
         if (manager == null || listener == null) return "";
@@ -4539,11 +4229,8 @@ public final class ReceiverService extends Service {
         volatile int outputEpoch;
         volatile int driftLastOutputDiscontinuities = -1;
         volatile int oboeXrunCount = -1;
-        volatile AudioTrack audioTrack;
         volatile PlaybackOutput playbackOutput;
-        volatile String requestedOutputEngine = "oboeExperimental";
         volatile String actualOutputEngine = "unknown";
-        volatile String outputFallbackReason = "";
         volatile int openedTrackFormatV2;
         volatile int openedTrackChannelsV2;
         volatile int openedTrackSampleRateV2;
@@ -4604,7 +4291,9 @@ public final class ReceiverService extends Service {
             try {
                 playbackHead = output.playbackHeadPosition();
             } catch (IOException | RuntimeException error) {
-                if (!noteOboeRuntimeFailureIfActive(this, output, error)) return false;
+                synchronized (this) {
+                    if (currentAudio != this || cancelled || playbackOutput != output) return false;
+                }
                 throw new IOException("Audio output progress unavailable", error);
             }
             if (playbackHead < 0) return false;

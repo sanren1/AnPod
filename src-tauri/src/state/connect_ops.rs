@@ -11,12 +11,6 @@ impl LastSuccessfulConnection {
         let mut matches = devices.iter().filter(|device| {
             device.platform == self.target.platform
                 && match self.target.route.as_str() {
-                    "wifiAdb" => {
-                        device.transport == "wifi"
-                            && self.physical_id.as_deref().is_some_and(|id| {
-                                !id.is_empty() && device.physical_id.as_deref() == Some(id)
-                            })
-                    }
                     "usbAdb" | "hdc" => {
                         device.transport == "usb"
                             && self.target.serial.as_ref() == Some(&device.serial)
@@ -68,37 +62,26 @@ impl AppState {
         let binding_reference = view.session_receiver_binding.clone();
         let settings = &mut view.settings;
         let mut changed = false;
-        let history = if let SuccessfulRoute::Device(device, backend, reconnect) = source {
+        let history = if let SuccessfulRoute::Device(device, _backend, reconnect) = source {
             if view.session_serial.as_ref() != Some(&device.serial) {
                 return;
             }
-            let wifi = device.transport == "wifi";
             if !reconnect {
                 changed = settings.last_device_id.as_ref() != Some(&device.serial);
                 settings.last_device_id = Some(device.serial.clone());
-                if wifi {
-                    changed |= settings.last_wireless_endpoint.as_ref() != Some(&device.serial);
-                    settings.last_wireless_endpoint = Some(device.serial.clone());
-                }
             }
             LastSuccessfulConnection {
                 display_name: device.display_name.clone(),
-                physical_id: if wifi {
-                    device.physical_id.clone()
-                } else {
-                    None
-                },
+                physical_id: None,
                 target: ConnectionTarget {
                     platform: device.platform.clone(),
                     route: if connects_over_hdc(device) {
                         "hdc"
-                    } else if wifi {
-                        "wifiAdb"
                     } else {
                         "usbAdb"
                     }
                     .into(),
-                    backend: Some(backend.into()),
+                    backend: Some("receiver".into()),
                     serial: Some(device.serial.clone()),
                     binding_reference,
                     target_id: None,
@@ -177,18 +160,12 @@ impl AppState {
         let Some(mut history) = snapshot.settings.last_successful_connection else {
             return Ok(Preflight::new("chooseDevice"));
         };
-        if matches!(history.target.route.as_str(), "usbAdb" | "wifiAdb" | "hdc") {
+        if matches!(history.target.route.as_str(), "usbAdb" | "hdc") {
             let _gate = self.gate.lock().await;
             token_check(token)?;
             let fresh = self.refresh_devices_with_cancel(Some(token)).await?;
             let Some(device) = history.resolve_device(&fresh.devices) else {
-                return Ok(Preflight::new(
-                    if history.target.route == "wifiAdb" && history.physical_id.is_none() {
-                        "chooseDevice"
-                    } else {
-                        "offline"
-                    },
-                ));
+                return Ok(Preflight::new("offline"));
             };
             history.target.serial = Some(device.serial.clone());
             if connects_over_hdc(device) {
@@ -471,11 +448,8 @@ impl AppState {
         play_on_phone: bool,
         previous_backend: Option<&str>,
     ) -> Result<OperationResult, String> {
-        let mut settings = self.view.lock().expect("view lock").settings.clone();
-        if let Some(backend) = previous_backend {
-            settings.audio_backend = backend.into();
-        }
-        // USB Direct and the legacy backend are Android-only choices; hdc checks its own profile.
+        let settings = self.view.lock().expect("view lock").settings.clone();
+        // USB Direct is an Android-only choice; hdc checks its own profile.
         let harmony = self
             .view
             .lock()
@@ -492,11 +466,7 @@ impl AppState {
                     "USB Direct 有线模式已选；请从 USB Direct 入口连接，或切回 ADB。".into(),
                 );
             }
-            let quality = &settings.audio_quality;
-            validate_audio_quality(quality)?;
-            if settings.audio_backend == "legacy" && quality != "standard" {
-                return Err("ADB连接仅支持标准音质。".into());
-            }
+            validate_audio_quality(&settings.audio_quality)?;
         }
         if !self.operation_is_current(generation, token) {
             return Ok(OperationResult {
@@ -525,11 +495,7 @@ impl AppState {
             "正在建立音频连接…",
             Some(device.display_name.clone()),
         );
-        let backend = if harmony {
-            "receiver".to_string()
-        } else {
-            settings.audio_backend.clone()
-        };
+        let backend = "receiver".to_string();
         let result = if connects_over_hdc(&device) {
             self.connect_hdc_stream_inner(
                 app,
@@ -1012,7 +978,7 @@ impl AppState {
         token_check(token)?;
         self.cleanup_pending_adb_for_target(serial, &device.transport, token)
             .await?;
-        if settings.audio_backend == "receiver" && settings.audio_quality != "standard" {
+        if settings.audio_quality != "standard" {
             return self
                 .connect_adb_stream_inner(
                     app,
@@ -1024,22 +990,17 @@ impl AppState {
                 )
                 .await;
         }
-        let installed_receiver = settings.audio_backend == "receiver";
-        let binding_reference = if installed_receiver {
-            let (reference, _) = receiver::adb_binding_material(
-                &self.adb_path,
-                serial,
-                &device.transport,
-                &self.data_dir,
-                &self.receiver_apk_path,
-                &self.receiver_metadata_path,
-                token,
-            )
-            .await?;
-            Some(reference)
-        } else {
-            None
-        };
+        let (reference, _) = receiver::adb_binding_material(
+            &self.adb_path,
+            serial,
+            &device.transport,
+            &self.data_dir,
+            &self.receiver_apk_path,
+            &self.receiver_metadata_path,
+            token,
+        )
+        .await?;
+        let binding_reference = Some(reference);
         self.audio.initialize()?;
         self.audio.set_streaming(false)?;
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -1071,7 +1032,7 @@ impl AppState {
             transport: device.transport.clone(),
             reverse: reverse.clone(),
             child: None,
-            installed_receiver,
+            installed_receiver: true,
             receiver_owner_id: None,
             receiver_generation: None,
             output: "computer".into(),
@@ -1118,92 +1079,25 @@ impl AppState {
             .settings
             .playback_mode
             .to_ascii_lowercase();
-        let receiver_status = if installed_receiver {
-            let playback_mode = if mode == "lowlatency" || mode == "low_latency" {
-                "lowlatency"
-            } else {
-                "balanced"
-            };
-            Some(
-                receiver::start_audio(
-                    &self.adb_path,
-                    serial,
-                    &self.receiver_apk_path,
-                    &self.receiver_metadata_path,
-                    &reverse,
-                    &token_text,
-                    playback_mode,
-                    token,
-                )
-                .await?,
-            )
+        let playback_mode = if mode == "lowlatency" || mode == "low_latency" {
+            "lowlatency"
         } else {
-            checked_adb(
-                &self.adb_path,
-                Some(serial),
-                &[
-                    "push",
-                    self.server_path.to_string_lossy().as_ref(),
-                    "/data/local/tmp/anpod_server",
-                ],
-                Duration::from_secs(15),
-                Some(token),
-            )
-            .await?;
-            let mut command = Command::new(&self.adb_path);
-            command
-                .args([
-                    "-s",
-                    serial,
-                    "shell",
-                    "app_process",
-                    "-Djava.class.path=/data/local/tmp/anpod_server",
-                    "/data/local/tmp",
-                    "com.anpod.server.Main",
-                ])
-                .arg(format!("socketName={reverse}"))
-                .arg(format!("connectCode={token_text}"))
-                .arg(format!(
-                    "playbackMode={}",
-                    if mode == "lowlatency" || mode == "low_latency" {
-                        "low-latency"
-                    } else {
-                        "balanced"
-                    }
-                ))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(windows)]
-            command.creation_flags(0x08000000);
-            let mut child = command
-                .spawn()
-                .map_err(|_| "无法启动手机端音频服务。".to_string())?;
-            let output_tail = self
-                .session
-                .lock()
-                .await
-                .as_ref()
-                .expect("session created before server")
-                .output_tail
-                .clone();
-            if let Some(stdout) = child.stdout.take() {
-                tokio::spawn(capture_child_output(stdout, "stdout", output_tail.clone()));
-            }
-            if let Some(stderr) = child.stderr.take() {
-                tokio::spawn(capture_child_output(stderr, "stderr", output_tail.clone()));
-            }
-            if let Some(session) = self.session.lock().await.as_mut() {
-                session.child = Some(child);
-            }
-            None
+            "balanced"
         };
-        if let Some(status) = receiver_status {
-            if let Some(session) = self.session.lock().await.as_mut() {
-                session.receiver_owner_id = status.operation_owner_id;
-                session.receiver_generation = status.operation_generation;
-            }
+        let receiver_status = receiver::start_audio(
+            &self.adb_path,
+            serial,
+            &self.receiver_apk_path,
+            &self.receiver_metadata_path,
+            &reverse,
+            &token_text,
+            playback_mode,
+            token,
+        )
+        .await?;
+        if let Some(session) = self.session.lock().await.as_mut() {
+            session.receiver_owner_id = receiver_status.operation_owner_id;
+            session.receiver_generation = receiver_status.operation_generation;
         }
         token_check(token)?;
         let handshake = self
@@ -1214,29 +1108,15 @@ impl AppState {
         if handshake != token_text {
             return Err("握手校验失败，已拒绝连接。".into());
         }
-        if !installed_receiver
-            && self
-                .session
-                .lock()
-                .await
-                .as_mut()
-                .and_then(|session| session.child.as_mut())
-                .is_some_and(|child| child.try_wait().map_or(true, |status| status.is_some()))
-        {
-            return Err("手机端音频服务已停止。".into());
-        }
         if !self.audio.is_connected()? {
             return Err("手机端音频连接已中断。".into());
         }
         token_check(token)?;
-        if play_on_phone && !installed_receiver {
-            self.audio.mute_active()?;
-        }
         self.audio.set_streaming(play_on_phone)?;
         token_check(token)?;
         self.audio.start()?;
         token_check(token)?;
-        if play_on_phone && installed_receiver {
+        if play_on_phone {
             self.audio.mute_active()?;
         }
         let output = if play_on_phone { "phone" } else { "computer" }.to_string();
@@ -1250,35 +1130,26 @@ impl AppState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             view.output = output;
             view.busy = false;
-            view.status_detail = if play_on_phone && installed_receiver {
-                "手机接收端已就绪；电脑有声音发送后将开始播放。".into()
-            } else if play_on_phone {
-                format!(
-                    "电脑声音正在通过 {} 传到手机。",
-                    device.transport.to_uppercase()
-                )
+            view.status_detail = if play_on_phone {
+                "手机应用已就绪；电脑有声音发送后将开始播放。".into()
             } else {
                 "手机连接保持中；声音继续从电脑播放。".into()
             };
         }
-        let state = if play_on_phone && installed_receiver {
+        let state = if play_on_phone {
             "phoneReady"
-        } else if play_on_phone {
-            "streaming"
         } else {
             "connected"
         };
         let message = if state == "phoneReady" {
             "手机接收已就绪"
-        } else if play_on_phone {
-            "正在手机播放"
         } else {
             "已连接 · 电脑播放"
         };
         self.set_state(app, state, message, Some(device.display_name.clone()));
         crate::applog::info("session", "connected", format_args!("state={state}"));
         Ok(if state == "phoneReady" {
-            "手机接收端已就绪，等待音频数据。".into()
+            "手机应用已就绪，等待音频数据。".into()
         } else {
             "已连接并开始播放。".into()
         })
@@ -1306,7 +1177,6 @@ impl AppState {
             return Ok(());
         };
         if !switch {
-            self.cancel_qr_pairing();
             let result = self.disconnect_locked(app).await?;
             return if result.success {
                 Ok(())
@@ -1327,7 +1197,6 @@ impl AppState {
 
     pub async fn disconnect(&self, app: &AppHandle) -> Result<OperationResult, String> {
         self.cancel_active_operation();
-        self.cancel_qr_pairing();
         let _guard = match self.gate.try_lock() {
             Ok(guard) => {
                 self.cancel_active_session(false);

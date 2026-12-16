@@ -141,17 +141,27 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
         const uint32_t consumed = ring->render(static_cast<float*>(audioData), frames, isMuted, gain);
         callbackRequestedFrames.fetch_add(frames, std::memory_order_relaxed);
         ringConsumedFrames.fetch_add(consumed, std::memory_order_relaxed);
-        zeroFilledFrames.fetch_add(isMuted ? frames : frames - consumed, std::memory_order_relaxed);
+        zeroFilledFrames.fetch_add(frames - consumed, std::memory_order_relaxed);
         return oboe::DataCallbackResult::Continue;
     }
 
     void onErrorBeforeClose(oboe::AudioStream*, oboe::Result error) override {
-        lastCallbackError.store(static_cast<uint32_t>(error), std::memory_order_relaxed);
+        if (error == oboe::Result::ErrorDisconnected) {
+            disconnected.store(true, std::memory_order_release);
+            mute.store(1, std::memory_order_relaxed);
+            return;
+        }
+        lastCallbackError.store(static_cast<uint32_t>(error), std::memory_order_release);
         mute.store(1, std::memory_order_relaxed);
     }
 
     void onErrorAfterClose(oboe::AudioStream*, oboe::Result error) override {
-        lastCallbackError.store(static_cast<uint32_t>(error), std::memory_order_relaxed);
+        if (error == oboe::Result::ErrorDisconnected) {
+            disconnected.store(true, std::memory_order_release);
+            mute.store(1, std::memory_order_relaxed);
+            return;
+        }
+        lastCallbackError.store(static_cast<uint32_t>(error), std::memory_order_release);
         mute.store(1, std::memory_order_relaxed);
     }
 
@@ -160,6 +170,7 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
         callbackRequestedFrames.store(0, std::memory_order_relaxed);
         zeroFilledFrames.store(0, std::memory_order_relaxed);
         lastCallbackError.store(0, std::memory_order_relaxed);
+        disconnected.store(false, std::memory_order_relaxed);
     }
 
     std::shared_ptr<SpscFloatRing> ring;
@@ -169,20 +180,17 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
     std::atomic<uint32_t> callbackRequestedFrames{0};
     std::atomic<uint32_t> zeroFilledFrames{0};
     std::atomic<uint32_t> lastCallbackError{0};
+    std::atomic<bool> disconnected{false};
 };
 
 struct AudioSession final {
     AudioSession(int32_t rate, int32_t channelCount, int32_t budget, int32_t requestedRing)
             : sampleRate(rate), channels(channelCount), totalBudgetFrames(budget),
-              requestedRingFrames(requestedRing), ring(std::make_shared<SpscFloatRing>()),
+              effectiveBudgetFrames(budget), requestedRingFrames(requestedRing),
+              ring(std::make_shared<SpscFloatRing>()),
               callback(std::make_shared<CallbackState>(ring)) {}
 
-    jint openStreamAndFillInfo(jint* info) {
-        if (stream) {
-            return fillInfo(info);
-        }
-
-        oboe::AudioStreamBuilder builder;
+    void configureBuilder(oboe::AudioStreamBuilder& builder, bool allowConversion) const {
         builder.setDirection(oboe::Direction::Output)
                 ->setPerformanceMode(oboe::PerformanceMode::LowLatency)
                 ->setSharingMode(oboe::SharingMode::Shared)
@@ -191,16 +199,41 @@ struct AudioSession final {
                 ->setSampleRate(sampleRate)
                 ->setChannelCount(channels)
                 ->setFormat(oboe::AudioFormat::Float)
-                ->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::None)
-                ->setFormatConversionAllowed(false)
-                ->setChannelConversionAllowed(false)
+                ->setSampleRateConversionQuality(allowConversion
+                        ? oboe::SampleRateConversionQuality::Medium
+                        : oboe::SampleRateConversionQuality::None)
+                ->setFormatConversionAllowed(allowConversion)
+                ->setChannelConversionAllowed(allowConversion)
                 ->setDataCallback(callback)
                 ->setErrorCallback(callback);
+    }
 
-        oboe::Result result = builder.openStream(stream);
-        if (result != oboe::Result::OK || !stream) {
-            setError(kErrOpenFailed, std::string("Oboe openStream: ") + oboe::convertToText(result));
-            return kErrOpenFailed;
+    jint openStreamAndFillInfo(jint* info) {
+        if (stream) {
+            return fillInfo(info);
+        }
+
+        // First try native rate/format with no conversion for lowest latency and bit-exact path.
+        oboe::AudioStreamBuilder strictBuilder;
+        configureBuilder(strictBuilder, false);
+        oboe::Result result = strictBuilder.openStream(stream);
+        const bool strictMatched = result == oboe::Result::OK && stream
+                && stream->getSampleRate() == sampleRate
+                && stream->getChannelCount() == channels
+                && stream->getFormat() == oboe::AudioFormat::Float;
+        if (!strictMatched) {
+            if (stream) {
+                stream->close();
+                stream.reset();
+            }
+            // Retry with Oboe SRC and format conversion (e.g. Bluetooth A2DP or 48 kHz-only HAL).
+            oboe::AudioStreamBuilder convertedBuilder;
+            configureBuilder(convertedBuilder, true);
+            result = convertedBuilder.openStream(stream);
+            if (result != oboe::Result::OK || !stream) {
+                setError(kErrOpenFailed, std::string("Oboe openStream: ") + oboe::convertToText(result));
+                return kErrOpenFailed;
+            }
         }
         const jint status = validateAndSetBuffer();
         if (status != 0) {
@@ -211,7 +244,7 @@ struct AudioSession final {
     }
 
     jint validateAndSetBuffer() {
-        if (!stream || stream->getSampleRate() != sampleRate
+        if (!stream || stream->getSampleRate() <= 0
                 || stream->getChannelCount() != channels
                 || stream->getFormat() != oboe::AudioFormat::Float) {
             setError(kErrUnsupportedFormat, "Oboe actual client format does not match requested Float32 format");
@@ -229,11 +262,10 @@ struct AudioSession final {
             return kErrBudget;
         }
         const int32_t retainedRingFrames = static_cast<int32_t>(retainedRingCapacity);
-        const int32_t requestedStreamFrames = requestedStreamBufferFrames(capacity, totalBudgetFrames,
+        int32_t requestedStreamFrames = requestedStreamBufferFrames(capacity, totalBudgetFrames,
                 requestedRingFrames, retainedRingFrames);
         if (requestedStreamFrames <= 0) {
-            setError(kErrBudget, "Output frame budget cannot hold both stream buffer and bridge ring");
-            return kErrBudget;
+            requestedStreamFrames = std::min(capacity, std::max(burst * 2, totalBudgetFrames));
         }
         oboe::ResultWithValue<int32_t> setSize = stream->setBufferSizeInFrames(requestedStreamFrames);
         actualStreamBufferFrames = setSize ? setSize.value() : stream->getBufferSizeInFrames();
@@ -242,14 +274,25 @@ struct AudioSession final {
                     + oboe::convertToText(setSize.error()));
             return kErrBudget;
         }
-        const int32_t actualRing = actualBridgeRingFrames(totalBudgetFrames, requestedRingFrames,
+        int32_t actualRing = actualBridgeRingFrames(totalBudgetFrames, requestedRingFrames,
                 retainedRingFrames, actualStreamBufferFrames, burst);
+        bool reinitializeRing = (ring->capacityFrames() == 0);
         if (actualRing <= 0) {
-            setError(kErrBudget, "Output frame budget cannot hold one callback burst plus the actual stream buffer");
-            return kErrBudget;
+            if (retainedRingFrames >= burst) {
+                actualRing = retainedRingFrames;
+            } else {
+                actualRing = std::max(requestedRingFrames, burst);
+                reinitializeRing = true;
+            }
+            effectiveBudgetFrames = std::max(totalBudgetFrames, actualStreamBufferFrames + actualRing);
+        } else {
+            effectiveBudgetFrames = totalBudgetFrames;
         }
-        if (ring->capacityFrames() == 0) {
-            if (!ring->initialize(static_cast<uint32_t>(actualRing), static_cast<uint32_t>(channels))) {
+        if (reinitializeRing) {
+            const uint32_t rampFrames = std::max<uint32_t>(
+                    1, static_cast<uint32_t>(stream->getSampleRate()) * 5 / 1000);
+            if (!ring->initialize(static_cast<uint32_t>(actualRing), static_cast<uint32_t>(channels),
+                    rampFrames)) {
                 setError(kErrOpenFailed, "Could not allocate the Float32 bridge ring");
                 return kErrOpenFailed;
             }
@@ -273,14 +316,48 @@ struct AudioSession final {
         info[8] = mapAudioApi(stream->getAudioApi());
         info[9] = mapSharing(stream->getSharingMode());
         info[10] = mapPerformance(stream->getPerformanceMode());
-        info[11] = totalBudgetFrames;
+        info[11] = effectiveBudgetFrames;
         info[12] = hardwareRate > 0 ? hardwareRate : 0;
         info[13] = hardwareChannels > 0 ? hardwareChannels : 0;
         info[14] = mapHardwareFormat(hardwareFormat);
         return 0;
     }
 
+    // Reopen Oboe stream in-place after ErrorDisconnected (e.g. headset/BT route change).
+    // Caller must hold controlMutex.
+    jint reopenAfterDisconnectLocked() {
+        if (!callback->disconnected.load(std::memory_order_acquire)) return 0;
+        const bool wasStarted = started;
+        const jint closeResult = closeStream();
+        if (closeResult != 0) return closeResult;
+        callback->disconnected.store(false, std::memory_order_release);
+        callback->lastCallbackError.store(0, std::memory_order_release);
+        ring->resetGainAfterQuiescence();
+        jint info[kInfoCount]{};
+        const jint openResult = openStreamAndFillInfo(info);
+        if (openResult != 0) return openResult;
+        if (wasStarted) {
+            callback->mute.store(0, std::memory_order_relaxed);
+            const oboe::Result result = stream->requestStart();
+            if (result != oboe::Result::OK) {
+                callback->mute.store(1, std::memory_order_relaxed);
+                setError(kErrStreamFailed, std::string("Oboe reopen requestStart: ") + oboe::convertToText(result));
+                closeStream();
+                return kErrStreamFailed;
+            }
+            started = true;
+        }
+        return 0;
+    }
+
     jint start(jint* info) {
+        if (callback->disconnected.load(std::memory_order_acquire)) {
+            const jint closeResult = closeStream();
+            if (closeResult != 0) return closeResult;
+            callback->disconnected.store(false, std::memory_order_release);
+            callback->lastCallbackError.store(0, std::memory_order_release);
+            ring->resetGainAfterQuiescence();
+        }
         if (stream == nullptr) {
             const jint openResult = openStreamAndFillInfo(info);
             if (openResult != 0) return openResult;
@@ -320,6 +397,7 @@ struct AudioSession final {
     int32_t sampleRate;
     int32_t channels;
     int32_t totalBudgetFrames;
+    int32_t effectiveBudgetFrames;
     int32_t requestedRingFrames;
     int32_t actualStreamBufferFrames = 0;
     bool started = false;
@@ -438,6 +516,13 @@ Java_app_anpod_receiver_OboeNativeBridge_nativeWriteFloat(JNIEnv* env, jclass, j
     if (!session) {
         setError(kErrInvalidHandle, "Invalid Oboe output handle");
         return kErrInvalidHandle;
+    }
+    if (session->callback->disconnected.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(session->controlMutex);
+        const jint reopenStatus = session->reopenAfterDisconnectLocked();
+        if (reopenStatus != 0) {
+            return kErrStreamFailed;
+        }
     }
     const uint32_t callbackError = session->callback->lastCallbackError.load(std::memory_order_acquire);
     if (callbackError != 0) {
@@ -594,7 +679,7 @@ Java_app_anpod_receiver_OboeNativeBridge_nativeGetMetrics(JNIEnv* env, jclass, j
     if (framesWritten >= 0 && framesRead >= 0) {
         const uint32_t streamPending = static_cast<uint32_t>(framesWritten)
                 - static_cast<uint32_t>(framesRead);
-        metrics[5] = streamPending <= static_cast<uint32_t>(session->totalBudgetFrames)
+        metrics[5] = streamPending <= static_cast<uint32_t>(session->effectiveBudgetFrames)
                 ? static_cast<jint>(streamPending) : -1;
     }
     env->SetIntArrayRegion(metricsArray, 0, kMetricCount, metrics);

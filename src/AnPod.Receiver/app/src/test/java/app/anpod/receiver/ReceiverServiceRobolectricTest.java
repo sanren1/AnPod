@@ -15,8 +15,6 @@ import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Looper;
 import android.media.AudioManager;
-import android.media.AudioFormat;
-import android.media.AudioTrack;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -43,29 +41,14 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ServiceController;
-import org.robolectric.shadows.ShadowAudioTrack;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 
 /** JVM lifecycle and snapshot checks for the foreground service; no device is involved. */
 @RunWith(RobolectricTestRunner.class)
-@Config(sdk = 34, shadows = ReceiverServiceRobolectricTest.FloatWriteShadow.class)
+@Config(sdk = 34)
 public final class ReceiverServiceRobolectricTest {
-    private static final AtomicReference<float[]> LAST_FLOAT_WRITE = new AtomicReference<>();
-
-    @Implements(value = AudioTrack.class)
-    public static final class FloatWriteShadow extends ShadowAudioTrack {
-        @Implementation
-        protected int write(float[] audioData, int offsetInFloats, int sizeInFloats, int writeMode) {
-            float[] captured = new float[sizeInFloats];
-            System.arraycopy(audioData, offsetInFloats, captured, 0, sizeInFloats);
-            LAST_FLOAT_WRITE.set(captured);
-            return sizeInFloats;
-        }
-    }
-
-    private static final AtomicBoolean MISMATCH_TRACK_RELEASED = new AtomicBoolean();
     private static final AtomicReference<String> ADB_BOOTSTRAP_SOCKET = new AtomicReference<>();
 
     @Implements(LocalSocket.class)
@@ -78,7 +61,7 @@ public final class ReceiverServiceRobolectricTest {
     }
 
     @Test
-    @Config(sdk = 34, shadows = {FloatWriteShadow.class, AdbBootstrapSocketShadow.class})
+    @Config(sdk = 34, shadows = AdbBootstrapSocketShadow.class)
     public void adbStreamServiceBootstrapAcceptsSavedHighBitHostId() throws Exception {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         byte[] hostId = hexBytes("007f80ff102030405060708090a0b0c0");
@@ -224,7 +207,6 @@ public final class ReceiverServiceRobolectricTest {
     private static final class ImmediatePlaybackOutput implements PlaybackOutput {
         Runnable beforeWrite;
         @Override public String engine() { return "test"; }
-        @Override public AudioTrack audioTrack() { return null; }
         @Override public int sampleRate() { return 48_000; }
         @Override public int channels() { return 2; }
         @Override public int formatCode() { return 3; }
@@ -255,17 +237,6 @@ public final class ReceiverServiceRobolectricTest {
         @Override public int[] metrics() { return null; }
         @Override public long[] timestamp() { return null; }
         @Override public void close() { }
-    }
-
-    @Implements(value = AudioTrack.class)
-    public static final class WrongSampleRateShadow extends ShadowAudioTrack {
-        @Implementation
-        protected int getSampleRate() { return 48_000; }
-
-        @Implementation
-        protected void release() {
-            MISMATCH_TRACK_RELEASED.set(true);
-        }
     }
 
     @Test
@@ -441,21 +412,6 @@ public final class ReceiverServiceRobolectricTest {
         } finally {
             Shadows.shadowOf(service.getSystemService(ConnectivityManager.class)).removeNetwork(fixture.network);
             Shadows.shadowOf(service.getSystemService(ConnectivityManager.class)).removeNetwork(replacement);
-            service.onDestroy();
-        }
-    }
-
-    @Test
-    public void missingOutputEnginePreferenceDefaultsToOboeAndExplicitAudioTrackIsPreserved() throws Exception {
-        ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
-        android.content.SharedPreferences preferences = service.getSharedPreferences("anpod_receiver", 0);
-        try {
-            preferences.edit().remove("output_engine").commit();
-            assertEquals("oboeExperimental", service.requestedOutputEnginePreference());
-            preferences.edit().putString("output_engine", "audioTrack").commit();
-            assertEquals("audioTrack", service.requestedOutputEnginePreference());
-        } finally {
-            preferences.edit().remove("output_engine").commit();
             service.onDestroy();
         }
     }
@@ -974,12 +930,11 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(84,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         session.actualOutputEngine = "unknown";
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertTrue(output instanceof OboePlaybackOutput);
             assertEquals("oboeExperimental", session.actualOutputEngine);
             assertEquals(240, output.ringCapacityFrames());
@@ -1003,7 +958,7 @@ public final class ReceiverServiceRobolectricTest {
             nativeCalls.reportedRingConsumed = 10;
             nativeCalls.reportedStreamPending = 20;
             assertEquals(0L, output.playbackHeadPosition());
-            assertEquals(-1, output.underrunCount());
+            assertEquals(13, output.underrunCount());
             assertEquals(13, output.oboeXrunCount());
 
             byte[] pcm16 = {1, 0, -1, -1};
@@ -1025,11 +980,10 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(85,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             for (int adjustment : new int[] {1, -1}) {
                 long sourceStart = adjustment > 0 ? 100 : 1_000;
                 com.anpod.server.FloatPcmFrameQueue queue =
@@ -1243,12 +1197,11 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(88,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         session.actualOutputEngine = "unknown";
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             long generation = session.focusState.writeGeneration();
             nativeCalls.zeroWrites = 1;
             nativeCalls.onZeroWrite = () -> session.focusState.setUserPaused(true);
@@ -1284,13 +1237,11 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(93,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         boolean[] pauseHeldSessionLock = {false};
-        String pendingBefore = ReceiverService.pendingOboeFallbackReasonForUi();
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertNotNull(output);
             nativeCalls.onPauseRequest = () -> pauseHeldSessionLock[0] = Thread.holdsLock(session);
 
@@ -1299,7 +1250,6 @@ public final class ReceiverServiceRobolectricTest {
 
             assertTrue("stop must request Oboe mute under the session ownership lock",
                     pauseHeldSessionLock[0]);
-            assertEquals(pendingBefore, ReceiverService.pendingOboeFallbackReasonForUi());
         } finally {
             service.onDestroy();
             if (output != null) output.close();
@@ -1318,14 +1268,12 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(94,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), owner,
                 service.currentOperationGeneration);
-        session.requestedOutputEngine = "oboeExperimental";
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         boolean[] pauseHeldSessionLock = {false};
         boolean[] volumeHeldSessionLock = {false};
-        String pendingBefore = ReceiverService.pendingOboeFallbackReasonForUi();
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertNotNull(output);
             PlaybackOutput openedOutput = output;
             nativeCalls.onPauseRequest = () -> pauseHeldSessionLock[0] = Thread.holdsLock(session);
@@ -1346,7 +1294,6 @@ public final class ReceiverServiceRobolectricTest {
             assertTrue("focus mute request must share worker close ownership", pauseHeldSessionLock[0]);
             assertTrue("focus volume changes must share worker close ownership", volumeHeldSessionLock[0]);
             assertEquals(1, nativeCalls.pauseAndFlushCalls);
-            assertEquals(pendingBefore, ReceiverService.pendingOboeFallbackReasonForUi());
         } finally {
             service.onDestroy();
             if (output != null) output.close();
@@ -1368,14 +1315,13 @@ public final class ReceiverServiceRobolectricTest {
                 96, new byte[32], "lowlatency");
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(97,
                 ReceiverService.AudioRequest.udp(context), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         session.actualOutputEngine = "unknown";
         session.trackReady = true;
         session.trackPlaying = true;
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertNotNull(output);
             session.playbackOutput = output;
             output.play();
@@ -1427,15 +1373,13 @@ public final class ReceiverServiceRobolectricTest {
                 96, new byte[32], "lowlatency");
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(96,
                 ReceiverService.AudioRequest.udp(context), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         session.trackReady = true;
         session.trackPlaying = true;
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
         boolean[] pauseHeldSessionLock = {false};
-        String pendingBefore = ReceiverService.pendingOboeFallbackReasonForUi();
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertNotNull(output);
             nativeCalls.onPauseRequest = () -> pauseHeldSessionLock[0] = Thread.holdsLock(session);
             nativeCalls.onPauseAndFlush = () -> {
@@ -1451,8 +1395,6 @@ public final class ReceiverServiceRobolectricTest {
 
             assertTrue("user pause must mute under worker-close ownership", pauseHeldSessionLock[0]);
             assertEquals(1, nativeCalls.pauseAndFlushCalls);
-            assertEquals("a stop during flush is not an Oboe engine failure", pendingBefore,
-                    ReceiverService.pendingOboeFallbackReasonForUi());
         } finally {
             service.onDestroy();
             if (output != null) output.close();
@@ -1463,20 +1405,18 @@ public final class ReceiverServiceRobolectricTest {
     }
 
     @Test
-    public void streamingProgressFailureAfterStopDoesNotScheduleOboeFallback() throws Exception {
+    public void streamingProgressFailureAfterStopReturnsFalse() throws Exception {
         FakeOboeCalls nativeCalls = new FakeOboeCalls();
         OboeNativeBridge.setTestCalls(nativeCalls);
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession session = new ReceiverService.AudioSession(95,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        session.requestedOutputEngine = "oboeExperimental";
         session.floatQueue = new com.anpod.server.FloatPcmFrameQueue(48_000, true);
         session.trackPlaying = true;
         ReceiverService.currentAudio = session;
         PlaybackOutput output = null;
-        String pendingBefore = ReceiverService.pendingOboeFallbackReasonForUi();
         try {
-            output = service.openOboeOutputIfRequested(session, 48_000, 2, true, 240);
+            output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertNotNull(output);
             nativeCalls.metricsStatus = OboeNativeBridge.ERR_STREAM_FAILED;
             nativeCalls.onGetMetrics = () -> {
@@ -1485,7 +1425,6 @@ public final class ReceiverServiceRobolectricTest {
             };
 
             assertFalse(session.isStreamingAt(System.nanoTime()));
-            assertEquals(pendingBefore, ReceiverService.pendingOboeFallbackReasonForUi());
         } finally {
             service.onDestroy();
             if (output != null) output.close();
@@ -1501,28 +1440,29 @@ public final class ReceiverServiceRobolectricTest {
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession first = new ReceiverService.AudioSession(85,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        first.requestedOutputEngine = "oboeExperimental";
         try {
-            OboePlaybackOutput output = (OboePlaybackOutput) service.openOboeOutputIfRequested(
+            OboePlaybackOutput output = (OboePlaybackOutput) service.openOboeOutput(
                     first, 48_000, 2, true, 240);
             nativeCalls.closeFailures = 3;
             try { output.close(); throw new AssertionError("first close should fail"); }
-            catch (OboeOutputException expected) { ReceiverService.noteOboeRuntimeFailure(first, expected); }
+            catch (OboeOutputException expected) { }
             ReceiverService.retainDeferredOboeClose(output);
             try { output.close(); throw new AssertionError("second close should fail"); }
             catch (OboeOutputException expected) { }
 
-            ReceiverService.AudioSession fallback = new ReceiverService.AudioSession(86,
+            ReceiverService.AudioSession blocked = new ReceiverService.AudioSession(86,
                     new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-            fallback.requestedOutputEngine = "oboeExperimental";
-            assertNull(service.openOboeOutputIfRequested(fallback, 48_000, 2, true, 240));
+            try {
+                service.openOboeOutput(blocked, 48_000, 2, true, 240);
+                throw new AssertionError("open should fail while previous Oboe stream is unclosed");
+            } catch (IOException expected) {
+                assertTrue(expected.getMessage().contains("Previous Oboe stream has not closed"));
+            }
             assertEquals(1, nativeCalls.openCalls);
-            assertFalse(fallback.outputFallbackReason.isEmpty());
 
             ReceiverService.AudioSession retry = new ReceiverService.AudioSession(87,
                     new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-            retry.requestedOutputEngine = "oboeExperimental";
-            PlaybackOutput reopened = service.openOboeOutputIfRequested(retry, 48_000, 2, true, 240);
+            PlaybackOutput reopened = service.openOboeOutput(retry, 48_000, 2, true, 240);
             assertNotNull(reopened);
             assertEquals(2, nativeCalls.openCalls);
             reopened.close();
@@ -1534,92 +1474,41 @@ public final class ReceiverServiceRobolectricTest {
     }
 
     @Test
-    public void failedOpenCleanupRetainsHandleAndStartFailureSchedulesOnlyOneTrackFallback() throws Exception {
+    public void failedOpenCleanupRetainsHandleUntilItCloses() throws Exception {
         FakeOboeCalls nativeCalls = new FakeOboeCalls();
         OboeNativeBridge.setTestCalls(nativeCalls);
         ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
         ReceiverService.AudioSession failedOpen = new ReceiverService.AudioSession(89,
                 new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-        failedOpen.requestedOutputEngine = "oboeExperimental";
         PlaybackOutput activeOutput = null;
-        AudioTrack fallbackTrack = null;
         try {
             nativeCalls.openStatus = OboeNativeBridge.ERR_OPEN_FAILED;
             nativeCalls.closeFailures = 2;
-            assertNull(service.openOboeOutputIfRequested(failedOpen, 48_000, 2, true, 240));
+            try {
+                service.openOboeOutput(failedOpen, 48_000, 2, true, 240);
+                throw new AssertionError("failed open should throw");
+            } catch (IOException expected) { }
             assertEquals(1, nativeCalls.closeCalls);
-            assertFalse(failedOpen.outputFallbackReason.isEmpty());
 
             ReceiverService.AudioSession blocked = new ReceiverService.AudioSession(90,
                     new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-            blocked.requestedOutputEngine = "oboeExperimental";
-            assertNull(service.openOboeOutputIfRequested(blocked, 48_000, 2, true, 240));
+            try {
+                service.openOboeOutput(blocked, 48_000, 2, true, 240);
+                throw new AssertionError("unclosed native handle must block another stream");
+            } catch (IOException expected) { }
             assertEquals("unclosed native handle must block another stream", 1, nativeCalls.openCalls);
 
             nativeCalls.openStatus = 0;
             ReceiverService.AudioSession retry = new ReceiverService.AudioSession(91,
                     new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-            retry.requestedOutputEngine = "oboeExperimental";
-            activeOutput = service.openOboeOutputIfRequested(retry, 48_000, 2, true, 240);
+            activeOutput = service.openOboeOutput(retry, 48_000, 2, true, 240);
             assertNotNull(activeOutput);
             assertEquals(2, nativeCalls.openCalls);
-
-            ReceiverService.noteOboeRuntimeFailure(retry, new IOException("UDP receive timed out"));
-            assertEquals("ordinary network failures do not schedule an engine fallback", "",
-                    ReceiverService.pendingOboeFallbackReasonForUi());
-
-            nativeCalls.startStatus = OboeNativeBridge.ERR_STREAM_FAILED;
-            try { activeOutput.play(); throw new AssertionError("native start failure was accepted"); }
-            catch (OboeOutputException expected) { ReceiverService.noteOboeRuntimeFailure(retry, expected); }
-            activeOutput.close();
-            activeOutput = null;
-
-            ReceiverService.AudioSession fallback = new ReceiverService.AudioSession(92,
-                    new ReceiverService.AudioRequest(null, null, "lowlatency"), "test-owner", 1);
-            fallback.requestedOutputEngine = "oboeExperimental";
-            assertNull(service.openOboeOutputIfRequested(fallback, 48_000, 2, true, 240));
-            assertEquals("oboeExperimental", fallback.requestedOutputEngine);
-            assertTrue(fallback.outputFallbackReason.contains("Oboe start failed"));
-            ReceiverService.OpenedV2Track audioTrack = ReceiverService.openV2AudioTrack(
-                    48_000, AudioFormat.CHANNEL_OUT_STEREO);
-            fallbackTrack = audioTrack.track;
-            ReceiverService.recordOutputOpened(fallback,
-                    new AudioTrackPlaybackOutput(audioTrack.track, audioTrack.formatCode, audioTrack.frameBytes));
-            assertEquals("audioTrack", fallback.actualOutputEngine);
-            assertEquals(48_000, audioTrack.track.getSampleRate());
-            assertTrue(fallback.outputFallbackReason.contains("Oboe start failed"));
         } finally {
             if (activeOutput != null) activeOutput.close();
-            ReceiverService.releaseTrack(fallbackTrack);
             OboeNativeBridge.setTestCalls(null);
             ReceiverService.currentAudio = null;
             service.onDestroy();
-        }
-    }
-
-    @Test
-    public void packed24FailureSelectsFloatAndReportsBothFailures() throws Exception {
-        int[] attempts = {0};
-        ReceiverService.OpenedV2Track opened = ReceiverService.chooseV2AudioTrack(34, 48_000,
-                AudioFormat.CHANNEL_OUT_STEREO, (sampleRate, channelMask, encoding, formatCode) -> {
-                    attempts[0]++;
-                    if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED)
-                        throw new IOException("packed unsupported");
-                    assertEquals(AudioFormat.ENCODING_PCM_FLOAT, encoding);
-                    return new ReceiverService.OpenedV2Track(null, formatCode, 1, 8);
-                });
-        assertEquals(2, attempts[0]);
-        assertEquals(3, opened.formatCode);
-
-        try {
-            ReceiverService.chooseV2AudioTrack(34, 48_000, AudioFormat.CHANNEL_OUT_STEREO,
-                    (sampleRate, channelMask, encoding, formatCode) -> {
-                        throw new IOException("encoding " + encoding + " unsupported");
-                    });
-            throw new AssertionError("unsupported packed24 and Float32 tracks were accepted");
-        } catch (IOException expected) {
-            assertEquals("Neither packed PCM24 nor Float32 AudioTrack is supported", expected.getMessage());
-            assertEquals(1, expected.getSuppressed().length);
         }
     }
 
@@ -1643,104 +1532,6 @@ public final class ReceiverServiceRobolectricTest {
                 UdpPacketDecoder.AudioFormatV2.forProfile(2, 0)));
         assertTrue(ReceiverService.supportsAudioFormatV2(
                 UdpPacketDecoder.AudioFormatV2.forProfile(2, 0)));
-    }
-
-    @Test
-    public void float32InputUsesOnlyFloatAudioTrackWithoutPcm24QuantizationFallback() throws Exception {
-        int[] attempts = {0};
-        ReceiverService.OpenedV2Track opened = ReceiverService.chooseV2AudioTrack(34, 96_000,
-                AudioFormat.CHANNEL_OUT_STEREO, true, (sampleRate, channelMask, encoding, formatCode) -> {
-                    attempts[0]++;
-                    assertEquals(96_000, sampleRate);
-                    assertEquals(AudioFormat.ENCODING_PCM_FLOAT, encoding);
-                    assertEquals(3, formatCode);
-                    return new ReceiverService.OpenedV2Track(null, formatCode, 1, 8);
-                });
-        assertEquals(1, attempts[0]);
-        assertEquals(3, opened.formatCode);
-    }
-
-    @Test
-    public void phase4OpensAtTheRequested96KhzOrFailsInsteadOfChangingRate() throws Exception {
-        ReceiverService.OpenedV2Track opened = ReceiverService.openV2AudioTrack(
-                96_000, AudioFormat.CHANNEL_OUT_STEREO);
-        try {
-            assertEquals(96_000, opened.track.getSampleRate());
-            assertEquals(2, opened.track.getChannelCount());
-            assertEquals(opened.formatCode == 2 ? AudioFormat.ENCODING_PCM_24BIT_PACKED
-                    : AudioFormat.ENCODING_PCM_FLOAT, opened.track.getAudioFormat());
-        } finally {
-            opened.track.release();
-        }
-
-        int[] attemptedRate = {0};
-        ReceiverService.OpenedV2Track fallback = ReceiverService.chooseV2AudioTrack(30, 96_000,
-                AudioFormat.CHANNEL_OUT_STEREO, (sampleRate, channelMask, encoding, formatCode) -> {
-                    attemptedRate[0] = sampleRate;
-                    assertEquals(AudioFormat.ENCODING_PCM_FLOAT, encoding);
-                    return new ReceiverService.OpenedV2Track(null, formatCode, 1, 8);
-                });
-        assertEquals(96_000, attemptedRate[0]);
-        assertEquals(3, fallback.formatCode);
-    }
-
-    @Test
-    @Config(sdk = 34, shadows = WrongSampleRateShadow.class)
-    public void phase4RejectsAndReleasesA96KhzTrackOpenedAt48Khz() throws Exception {
-        MISMATCH_TRACK_RELEASED.set(false);
-        try {
-            ReceiverService.openV2AudioTrack(96_000, AudioFormat.CHANNEL_OUT_STEREO);
-            throw new AssertionError("AudioTrack silently opened 96k PCM at 48k");
-        } catch (IOException expected) {
-            assertTrue(expected.getMessage().contains("Neither packed PCM24 nor Float32"));
-        }
-        assertTrue("mismatched AudioTracks must be released", MISMATCH_TRACK_RELEASED.get());
-        MISMATCH_TRACK_RELEASED.set(false);
-    }
-
-    @Test
-    public void v2WorkerWritesOpenedHighResolutionFormatWithoutPcm16Quantization() throws Exception {
-        ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
-        ReceiverService.AudioSession session = new ReceiverService.AudioSession(42,
-                new ReceiverService.AudioRequest(null, null, "balanced"), "test-owner", 1);
-        ReceiverService.currentAudio = session;
-        AtomicReference<byte[]> writtenData = new AtomicReference<>();
-        ShadowAudioTrack.OnAudioDataWrittenListener listener = (shadow, data, format) ->
-                writtenData.set(data.clone());
-        ShadowAudioTrack.addAudioDataListener(listener);
-        ReceiverService.OpenedV2Track opened = null;
-        try {
-            opened = ReceiverService.openV2AudioTrack(48_000, AudioFormat.CHANNEL_OUT_STEREO);
-            AudioTrack track = opened.track;
-            assertEquals(2, track.getChannelCount());
-            assertEquals(48_000, track.getSampleRate());
-            assertEquals(opened.formatCode == 2 ? AudioFormat.ENCODING_PCM_24BIT_PACKED
-                    : AudioFormat.ENCODING_PCM_FLOAT, track.getAudioFormat());
-            track.play();
-
-            float lsb = 1f / 8_388_608f;
-            float[] samples = {lsb, -lsb, 0.5f, -0.5f};
-            byte[] packed = opened.formatCode == 2 ? new byte[opened.frameBytes * 2] : null;
-            assertTrue(service.writeV2Frames(session, track, opened, samples, 2, packed,
-                    session.focusState.writeGeneration()));
-
-            if (opened.formatCode == 2) {
-                byte[] bytes = writtenData.get();
-                assertNotNull(bytes);
-                assertArrayEquals(new byte[] {1, 0, 0, -1, -1, -1}, java.util.Arrays.copyOf(bytes, 6));
-            } else {
-                float[] output = LAST_FLOAT_WRITE.get();
-                assertNotNull(output);
-                assertEquals(lsb, output[0], 0f);
-                assertEquals(-lsb, output[1], 0f);
-            }
-        } finally {
-            ShadowAudioTrack.removeAudioDataListener(listener);
-            LAST_FLOAT_WRITE.set(null);
-            if (opened != null) opened.track.release();
-            ReceiverService.currentAudio = null;
-            service.onDestroy();
-        }
     }
 
 

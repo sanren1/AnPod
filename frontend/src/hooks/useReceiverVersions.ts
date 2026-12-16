@@ -30,7 +30,7 @@ export function useReceiverVersions(snapshot: Snapshot | null, bindingKey: strin
       const serial = device.serial;
       const request = { bindingKey };
       checked.current.set(serial, request);
-      void preflight(adbTarget(device, "receiver"))
+      void preflight(adbTarget(device))
         .catch((error): Preflight => ({ status: "unknown", detail: String(error) }))
         .then(result => {
           if (checked.current.get(serial) !== request) return;

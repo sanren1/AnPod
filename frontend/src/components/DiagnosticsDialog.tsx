@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Copy, Download, ExternalLink } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, Download, ExternalLink } from "lucide-react";
 import { strings } from "../strings";
 import type { Snapshot } from "../appTypes";
 import { invokeApp, silenceAdvice, hasActiveSession, intendedConnectionLabel, actualConnectionLabel, bindingReferenceLabel, playbackModeLabel, readableStatus, CAP_PLAYBACK_PROGRESS } from "../appRuntime";
@@ -21,6 +21,19 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
   const [exporting, setExporting] = useState(false);
   const [exportPath, setExportPath] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); }, []);
+  const copyDiagnostics = async () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    try {
+      await navigator.clipboard.writeText(copyText);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+    copyTimerRef.current = window.setTimeout(() => { setCopyState("idle"); copyTimerRef.current = null; }, 2000);
+  };
   const exportSnapshot = async () => {
     setExporting(true); setExportError(""); setExportPath(null);
     try { setExportPath(await invokeApp<string>("export_diagnostics")); }
@@ -29,7 +42,7 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
   };
   const active = hasActiveSession(snapshot);
   const udpSession = active && snapshot.sessionTransport === "lan"
-    && snapshot.sessionConnectionTransport === "wireless" && snapshot.sessionWirelessProtocol === "udp";
+    && snapshot.sessionConnectionTransport === "wireless";
   const unsupportedUdpDiagnostics = udpSession
     && (capabilities === null || (capabilities.capabilityBits & CAP_PLAYBACK_PROGRESS) === 0);
   const number = (value: number | null) => value === null ? strings.diagnostics.unavailable : value.toLocaleString("zh-CN");
@@ -79,7 +92,7 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
   const statusText = [
     `${strings.diagnostics.state}：${readableStatus(snapshot, snapshot.canDisconnect && snapshot.state === "error")}`,
     `${strings.diagnostics.serviceMessage}：${snapshot.message}`, `${strings.diagnostics.actualConnection}：${active ? actualConnectionLabel(snapshot) : strings.diagnostics.notConnected}`,
-    `${strings.diagnostics.chosenConnection}：${intendedConnectionLabel(snapshot)}`, `${strings.diagnostics.receiverBackend}：${snapshot.settings.audioBackend}`,
+    `${strings.diagnostics.chosenConnection}：${intendedConnectionLabel(snapshot)}`,
     `${strings.diagnostics.device}：${snapshot.sessionReceiverBinding ? bindingReferenceLabel(snapshot.sessionReceiverBinding) : snapshot.deviceName ?? strings.diagnostics.none}`,
     `${strings.diagnostics.output}：${snapshot.output === "phone" ? strings.diagnostics.phone : strings.diagnostics.computer}`, `${strings.diagnostics.visibleDevices}：${snapshot.devices.length}`,
     `${strings.diagnostics.detail}：${snapshot.statusDetail}`,
@@ -123,7 +136,7 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
         {diagnostic ? groups.map(metricGroup) : <p className="diagnostic-empty">{unavailable}</p>}
       </section>
     </details>
-    <div className="dialog-actions"><button className="dialog-secondary" onClick={() => void navigator.clipboard.writeText(copyText)}><Copy size={15} />{strings.diagnostics.copyDiagnostics}</button><button className="dialog-secondary" disabled={exporting} onClick={() => void exportSnapshot()}><Download size={15} />{exporting ? strings.diagnostics.exporting : strings.diagnostics.exportDiagnostics}</button><button className="dialog-secondary" onClick={() => void invokeApp("open_logs")}>{strings.diagnostics.openLogs}<ExternalLink size={14} /></button></div>
+    <div className="dialog-actions"><button className="dialog-secondary" type="button" onClick={() => void copyDiagnostics()}>{copyState === "copied" ? <Check size={15} /> : <Copy size={15} />}{copyState === "copied" ? strings.diagnostics.copied : copyState === "failed" ? strings.diagnostics.copyFailed : strings.diagnostics.copyDiagnostics}</button><button className="dialog-secondary" disabled={exporting} onClick={() => void exportSnapshot()}><Download size={15} />{exporting ? strings.diagnostics.exporting : strings.diagnostics.exportDiagnostics}</button><button className="dialog-secondary" onClick={() => void invokeApp("open_logs")}>{strings.diagnostics.openLogs}<ExternalLink size={14} /></button></div>
     {exportPath && <p className="dialog-footnote" role="status">{strings.diagnostics.exportSaved(exportPath)}</p>}
     {exportError && <ErrorDetails summary={strings.diagnostics.exportFailed} details={exportError} />}
     <p className="dialog-footnote">{strings.diagnostics.privacy}</p>

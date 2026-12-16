@@ -42,6 +42,7 @@ public:
     // OHAudio C callbacks (public so the .cpp can take their address).
     int32_t render(void* data, int32_t bytes);
     void interrupt(int32_t forceType, int32_t hint);
+    void outputDeviceChange(int32_t reason);
 
 private:
     bool startMixedRenderer();

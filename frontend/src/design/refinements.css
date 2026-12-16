@@ -63,6 +63,7 @@
 .status-hero .status-line { min-height: 26px; gap: 9px; color: var(--text); font-size: 15px; font-weight: 650; }
 .status-hero .status-dot { width: 9px; height: 9px; }
 .status-line .icon-button { margin-left: auto; flex-shrink: 0; }
+.status-line .silence-help-button { margin-left: auto; flex-shrink: 0; min-height: 26px; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; }
 .status-hero .playback-format { min-width: 0; max-width: 100%; justify-self: start; }
 .playback-format span { overflow: hidden; text-overflow: ellipsis; }
 .playback-format svg { flex-shrink: 0; transform: rotate(-90deg); }

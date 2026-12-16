@@ -921,9 +921,16 @@ fn restore_endpoints(marker_path: &PathBuf, muted_ids: &mut Vec<String>) -> Resu
                     }
                 }
             }
-            if let Some(id) = wanted.iter().find(|id| !seen.contains(*id)) {
-                first_error
-                    .get_or_insert_with(|| format!("音频设备 {id} 当前不可用；恢复记录已保留。"));
+            let unavailable = wanted.iter().filter(|id| !seen.contains(*id)).count();
+            if unavailable > 0 {
+                // An unplugged/offline endpoint (e.g. disconnected Bluetooth or HDMI monitor)
+                // cannot be unmuted right now. Keep its ID in muted-endpoints.txt so a future
+                // restore unmutes it if it reconnects, without blocking disconnect/mode switches.
+                crate::applog::warn(
+                    "audio",
+                    "restore.endpoint_unavailable",
+                    format_args!("count={unavailable}"),
+                );
             }
             first_error.map_or(Ok(()), Err)
         })();

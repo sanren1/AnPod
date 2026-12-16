@@ -2976,10 +2976,10 @@ async fn read_health(
 }
 
 fn read_artifact(apk: &Path, metadata_path: &Path) -> Result<ArtifactMetadata, String> {
-    let metadata: ArtifactMetadata = serde_json::from_slice(
-        &fs::read(metadata_path).map_err(|_| "找不到 Receiver APK 校验清单。".to_string())?,
-    )
-    .map_err(|_| "Receiver APK 校验清单无效。".to_string())?;
+    let raw = fs::read(metadata_path).map_err(|_| "找不到 Receiver APK 校验清单。".to_string())?;
+    let json_bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    let metadata: ArtifactMetadata = serde_json::from_slice(json_bytes)
+        .map_err(|_| "Receiver APK 校验清单无效。".to_string())?;
     if metadata.application_id != PACKAGE
         || metadata.version_code == 0
         || metadata.version_name.is_empty()

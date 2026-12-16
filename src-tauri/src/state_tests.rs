@@ -107,74 +107,14 @@ async fn restart_releases_old_cancel_after_join_before_reopen_and_keeps_generati
 }
 
 #[test]
-fn audio_settings_batch_validates_without_silent_legacy_downgrade() {
+fn audio_settings_batch_validates_playback_and_quality() {
     let current = AppSettings::default();
     let next = prepare_audio_settings(&current, "hifi", "LowLatency").unwrap();
     assert_eq!(next.audio_quality, "hifi");
     assert_eq!(next.playback_mode, "LowLatency");
 
-    let mut legacy_adb = current;
-    legacy_adb.preferred_transport = "Usb".into();
-    legacy_adb.wired_mode = "adb".into();
-    legacy_adb.audio_backend = "legacy".into();
-    assert!(prepare_audio_settings(&legacy_adb, "hifi", "Balanced").is_err());
-    assert!(prepare_audio_settings(&legacy_adb, "standard", "unknown").is_err());
-}
-
-#[test]
-fn harmony_wireless_target_is_not_locked_to_legacy_adb_standard() {
-    // Saved ADB + legacy forces Standard, but a tablet plays over UDP and refuses Standard.
-    let saved = AppSettings {
-        preferred_transport: "Wifi".into(),
-        wireless_protocol: "adb".into(),
-        audio_backend: "legacy".into(),
-        ..AppSettings::default()
-    };
-    assert!(prepare_audio_settings(&saved, "hifi", "Balanced").is_err());
-    let mut target = saved.clone();
-    target.harmony_wireless = true;
-    let chosen = prepare_audio_settings(&target, "hifi", "Balanced").unwrap();
-    assert_eq!(chosen.audio_quality, "hifi");
-    // The saved protocol and backend are not rewritten.
-    assert_eq!(chosen.wireless_protocol, "adb");
-    assert_eq!(chosen.audio_backend, "legacy");
-    // Every save merges and normalizes; the tablet quality survives that.
-    assert_eq!(
-        merge_audio_preferences(&saved, &chosen).audio_quality,
-        "hifi"
-    );
-    // The flag is memory only: a reload keeps the Android rule.
-    let reloaded: AppSettings =
-        serde_json::from_slice(&serde_json::to_vec(&chosen).unwrap()).unwrap();
-    assert_eq!(normalize_settings(reloaded).audio_quality, "standard");
-}
-
-#[test]
-fn changing_transport_settings_drops_the_harmony_quality_exemption() {
-    let mut state = AppState::new();
-    state.data_dir =
-        std::env::temp_dir().join(format!("anpod-harmony-exempt-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&state.data_dir);
-    state.view.lock().unwrap().settings = AppSettings {
-        preferred_transport: "Wifi".into(),
-        wireless_protocol: "adb".into(),
-        audio_backend: "legacy".into(),
-        audio_quality: "hifi".into(),
-        harmony_wireless: true,
-        ..AppSettings::default()
-    };
-    state
-        .update_setting("appearanceTheme", serde_json::json!("Dark"))
-        .unwrap();
-    assert_eq!(state.view.lock().unwrap().settings.audio_quality, "hifi");
-    state
-        .update_setting("wirelessProtocol", serde_json::json!("adb"))
-        .unwrap();
-    assert_eq!(
-        state.view.lock().unwrap().settings.audio_quality,
-        "standard"
-    );
-    let _ = fs::remove_dir_all(&state.data_dir);
+    assert!(prepare_audio_settings(&current, "standard", "unknown").is_err());
+    assert!(prepare_audio_settings(&current, "invalid", "Balanced").is_err());
 }
 
 #[test]
@@ -189,7 +129,6 @@ fn audio_preferences_commit_preserves_other_settings_and_is_write_atomic() {
     ));
     let old = AppSettings {
         preferred_transport: "Wifi".into(),
-        wireless_protocol: "udp".into(),
         last_device_id: Some("remembered-device".into()),
         appearance_theme: "Dark".into(),
         ..AppSettings::default()
@@ -203,7 +142,6 @@ fn audio_preferences_commit_preserves_other_settings_and_is_write_atomic() {
     assert_eq!(current.audio_quality, "hifi");
     assert_eq!(current.playback_mode, "LowLatency");
     assert_eq!(current.preferred_transport, "Wifi");
-    assert_eq!(current.wireless_protocol, "udp");
     assert_eq!(current.last_device_id.as_deref(), Some("remembered-device"));
     assert_eq!(current.appearance_theme, "Dark");
     let persisted: AppSettings =
@@ -613,7 +551,6 @@ fn diagnostics_timeline_prunes_samples_older_than_one_hour() {
         state: "ready".into(),
         transport: "usb".into(),
         session_transport: None,
-        session_wireless_protocol: None,
         output: "computer".into(),
         playback_mode: "Balanced".into(),
         audio_quality: "standard".into(),
@@ -716,7 +653,6 @@ fn sample_snapshot() -> AppSnapshot {
         session_generation: Some(7),
         session_transport: Some("lan".into()),
         session_connection_transport: Some("wireless".into()),
-        session_wireless_protocol: Some("udp".into()),
         session_capabilities: None,
         playback_diagnostics: Some(PlaybackDiagnostics::default()),
         negotiated_audio_format: None,
@@ -763,7 +699,7 @@ fn playback_ux_tray_actions_follow_output_and_session() {
 fn audio_quality_defaults_and_rejects_unavailable_profiles_without_changing_playback_mode() {
     let old_settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
     assert_eq!(old_settings.audio_quality, "standard");
-    assert_eq!(old_settings.wired_mode, "aoa");
+    assert_eq!(old_settings.wired_mode, "adb");
 
     assert!(validate_audio_quality("hifi").is_ok());
     assert!(validate_audio_quality("hires").is_ok());
@@ -1133,79 +1069,24 @@ fn settings_keep_schema_one_names_and_defaults() {
     let value = serde_json::to_value(AppSettings::default()).unwrap();
     assert_eq!(value["schemaVersion"], 1);
     assert_eq!(value["preferredTransport"], "Usb");
-    assert_eq!(value["wiredMode"], "aoa");
+    assert_eq!(value["wiredMode"], "adb");
     assert_eq!(value["lastUsbDirectTargetId"], serde_json::Value::Null);
     assert_eq!(
         value["lastUsbDirectBindingReference"],
         serde_json::Value::Null
     );
-    assert_eq!(value["wirelessProtocol"], "udp");
-    assert_eq!(value["audioBackend"], "receiver");
     assert_eq!(value["playbackMode"], "Balanced");
+    // Legacy settings.json fields (wirelessProtocol / audioBackend) are silently ignored.
     let settings = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "preferredTransport": "Wifi",
-            "wirelessProtocol": "adb", "audioBackend": "receiver"
-        }))
-        .unwrap(),
-    );
-    assert_eq!(settings.preferred_transport, "Wifi");
-    assert_eq!(settings.wireless_protocol, "adb");
-    assert_eq!(settings.audio_backend, "receiver");
-    let empty_backend = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "audioBackend": ""
-        }))
-        .unwrap(),
-    );
-    assert_eq!(empty_backend.audio_backend, "receiver");
-    let explicit_legacy = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "audioBackend": "legacy"
-        }))
-        .unwrap(),
-    );
-    assert_eq!(explicit_legacy.audio_backend, "legacy");
-    let old_saved = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "preferredTransport": "Wifi", "audioQuality": "hires"
-        }))
-        .unwrap(),
-    );
-    assert_eq!(old_saved.preferred_transport, "Wifi");
-    assert_eq!(old_saved.wireless_protocol, "adb");
-    assert_eq!(old_saved.audio_quality, "hires");
-    assert_eq!(old_saved.audio_backend, "receiver");
-    let legacy_adb = normalize_settings(
         serde_json::from_value(serde_json::json!({
             "schemaVersion": 1, "preferredTransport": "Wifi",
             "wirelessProtocol": "adb", "audioBackend": "legacy", "audioQuality": "hires"
         }))
         .unwrap(),
     );
-    assert_eq!(legacy_adb.audio_quality, "standard");
-    let new_saved = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "preferredTransport": "Usb", "wirelessProtocol": "udp"
-        }))
-        .unwrap(),
-    );
-    assert_eq!(new_saved.wireless_protocol, "udp");
-    assert_eq!(new_saved.audio_backend, "receiver");
-    let explicit_udp_wifi = normalize_settings(
-        serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "preferredTransport": "Wifi", "wirelessProtocol": "udp"
-        }))
-        .unwrap(),
-    );
-    assert_eq!(explicit_udp_wifi.wireless_protocol, "udp");
-    let udp_hires = normalize_settings(AppSettings {
-        preferred_transport: "Wifi".into(),
-        wireless_protocol: "udp".into(),
-        audio_quality: "hires".into(),
-        ..AppSettings::default()
-    });
-    assert_eq!(udp_hires.audio_quality, "hires");
+    assert_eq!(settings.preferred_transport, "Wifi");
+    assert_eq!(settings.audio_quality, "hires");
+    assert_eq!(settings.wired_mode, "adb");
     let direct_hires = normalize_settings(AppSettings {
         wired_mode: "aoa".into(),
         audio_quality: "hires".into(),
@@ -1214,14 +1095,10 @@ fn settings_keep_schema_one_names_and_defaults() {
     assert_eq!(direct_hires.wired_mode, "aoa");
     assert_eq!(direct_hires.audio_quality, "hires");
     assert_eq!(
-        reconfigure_selection("transport", "wireless", &old_saved),
-        Ok(ReconfigureSelection::WirelessAdb)
-    );
-    assert_eq!(
-        reconfigure_selection("wirelessProtocol", "udp", &old_saved),
+        reconfigure_selection("transport", "wireless", &settings),
         Ok(ReconfigureSelection::WirelessUdp)
     );
-    assert!(reconfigure_selection("wirelessProtocol", "invalid", &old_saved).is_err());
+    assert!(reconfigure_selection("wirelessProtocol", "adb", &settings).is_err());
 
     let test_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         ".tmp-settings-default-{}-{}",
@@ -1235,45 +1112,21 @@ fn settings_keep_schema_one_names_and_defaults() {
     settings_state.data_dir = test_dir.clone();
     settings_state.load_settings();
     assert_eq!(
-        settings_state.snapshot().settings.audio_backend,
-        "receiver",
-        "a missing settings file must use the Receiver default"
+        settings_state.snapshot().settings.wired_mode,
+        "adb",
+        "a missing settings file must default wired_mode to adb"
     );
 
     fs::create_dir_all(&test_dir).unwrap();
     fs::write(
         test_dir.join("settings.json"),
-        r#"{"schemaVersion":1,"preferredTransport":"Wifi"}"#,
+        r#"{"schemaVersion":1,"preferredTransport":"Wifi","wiredMode":"aoa","audioBackend":"legacy","wirelessProtocol":"adb"}"#,
     )
     .unwrap();
     settings_state.load_settings();
-    let missing_backend = settings_state.snapshot().settings;
-    assert_eq!(
-        missing_backend.audio_backend, "receiver",
-        "a saved settings file without audioBackend must use Receiver"
-    );
-    assert_eq!(
-        missing_backend.wireless_protocol, "adb",
-        "the existing Wifi-to-ADB migration must remain unchanged"
-    );
-    settings_state.save_settings(&explicit_legacy).unwrap();
-    settings_state.load_settings();
-    assert_eq!(
-        settings_state.snapshot().settings.audio_backend,
-        "legacy",
-        "an explicit Legacy choice must survive save and load"
-    );
-    let explicit_receiver = AppSettings {
-        audio_backend: "receiver".into(),
-        ..AppSettings::default()
-    };
-    settings_state.save_settings(&explicit_receiver).unwrap();
-    settings_state.load_settings();
-    assert_eq!(
-        settings_state.snapshot().settings.audio_backend,
-        "receiver",
-        "an explicit Receiver choice must survive save and load"
-    );
+    let migrated = settings_state.snapshot().settings;
+    assert_eq!(migrated.preferred_transport, "Wifi");
+    assert_eq!(migrated.wired_mode, "aoa");
     fs::remove_dir_all(test_dir).unwrap();
 
     let state = AppState::new();
@@ -1281,14 +1134,6 @@ fn settings_keep_schema_one_names_and_defaults() {
     assert_eq!(state.snapshot().connection_transport, "wireless");
     assert_eq!(state.snapshot().transport, "wifi");
     assert_eq!(session_connection_transport("lan"), Some("wireless"));
-    assert_eq!(session_wireless_protocol("lan"), Some("udp"));
-    assert_eq!(session_connection_transport("wifi"), Some("wireless"));
-    assert_eq!(session_wireless_protocol("wifi"), Some("adb"));
-    assert_eq!(
-        normalize_endpoint("192.0.2.2:5555").unwrap(),
-        "192.0.2.2:5555"
-    );
-    assert!(normalize_endpoint("192.0.2.2:0").is_err());
 }
 
 #[test]
@@ -1318,25 +1163,9 @@ fn adb_mode_quality_updates_are_atomic_and_usb_direct_memory_is_persisted() {
     state
         .update_setting("preferredTransport", serde_json::json!("Wifi"))
         .unwrap();
-    state
-        .update_setting("wirelessProtocol", serde_json::json!("adb"))
-        .unwrap();
     assert_eq!(state.snapshot().settings.audio_quality, "hires");
     state
         .update_setting("audioQuality", serde_json::json!("hifi"))
-        .unwrap();
-    state
-        .update_setting("audioBackend", serde_json::json!("legacy"))
-        .unwrap();
-    assert_eq!(state.snapshot().settings.audio_quality, "standard");
-    assert!(state
-        .update_setting("audioQuality", serde_json::json!("hifi"))
-        .is_err());
-    state
-        .update_setting("wirelessProtocol", serde_json::json!("udp"))
-        .unwrap();
-    state
-        .update_setting("audioQuality", serde_json::json!("hires"))
         .unwrap();
     state
         .update_setting("wiredMode", serde_json::json!("adb"))
@@ -1345,15 +1174,15 @@ fn adb_mode_quality_updates_are_atomic_and_usb_direct_memory_is_persisted() {
         .update_setting("preferredTransport", serde_json::json!("Usb"))
         .unwrap();
     let snapshot = state.snapshot();
-    assert_eq!(snapshot.settings.audio_quality, "standard");
+    assert_eq!(snapshot.settings.audio_quality, "hifi");
     assert_eq!(snapshot.settings.wired_mode, "adb");
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("settings.json")).unwrap()).unwrap();
     assert_eq!(saved["wiredMode"], "adb");
-    assert_eq!(saved["audioQuality"], "standard");
-    assert!(state
+    assert_eq!(saved["audioQuality"], "hifi");
+    state
         .update_setting("audioQuality", serde_json::json!("hires"))
-        .is_err());
+        .unwrap();
 
     state
         .update_setting("wiredMode", serde_json::json!("aoa"))
@@ -1475,7 +1304,6 @@ fn aoa_snapshot_keeps_transport_and_binding_separate_from_adb_identity() {
         snapshot.session_connection_transport.as_deref(),
         Some("usbDirect")
     );
-    assert_eq!(snapshot.session_wireless_protocol, None);
     assert_eq!(snapshot.session_serial, None);
     assert_eq!(
         snapshot.selected_serial.as_deref(),
@@ -1606,28 +1434,6 @@ fn active_device_selection_is_idempotent_and_cannot_change_session() {
         )
         .as_deref(),
         Some("TEST-A")
-    );
-}
-
-#[test]
-fn adding_wireless_device_does_not_replace_active_session_reconnect_target() {
-    let state = AppState::new();
-    {
-        let mut view = state.view.lock().unwrap();
-        view.session_active = true;
-        view.session_serial = Some("TEST-A".into());
-        view.selected_serial = Some("TEST-A".into());
-        view.settings.last_device_id = Some("TEST-A".into());
-        view.settings.last_wireless_endpoint = Some("192.0.2.1:5555".into());
-    }
-
-    state.persist_wireless_endpoint("192.0.2.2:5555").unwrap();
-    let snapshot = state.snapshot();
-    assert_eq!(snapshot.selected_serial.as_deref(), Some("TEST-A"));
-    assert_eq!(snapshot.settings.last_device_id.as_deref(), Some("TEST-A"));
-    assert_eq!(
-        snapshot.settings.last_wireless_endpoint.as_deref(),
-        Some("192.0.2.1:5555")
     );
 }
 
@@ -1798,27 +1604,6 @@ fn receiver_reset_preflight_rejects_pending_or_failed_phone_state_before_stop() 
     assert!(validate_receiver_reset_preview(&changed, &preview).is_err());
 }
 
-#[test]
-fn harmony_wireless_prefers_udp_only_for_its_saved_binding() {
-    let dir = std::env::temp_dir().join(format!("anpod-wireless-profile-{}", std::process::id()));
-    fs::create_dir_all(dir.join("receiver-bindings")).unwrap();
-    let tablet = "a".repeat(64);
-    let android = "b".repeat(64);
-    update_binding_profile(&dir, &tablet, |p| p.platform = "harmony".into()).unwrap();
-    fs::write(
-        binding_store_path(&dir, &android)
-            .unwrap()
-            .with_extension("json"),
-        "{}",
-    )
-    .unwrap();
-    assert!(binding_uses_udp(&dir, "adb", Some(&tablet)));
-    assert!(!binding_uses_udp(&dir, "adb", Some(&android)));
-    assert!(!binding_uses_udp(&dir, "adb", None));
-    assert!(binding_uses_udp(&dir, "udp", Some(&android)));
-    fs::remove_dir_all(dir).unwrap();
-}
-
 /// Phone-only data dir: one binding with a profile sidecar, one saved before profiles existed.
 fn phone_only_state(name: &str) -> (AppState, String, String) {
     let mut state = AppState::new();
@@ -1836,35 +1621,15 @@ fn phone_only_state(name: &str) -> (AppState, String, String) {
 }
 
 #[test]
-fn android_bindings_keep_the_saved_udp_gate_for_presence_and_offers() {
-    // Presence, offer listener and offer accept all ask `binding_uses_udp`; without a tablet
-    // binding it must equal the old `wireless_protocol == "udp"` check for every input.
-    let (state, phone, legacy) = phone_only_state("android-udp-gate");
-    let missing = "d".repeat(64);
-    for saved in ["udp", "adb", "UDP", ""] {
-        for reference in [None, Some(&phone), Some(&legacy), Some(&missing)] {
-            assert_eq!(
-                binding_uses_udp(&state.data_dir, saved, reference.map(String::as_str)),
-                saved == "udp",
-                "saved={saved:?} reference={reference:?}"
-            );
-        }
-    }
-    let _ = fs::remove_dir_all(&state.data_dir);
-}
-
-#[test]
-fn android_offer_listener_rejects_adb_and_passes_udp_gate() {
+fn wireless_offer_listener_requires_wireless_transport() {
     let (state, phone, _legacy) = phone_only_state("android-offer-gate");
-    state.view.lock().unwrap().settings.preferred_transport = "Wifi".into();
-    state.view.lock().unwrap().settings.wireless_protocol = "adb".into();
+    state.view.lock().unwrap().settings.preferred_transport = "Usb".into();
     let error = state
         .set_wireless_connection_offers("203.0.113.9", true, Some(&phone), || {})
         .err()
         .unwrap();
-    assert!(error.contains("请先将无线连接方式明确设为 UDP"), "{error}");
-    // With UDP the gate passes; the documentation-range address then fails as before.
-    state.view.lock().unwrap().settings.wireless_protocol = "udp".into();
+    assert!(error.contains("请先将连接方式切换到无线"), "{error}");
+    state.view.lock().unwrap().settings.preferred_transport = "Wifi".into();
     let error = state
         .set_wireless_connection_offers("203.0.113.9", true, Some(&phone), || {})
         .err()
@@ -1980,11 +1745,6 @@ async fn playback_ux_preflight() {
         state.check_connection(&target, &cancelled).await.err(),
         token_check(&cancelled).err()
     );
-    target.backend = Some("legacy".into());
-    assert_eq!(
-        state.preflight_connection(&target).await.unwrap().status,
-        "ready"
-    );
     let (state, phone, _) = phone_only_state("preflight");
     target.route = "udp".into();
     target.serial = None;
@@ -2043,19 +1803,17 @@ fn playback_ux_history() {
 
 #[test]
 fn playback_ux_reconnect() {
-    let mut a = recovery_test_device("192.0.2.2:5555", "wifi", true);
-    let mut b = recovery_test_device("192.0.2.1:5555", "wifi", true);
-    a.physical_id = Some("A".into());
-    b.physical_id = Some("B".into());
+    let mut a = recovery_test_device("USB-A", "usb", true);
+    let mut b = recovery_test_device("USB-B", "usb", true);
     a.model = "Pixel".into();
     b.model = "Pixel".into();
-    let mut history: LastSuccessfulConnection = serde_json::from_str(r#"{"platform":"android","route":"wifiAdb","serial":"192.0.2.1:5555","physicalId":"A","displayName":"Pixel","backend":"legacy"}"#).unwrap();
+    let history: LastSuccessfulConnection = serde_json::from_str(
+        r#"{"platform":"android","route":"usbAdb","serial":"USB-A","displayName":"Pixel","backend":"receiver"}"#,
+    )
+    .unwrap();
     assert!(history.resolve_device(std::slice::from_ref(&b)).is_none());
     let devices = [b, a];
-    assert_eq!(
-        history.resolve_device(&devices).unwrap().serial,
-        "192.0.2.2:5555"
-    );
+    assert_eq!(history.resolve_device(&devices).unwrap().serial, "USB-A");
     let (state, _, _) = phone_only_state("reconnect-selection");
     let (generation, token) = state.start_operation();
     state.current_session_generation.store(2, Ordering::Release);
@@ -2071,12 +1829,12 @@ fn playback_ux_reconnect() {
             &mut view,
             generation,
             &token,
-            SuccessfulRoute::Device(&devices[1], "legacy", true),
+            SuccessfulRoute::Device(&devices[1], "receiver", true),
         );
     }
     state.load_settings();
     let snapshot = state.snapshot();
-    assert_eq!(snapshot.selected_serial.as_deref(), Some("192.0.2.1:5555"));
+    assert_eq!(snapshot.selected_serial.as_deref(), Some("USB-B"));
     assert_eq!(snapshot.settings.last_device_id, snapshot.selected_serial);
     assert_eq!(
         snapshot
@@ -2088,8 +1846,6 @@ fn playback_ux_reconnect() {
         snapshot.session_serial
     );
     fs::remove_dir_all(&state.data_dir).unwrap();
-    history.physical_id = None;
-    assert!(history.resolve_device(&devices).is_none());
 }
 
 #[tokio::test]

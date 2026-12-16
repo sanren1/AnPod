@@ -52,6 +52,6 @@
 .mode-switch { width: min(220px, 64%); min-height: 48px; }
 .mode-switch button { min-height: 42px; padding: 6px 8px; }
 .backend-manager-button { min-height: 44px; padding-inline: 1px; }
-.toast { position: fixed; z-index: 5; right: 16px; top: 60px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 2px 8px; max-width: min(400px, calc(100vw - 32px)); padding: 11px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); box-shadow: 0 8px 28px #10213a29; line-height: 19px; }
+.toast { position: fixed; z-index: 5; inset: 60px 16px auto auto; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 2px 8px; max-width: min(400px, calc(100vw - 32px)); padding: 11px 14px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: var(--surface); box-shadow: 0 8px 28px #10213a29; line-height: 19px; }
 .loading-shell { height: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--muted); }
 .spin { animation: rotate 1s linear infinite; }

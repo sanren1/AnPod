@@ -143,7 +143,6 @@ open class MainActivity : ComponentActivity() {
     private var aodEnabled by mutableStateOf(false)
     private var aodDisplaySettings by mutableStateOf(AodDisplaySettings())
     private var aodShownForSession: String? = null
-    private var outputEngine by mutableStateOf("oboeExperimental")
     private var connectionChoice by mutableStateOf(ConnectionChoice.USB_DIRECT)
     private var usbDirectAvailable by mutableStateOf(false)
     private var usbPermissionPending by mutableStateOf(false)
@@ -319,10 +318,6 @@ open class MainActivity : ComponentActivity() {
         val preferences = getSharedPreferences("anpod_receiver", MODE_PRIVATE)
         aodEnabled = preferences.getBoolean("aod_enabled", false)
         aodDisplaySettings = AodDisplaySettings.read(preferences)
-        outputEngine = when (preferences.getString("output_engine", "oboeExperimental")) {
-            "oboeExperimental" -> "oboeExperimental"
-            else -> "audioTrack"
-        }
         connectionChoice = ConnectionChoice.fromPreference(preferences.getString("connection_choice", null))
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContent {
@@ -368,13 +363,6 @@ open class MainActivity : ComponentActivity() {
                         value.save(getSharedPreferences("anpod_receiver", MODE_PRIVATE))
                     },
                     onToggleAod = { updateAodEnabled(it) },
-                    outputEngine = outputEngine,
-                    onOutputEngineChange = { value ->
-                        outputEngine = value
-                        getSharedPreferences("anpod_receiver", MODE_PRIVATE).edit()
-                            .putString("output_engine", value)
-                            .apply()
-                    },
                     onOpenAod = { openAod() },
                     onCopyDiagnostics = { copyDiagnostics(it) },
                     onOpenNotificationSettings = { openNotificationSettings() }
@@ -723,8 +711,6 @@ private fun ReceiverScreen(
     aodDisplaySettings: AodDisplaySettings,
     onAodDisplaySettingsChange: (AodDisplaySettings) -> Unit,
     onToggleAod: (Boolean) -> Unit,
-    outputEngine: String,
-    onOutputEngineChange: (String) -> Unit,
     onOpenAod: () -> Unit,
     onCopyDiagnostics: (String) -> Unit,
     onOpenNotificationSettings: () -> Unit
@@ -955,7 +941,6 @@ private fun ReceiverScreen(
                     }
                     AnimatedVisibility(visible = otherSettingsExpanded) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutputEnginePicker(snapshot, outputEngine, onOutputEngineChange)
                             Text(stringResource(R.string.background_standby_title), style = MaterialTheme.typography.titleMedium)
                             Text(
                                 backgroundStandbyStatus(snapshot, bound, running, connectionPending),
@@ -1078,72 +1063,6 @@ private fun ReceiverScreen(
         )
     }
 }
-
-@Composable
-private fun OutputEnginePicker(snapshot: UiSnapshot?, outputEngine: String, onSelect: (String) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val selectedLabel = outputEngineLabel(outputEngine)
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(stringResource(R.string.output_engine_title), style = MaterialTheme.typography.titleMedium)
-            Text(
-                stringResource(R.string.output_engine_description),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            OutlinedButton(
-                onClick = { expanded = true },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
-            ) { Text(selectedLabel) }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.output_engine_audio_track)) },
-                    onClick = { onSelect("audioTrack"); expanded = false }
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.output_engine_oboe)) },
-                    onClick = { onSelect("oboeExperimental"); expanded = false }
-                )
-            }
-            val sessionActive = snapshot?.serviceState in setOf(
-                "prepared", "authenticated", "receiverRunning", "streaming", "paused"
-            )
-            if (sessionActive) {
-                Text(
-                    stringResource(R.string.output_engine_actual, outputEngineLabel(snapshot?.actualOutputEngine.orEmpty())),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (snapshot?.actualOutputEngine == "oboeExperimental") {
-                    Text(
-                        if (snapshot.oboeXrunCount >= 0)
-                            stringResource(R.string.output_engine_oboe_xruns, snapshot.oboeXrunCount)
-                        else stringResource(R.string.output_engine_oboe_xruns_unknown),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            val fallbackReason = snapshot?.outputFallbackReason.orEmpty()
-            if (fallbackReason.isNotEmpty()) {
-                Text(
-                    stringResource(R.string.output_engine_fallback, fallbackReason),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        }
-    }
-
-@Composable
-private fun outputEngineLabel(engine: String): String = stringResource(
-    when (engine) {
-        "audioTrack" -> R.string.output_engine_audio_track
-        "oboeExperimental" -> R.string.output_engine_oboe
-        else -> R.string.output_engine_unknown
-    }
-)
 
 @Composable
 private fun backgroundStandbyStatus(

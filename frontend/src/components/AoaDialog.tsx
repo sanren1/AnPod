@@ -22,7 +22,14 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
   const [loading, setLoading] = useState(true);
   const [switchListLoading, setSwitchListLoading] = useState(true);
   const [switchSectionOpen, setSwitchSectionOpen] = useState(true);
-  const [switchConfirmed, setSwitchConfirmed] = useState(false);
+  const [switchConfirmed, setSwitchConfirmed] = useState(() => {
+    try { return window.localStorage.getItem("anpod.aoa.allowStopAdb") === "1"; } catch { return false; }
+  });
+  const updateSwitchConfirmed = (checked: boolean) => {
+    setSwitchConfirmed(checked);
+    try { window.localStorage.setItem("anpod.aoa.allowStopAdb", checked ? "1" : "0"); } catch {}
+  };
+  const autoStartAfterSwitchRef = useRef(false);
   const [switching, setSwitching] = useState(false);
   const [switchComplete, setSwitchComplete] = useState(false);
   const [hasAoaTargetsAfterSwitch, setHasAoaTargetsAfterSwitch] = useState(false);
@@ -134,7 +141,6 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
         if (currentSwitchTarget && !nextSwitchTargets.some(target => target.id === currentSwitchTarget)) {
           selectSwitchTarget("");
           switchTargetTouched.current = false;
-          setSwitchConfirmed(false);
         } else if (!currentSwitchTarget && !switchTargetTouched.current && nextSwitchTargets.length === 1) {
           selectSwitchTarget(nextSwitchTargets[0].id);
           switchTargetTouched.current = true;
@@ -149,6 +155,20 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
         switchTargetsResult.status === "rejected" ? String(switchTargetsResult.reason) : "",
       ].filter(Boolean).join("；");
       reportDiscoveryError(discoveryFailures);
+      if (targetsResult.status === "fulfilled" && bindingsResult.status === "fulfilled"
+        && autoStartAfterSwitchRef.current && targetIdRef.current && bindingReferenceRef.current) {
+        autoStartAfterSwitchRef.current = false;
+        const readyTarget = targetIdRef.current;
+        const readyBinding = bindingReferenceRef.current;
+        void (async () => {
+          setStarting(true);
+          setErrorSummary("");
+          setErrorDetails("");
+          try { await onStart(readyTarget, readyBinding); }
+          catch (error) { setErrorSummary(strings.aoaDialog.startFailed); setErrorDetails(String(error)); }
+          finally { if (mounted.current) setStarting(false); }
+        })();
+      }
       if (initial) { setLoading(false); setSwitchListLoading(false); }
     }
     refreshInFlight.current = false;
@@ -188,9 +208,9 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
         catch (error) { setSwitchTargets([]); setSwitchListError(String(error)); }
       }
       switchHasSucceededRef.current = true;
+      autoStartAfterSwitchRef.current = true;
       selectSwitchTarget("");
       switchTargetTouched.current = true;
-      setSwitchConfirmed(false);
       setSwitchComplete(true);
       switchSummaryRef.current?.focus();
       setSwitchSectionOpen(false);
@@ -229,7 +249,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
   };
 
   const busy = disabled || loading || switchListLoading || starting || cancelling || switching;
-  return <Modal title={strings.aoaDialog.title} onClose={() => { if (switching) return; if (starting) void cancelStart(); else onClose(); }} className="aoa-dialog">
+  return <Modal title={strings.aoaDialog.title} canClose={!switching} onClose={() => { if (switching) return; if (starting) void cancelStart(); else onClose(); }} className="aoa-dialog">
     <p className="dialog-description">{targets.length ? strings.aoaDialog.readyDescription : strings.aoaDialog.description}</p>
     {errorSummary && <ErrorDetails className="aoa-error" summary={errorSummary} details={errorDetails} />}
     {discoveryError && <ErrorDetails className="aoa-error" summary={strings.aoaDialog.discoveryFailed} details={discoveryError} />}
@@ -247,7 +267,6 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
           if (value !== switchTargetIdRef.current) {
             selectSwitchTarget(value);
             switchTargetTouched.current = true;
-            setSwitchConfirmed(false);
             setSwitchComplete(false);
           }
         }} disabled={busy}>
@@ -257,7 +276,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
       </label>
       {!switchListLoading && switchTargets.length === 0 && !switchListError && <p className="empty-note">{strings.aoaDialog.noSwitchTargets}</p>}
       <label className="aoa-switch-confirm">
-        <input type="checkbox" checked={switchConfirmed} onChange={event => setSwitchConfirmed(event.target.checked)} disabled={busy || !switchTargetId} />
+        <input type="checkbox" checked={switchConfirmed} onChange={event => updateSwitchConfirmed(event.target.checked)} disabled={busy || !switchTargetId} />
         <span>{strings.aoaDialog.switchConfirmation}</span>
       </label>
       <div className="dialog-actions aoa-switch-actions">

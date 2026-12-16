@@ -289,7 +289,7 @@ export struct AodDisplay {
       if (this.placed.size > 0) {
         Text(this.clock)
           .fontFamily(this.placed.family).fontWeight(this.placed.weight).fontSize(this.placed.size).letterSpacing(this.placed.spacing)
-          .fontColor('#F7F7F7').maxLines(1).textAlign(TextAlign.Center).width(this.placed.width)
+          .fontColor('#D8D8D8').maxLines(1).textAlign(TextAlign.Center).width(this.placed.width)
           .position({ x: this.placed.left, y: this.placed.top })
       }
     }

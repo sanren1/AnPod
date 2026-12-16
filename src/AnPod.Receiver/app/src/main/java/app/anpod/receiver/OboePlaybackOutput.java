@@ -1,7 +1,5 @@
 package app.anpod.receiver;
 
-import android.media.AudioTrack;
-import com.anpod.server.Pcm16FrameStream;
 import java.io.IOException;
 
 /** Float32 Oboe stream adapter. The Java worker is the sole ring producer. */
@@ -58,9 +56,9 @@ final class OboePlaybackOutput implements PlaybackOutput {
 
     private void validateInfo() throws IOException {
         if (info[0] != 0) throw failure("Oboe open", info[0]);
-        if (info[INFO_ACTUAL_RATE] != sampleRate || info[INFO_ACTUAL_CHANNELS] != channels
+        if (info[INFO_ACTUAL_RATE] <= 0 || info[INFO_ACTUAL_CHANNELS] != channels
                 || info[INFO_ACTUAL_FORMAT] != 1)
-            throw new OboeOutputException("Oboe opened a different rate, channel count, or format");
+            throw new OboeOutputException("Oboe opened an unsupported rate, channel count, or format");
         int burst = info[INFO_FRAMES_PER_BURST];
         int ring = info[INFO_RING_CAPACITY];
         if (burst <= 0 || ring < burst || ring + info[INFO_STREAM_BUFFER] > info[INFO_TOTAL_BUDGET])
@@ -80,7 +78,6 @@ final class OboePlaybackOutput implements PlaybackOutput {
     }
 
     @Override public String engine() { return "oboeExperimental"; }
-    @Override public AudioTrack audioTrack() { return null; }
     @Override public synchronized int sampleRate() { return info[INFO_ACTUAL_RATE]; }
     @Override public synchronized int channels() { return info[INFO_ACTUAL_CHANNELS]; }
     @Override public int formatCode() { return 3; }
@@ -89,7 +86,7 @@ final class OboePlaybackOutput implements PlaybackOutput {
     @Override public int startThresholdFrames() { return -1; }
     @Override public synchronized int framesPerBurst() { return info[INFO_FRAMES_PER_BURST]; }
     @Override public synchronized int ringCapacityFrames() { return info[INFO_RING_CAPACITY]; }
-    @Override public synchronized int underrunCount() { return -1; }
+    @Override public synchronized int underrunCount() throws IOException { return discontinuityCount(); }
     @Override public synchronized int discontinuityCount() throws IOException { return oboeXrunCount(); }
     @Override public synchronized int oboeXrunCount() throws IOException {
         readMetrics();

@@ -103,6 +103,8 @@ import java.util.concurrent.atomic.AtomicReference
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import java.util.Calendar
 import java.util.Locale
 import kotlin.math.PI
@@ -151,33 +153,38 @@ class AodActivity : ComponentActivity() {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
         bound = bindService(Intent(this, ReceiverService::class.java), connection, Context.BIND_AUTO_CREATE)
+        val lifecycleOwner = this
         setContent {
             LaunchedEffect(binder) {
-                while (isActive) {
-                    waveform = try {
-                        ReceiverService.aodWaveform()
-                    } catch (error: Throwable) {
-                        android.util.Log.e("AnPodAod", "waveform failed", error)
-                        null
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (isActive) {
+                        waveform = try {
+                            ReceiverService.aodWaveform()
+                        } catch (error: Throwable) {
+                            android.util.Log.e("AnPodAod", "waveform failed", error)
+                            null
+                        }
+                        delay(33)
                     }
-                    delay(33)
                 }
             }
             LaunchedEffect(binder) {
                 var disconnectedAt = 0L
                 var sawSession = false
-                while (isActive) {
-                    val current = binder?.aodSnapshot()
-                    telemetry = current
-                    if (current != null && (current.status != AodTelemetrySnapshot.DisplayStatus.DISCONNECTED
-                            || current.receivedAudioRecently)) {
-                        sawSession = true
-                        disconnectedAt = 0L
-                    } else if (sawSession) {
-                        if (disconnectedAt == 0L) disconnectedAt = SystemClock.elapsedRealtime()
-                        if (SystemClock.elapsedRealtime() - disconnectedAt > SESSION_GAP_EXIT_MS) finish()
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (isActive) {
+                        val current = binder?.aodSnapshot()
+                        telemetry = current
+                        if (current != null && (current.status != AodTelemetrySnapshot.DisplayStatus.DISCONNECTED
+                                || current.receivedAudioRecently)) {
+                            sawSession = true
+                            disconnectedAt = 0L
+                        } else if (sawSession) {
+                            if (disconnectedAt == 0L) disconnectedAt = SystemClock.elapsedRealtime()
+                            if (SystemClock.elapsedRealtime() - disconnectedAt > SESSION_GAP_EXIT_MS) finish()
+                        }
+                        delay(250)
                     }
-                    delay(250)
                 }
             }
             AodScreen(
@@ -296,12 +303,26 @@ private fun AodVisualLayout(
                 .coerceAtLeast(0f)
             val fitCeiling = baseClockSize * 1.2f
             val fitStyle = clockBaseStyle.copy(fontSize = fitCeiling.sp)
-            val widestTime = (0..23).asSequence().flatMap { hour ->
-                (0..59).asSequence().map { minute -> String.format(Locale.US, "%02d:%02d", hour, minute) }
-            }.map { measureClock(it, fitStyle, density).size }
-                .fold(androidx.compose.ui.unit.IntSize.Zero) { widest, size ->
-                    androidx.compose.ui.unit.IntSize(maxOf(widest.width, size.width), maxOf(widest.height, size.height))
-                }
+            // Measure hours 00..23, minutes 00..59, ":" and "00:00" (~86 measurements instead of 1,440).
+            var widestHourWidth = 0
+            var widestHeight = 0
+            for (hour in 0..23) {
+                val size = measureClock(String.format(Locale.US, "%02d", hour), fitStyle, density).size
+                if (size.width > widestHourWidth) widestHourWidth = size.width
+                if (size.height > widestHeight) widestHeight = size.height
+            }
+            var widestMinuteWidth = 0
+            for (minute in 0..59) {
+                val size = measureClock(String.format(Locale.US, "%02d", minute), fitStyle, density).size
+                if (size.width > widestMinuteWidth) widestMinuteWidth = size.width
+                if (size.height > widestHeight) widestHeight = size.height
+            }
+            val colonSize = measureClock(":", fitStyle, density).size
+            val sampleSize = measureClock("00:00", fitStyle, density).size
+            val widestTime = androidx.compose.ui.unit.IntSize(
+                widestHourWidth + colonSize.width + widestMinuteWidth,
+                maxOf(widestHeight, colonSize.height, sampleSize.height)
+            )
             val sizeAtBase = AodDisplaySettings.fitClockSizeSp(
                 fitCeiling,
                 maximumWidth.toInt(),
@@ -330,7 +351,7 @@ private fun AodVisualLayout(
             style = clockBaseStyle.copy(fontSize = clockSize.sp),
             maxLines = 1,
             softWrap = false,
-            color = Color(0xFFF7F7F7),
+            color = Color(0xFFD8D8D8),
             modifier = Modifier.align(Alignment.TopCenter)
                 .padding(top = (maxHeight.value * 0.10f).dp)
                 .offset(x = driftX.dp, y = driftY.dp + with(density) {
@@ -737,7 +758,7 @@ private fun MetricsRow(telemetry: AodTelemetrySnapshot?, settings: AodDisplaySet
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             StatusDot(telemetry)
-            Text(statusLabel(telemetry), color = Color(0xFFE6E6E6), fontSize = 14.sp)
+            Text(statusLabel(telemetry), color = Color(0xFFD8D8D8), fontSize = 14.sp)
         }
         if (items.isNotEmpty()) Layout(
             content = {
@@ -840,8 +861,7 @@ private fun audioFormatLabel(telemetry: AodTelemetrySnapshot?): String {
 private fun countLabel(count: Int?): String = count?.takeIf { it >= 0 }?.toString() ?: "—"
 
 private fun outputEngineLabel(telemetry: AodTelemetrySnapshot?): String = when (telemetry?.actualOutputEngine) {
-    "audioTrack" -> "AudioTrack"
-    "oboeExperimental" -> "Oboe"
+    "oboeExperimental", "oboe" -> "Oboe"
     else -> "—"
 }
 

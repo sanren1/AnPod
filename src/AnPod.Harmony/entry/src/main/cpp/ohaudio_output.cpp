@@ -52,6 +52,10 @@ void onInterrupt(OH_AudioRenderer*, void* self, OH_AudioInterrupt_ForceType type
     static_cast<OhAudioOutput*>(self)->interrupt(type, hint);
 }
 
+void onOutputDeviceChange(OH_AudioRenderer*, void* self, OH_AudioStream_DeviceChangeReason reason) {
+    static_cast<OhAudioOutput*>(self)->outputDeviceChange(reason);
+}
+
 void logFailure(const char* step, int result, uint32_t rate, int mode) {
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0xA0D0, "AnPod", "OHAudio %{public}s failed (%{public}d) for %{public}u Hz F32 %{public}s",
                  step, result, rate, mode == 1 ? "fast" : "normal");
@@ -107,6 +111,8 @@ bool OhAudioOutput::open(const AudioFormatV2& format) {
         (result = OH_AudioStreamBuilder_SetRendererWriteDataCallback(builder, onWrite, this)) ==
             AUDIOSTREAM_SUCCESS &&
         (result = OH_AudioStreamBuilder_SetRendererInterruptCallback(builder, onInterrupt, this)) ==
+            AUDIOSTREAM_SUCCESS &&
+        (result = OH_AudioStreamBuilder_SetRendererOutputDeviceChangeCallback(builder, onOutputDeviceChange, this)) ==
             AUDIOSTREAM_SUCCESS) {
         step = "generate";
         OH_AudioRenderer* renderer = nullptr;
@@ -193,6 +199,18 @@ void OhAudioOutput::interrupt(int32_t forceType, int32_t hint) {
     }
 }
 
+void OhAudioOutput::outputDeviceChange(int32_t reason) {
+    // Held across pause() so close() cannot release the renderer under it.
+    std::lock_guard<std::mutex> lock(interruptMutex_);
+    if (closing_ || !renderer_) return;
+    if (reason == REASON_OLD_DEVICE_UNAVAILABLE && !paused_) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0xA0D0, "AnPod",
+                     "OHAudio output device unavailable; pausing playback");
+        pause();
+        if (onInterrupt_) onInterrupt_(true);
+    }
+}
+
 void OhAudioOutput::pause() {
     paused_ = true;
     if (renderer_) OH_AudioRenderer_Pause(renderer_);
@@ -202,6 +220,7 @@ bool OhAudioOutput::resume() {
     primed_ = false;
     if (!renderer_ || (!interrupted_ && !startMixedRenderer())) return false;
     paused_ = false;
+    if (!interrupted_ && onInterrupt_) onInterrupt_(false);
     return true;
 }
 

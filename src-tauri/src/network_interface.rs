@@ -32,6 +32,68 @@ fn prefix_mask(prefix: u8) -> u32 {
     }
 }
 
+const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+const IF_TYPE_IEEE80211: u32 = 71;
+const IF_TYPE_TUNNEL: u32 = 131;
+
+/// Returns true when the adapter looks like a virtual/tunnel/VPN interface (WSL2, Hyper-V,
+/// Docker, VMware, VirtualBox, Clash/Mihomo/Wintun/WireGuard/Tailscale, etc.) so physical
+/// Wi-Fi and Ethernet NICs are ranked ahead of it during UDP discovery and auto-selection.
+pub(crate) fn is_virtual_adapter(if_type: u32, name: &str, description: &str) -> bool {
+    if matches!(if_type, IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL) {
+        return true;
+    }
+    let hay = format!(
+        "{} {}",
+        name.to_ascii_lowercase(),
+        description.to_ascii_lowercase()
+    );
+    [
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "virtual",
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "tap-windows",
+        "openvpn",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "meta",
+        "nordlynx",
+        "vpn",
+        "loopback",
+        "bluetooth",
+    ]
+    .iter()
+    .any(|needle| hay.contains(needle))
+}
+
+fn interface_sort_key(
+    if_type: u32,
+    name: &str,
+    description: &str,
+    has_gateway: bool,
+    index: u32,
+) -> (u8, u8, u8, u32) {
+    let virtual_rank = u8::from(is_virtual_adapter(if_type, name, description));
+    let gateway_rank = u8::from(!has_gateway);
+    let media_rank = match if_type {
+        IF_TYPE_IEEE80211 => 0,
+        IF_TYPE_ETHERNET_CSMACD => 1,
+        _ => 2,
+    };
+    (virtual_rank, gateway_rank, media_rank, index)
+}
+
 #[cfg(windows)]
 pub(crate) fn enumerate_private_ipv4() -> Result<Vec<Ipv4Interface>, String> {
     use std::mem;
@@ -87,7 +149,7 @@ pub(crate) fn enumerate_private_ipv4() -> Result<Vec<Ipv4Interface>, String> {
         ));
     }
 
-    let mut interfaces = Vec::new();
+    let mut ranked = Vec::new();
     let mut adapter = adapters;
     while !adapter.is_null() {
         let current = unsafe { &*adapter };
@@ -95,6 +157,8 @@ pub(crate) fn enumerate_private_ipv4() -> Result<Vec<Ipv4Interface>, String> {
             let index = unsafe { current.Anonymous1.Anonymous.IfIndex };
             let name = unsafe { PWSTR(current.FriendlyName.0).to_string() }
                 .map_err(|_| "Unable to read a Windows interface name.".to_string())?;
+            let description =
+                unsafe { PWSTR(current.Description.0).to_string() }.unwrap_or_default();
             let mut unicast = current.FirstUnicastAddress;
             while !unicast.is_null() {
                 let item = unsafe { &*unicast };
@@ -116,13 +180,23 @@ pub(crate) fn enumerate_private_ipv4() -> Result<Vec<Ipv4Interface>, String> {
                             }
                             gateway = unsafe { (*gateway).Next };
                         }
-                        interfaces.push(Ipv4Interface {
+                        let sort_key = interface_sort_key(
+                            current.IfType,
+                            &name,
+                            &description,
+                            !gateways.is_empty(),
                             index,
-                            name: name.clone(),
-                            address,
-                            prefix_length: item.OnLinkPrefixLength.min(32),
-                            gateways,
-                        });
+                        );
+                        ranked.push((
+                            sort_key,
+                            Ipv4Interface {
+                                index,
+                                name: name.clone(),
+                                address,
+                                prefix_length: item.OnLinkPrefixLength.min(32),
+                                gateways,
+                            },
+                        ));
                     }
                 }
                 unicast = item.Next;
@@ -130,7 +204,8 @@ pub(crate) fn enumerate_private_ipv4() -> Result<Vec<Ipv4Interface>, String> {
         }
         adapter = current.Next;
     }
-    Ok(interfaces)
+    ranked.sort_by_key(|(key, _)| *key);
+    Ok(ranked.into_iter().map(|(_, iface)| iface).collect())
 }
 
 #[cfg(not(windows))]
@@ -146,5 +221,39 @@ pub(crate) fn interface_for_test(address: Ipv4Addr, prefix_length: u8) -> Ipv4In
         address,
         prefix_length,
         gateways: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_wifi_and_ethernet_rank_ahead_of_virtual_and_vpn_adapters() {
+        let wsl = interface_sort_key(
+            IF_TYPE_ETHERNET_CSMACD,
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+            true,
+            1,
+        );
+        let vpn = interface_sort_key(IF_TYPE_TUNNEL, "Meta", "Wintun Userspace Tunnel", true, 2);
+        let eth = interface_sort_key(
+            IF_TYPE_ETHERNET_CSMACD,
+            "Ethernet",
+            "Realtek PCIe GbE Family Controller",
+            true,
+            10,
+        );
+        let wifi = interface_sort_key(
+            IF_TYPE_IEEE80211,
+            "WLAN",
+            "Intel(R) Wi-Fi 6E AX211 160MHz",
+            true,
+            12,
+        );
+        assert!(wifi < eth);
+        assert!(eth < wsl);
+        assert!(eth < vpn);
     }
 }

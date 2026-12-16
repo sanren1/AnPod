@@ -13,7 +13,7 @@ public:
     static_assert(std::atomic<uint32_t>::is_always_lock_free,
             "the audio callback requires lock-free 32-bit atomics");
 
-    bool initialize(uint32_t capacityFrames, uint32_t channels) {
+    bool initialize(uint32_t capacityFrames, uint32_t channels, uint32_t gainRampFrames = 0) {
         if (capacityFrames == 0 || capacityFrames >= (uint32_t{1} << 31)
                 || channels == 0
                 || capacityFrames > std::numeric_limits<size_t>::max() / channels) {
@@ -26,6 +26,7 @@ public:
         samples_ = std::move(samples);
         capacityFrames_ = capacityFrames;
         channels_ = channels;
+        gainRampFrames_ = gainRampFrames;
         readIndex_ = 0;
         writeIndex_ = 0;
         resetAfterQuiescence();
@@ -49,7 +50,9 @@ public:
     uint32_t render(float* destination, uint32_t requestedFrames,
             bool muted, float gain) noexcept {
         if (destination == nullptr || requestedFrames == 0 || samples_ == nullptr) return 0;
-        if (muted) {
+        const float targetGain = muted ? 0.0f : gain;
+        if (muted && (gainRampFrames_ == 0 || currentGain_ <= 0.0f)) {
+            currentGain_ = 0.0f;
             std::memset(destination, 0,
                     static_cast<size_t>(requestedFrames) * channels_ * sizeof(float));
             return 0;
@@ -66,9 +69,27 @@ public:
             std::memset(destination + static_cast<size_t>(consumed) * channels_, 0,
                     static_cast<size_t>(requestedFrames - consumed) * channels_ * sizeof(float));
         }
-        if (gain != 1.0f) {
-            const size_t samples = static_cast<size_t>(requestedFrames) * channels_;
-            for (size_t i = 0; i < samples; ++i) destination[i] *= gain;
+        if (gainRampFrames_ == 0 || currentGain_ == targetGain) {
+            currentGain_ = targetGain;
+            if (targetGain != 1.0f) {
+                const size_t samples = static_cast<size_t>(requestedFrames) * channels_;
+                for (size_t i = 0; i < samples; ++i) destination[i] *= targetGain;
+            }
+        } else {
+            const float step = 1.0f / static_cast<float>(gainRampFrames_);
+            float g = currentGain_;
+            for (uint32_t f = 0; f < requestedFrames; ++f) {
+                if (g < targetGain) {
+                    g += step;
+                    if (g > targetGain) g = targetGain;
+                } else if (g > targetGain) {
+                    g -= step;
+                    if (g < targetGain) g = targetGain;
+                }
+                float* framePtr = destination + static_cast<size_t>(f) * channels_;
+                for (uint32_t c = 0; c < channels_; ++c) framePtr[c] *= g;
+            }
+            currentGain_ = g;
         }
         readCursor_.store(read + consumed, std::memory_order_release);
         return consumed;
@@ -90,6 +111,12 @@ public:
         writeCursor_.store(0, std::memory_order_relaxed);
         readIndex_ = 0;
         writeIndex_ = 0;
+        currentGain_ = 0.0f;
+    }
+
+    // Only call after the audio callback has stopped (e.g., stream disconnect reopen).
+    void resetGainAfterQuiescence() noexcept {
+        currentGain_ = 0.0f;
     }
 
 #ifdef ANPOD_RING_TESTING
@@ -139,6 +166,8 @@ private:
     std::unique_ptr<float[]> samples_;
     uint32_t capacityFrames_ = 0;
     uint32_t channels_ = 0;
+    uint32_t gainRampFrames_ = 0;
+    float currentGain_ = 0.0f;
     uint32_t writeIndex_ = 0;
     uint32_t readIndex_ = 0;
     alignas(64) std::atomic<uint32_t> writeCursor_{0};

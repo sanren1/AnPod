@@ -9,7 +9,7 @@ import { formatNegotiatedAudio, hasActiveSession } from "../appRuntime";
 type SettingsTab = "general" | "audio" | "connection" | "about";
 export type PcUpdateState = { phase: "idle" | "checking" | "downloading" | "installing" | "ready" | "error"; currentVersion?: string; latestVersion?: string; available?: boolean; prepared?: boolean; releaseUrl?: string; assetName?: string; assetSize?: number; failedAction?: "check" | "download" | "install" | "open" | "status"; errorMessage?: string; installResult?: { status: "installed" | "failed" | "rolledBack" | "rollbackFailed"; message: string } };
 
-export function SettingsDialog({ initialTab = "general", snapshot, udpBackendFixed, aoaSession, busy, updateState, onCheckUpdate, onDownloadUpdate, onInstallUpdate, onOpenUpdateDownload, onOpenUpdateRelease, onLoadUpdateStatus, onSetOption, onOpenReceiverManager, onSave, onClose }: { initialTab?: SettingsTab; snapshot: Snapshot; udpBackendFixed: boolean; aoaSession: boolean; busy: boolean; updateState: PcUpdateState; onCheckUpdate: () => void; onDownloadUpdate: () => void; onInstallUpdate: () => void; onOpenUpdateDownload: () => void; onOpenUpdateRelease: () => void; onLoadUpdateStatus: () => void; onSetOption: (kind: "wirelessProtocol" | "audioBackend", value: string) => Promise<void>; onOpenReceiverManager: () => void; onSave: (key: keyof Settings, value: unknown) => Promise<void>; onClose: () => void }) {
+export function SettingsDialog({ initialTab = "general", snapshot, busy, updateState, onCheckUpdate, onDownloadUpdate, onInstallUpdate, onOpenUpdateDownload, onOpenUpdateRelease, onLoadUpdateStatus, onOpenReceiverManager, onSave, onClose }: { initialTab?: SettingsTab; snapshot: Snapshot; busy: boolean; updateState: PcUpdateState; onCheckUpdate: () => void; onDownloadUpdate: () => void; onInstallUpdate: () => void; onOpenUpdateDownload: () => void; onOpenUpdateRelease: () => void; onLoadUpdateStatus: () => void; onOpenReceiverManager: () => void; onSave: (key: keyof Settings, value: unknown) => Promise<void>; onClose: () => void }) {
   const [savingKeys, setSavingKeys] = useState<Set<keyof Settings>>(() => new Set());
   const [saveError, setSaveError] = useState(false);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -32,10 +32,10 @@ export function SettingsDialog({ initialTab = "general", snapshot, udpBackendFix
     setTab(tabs[next].id);
     tabRefs.current[next]?.focus();
   };
-  const update = async (key: keyof Settings, value: boolean | string, save: () => Promise<void> = () => onSave(key, value)) => {
+  const update = async (key: keyof Settings, value: boolean | string) => {
     setSavingKeys(current => new Set(current).add(key));
     setSaveError(false);
-    try { await save(); }
+    try { await onSave(key, value); }
     catch { setSaveError(true); }
     finally { setSavingKeys(current => { const next = new Set(current); next.delete(key); return next; }); }
   };
@@ -97,10 +97,6 @@ export function SettingsDialog({ initialTab = "general", snapshot, udpBackendFix
         <p className="dialog-footnote">{strings.app.audioOutputPrecisionNotice}</p>
       </section></div>
       <div className="settings-tab-panel" role="tabpanel" id="settings-panel-connection" aria-labelledby="settings-tab-connection" tabIndex={0} hidden={tab !== "connection"}>
-        <section className="settings-group settings-connection">
-          <label className="select-setting"><span>{strings.app.receiverBackend}<small>{strings.app.receiverBackendHelp}</small></span><select aria-label={strings.app.receiverBackend} disabled={busy || udpBackendFixed || savingKeys.has("audioBackend")} value={settings.audioBackend} onChange={event => { const value = event.target.value; void update("audioBackend", value, () => onSetOption("audioBackend", value)); }}><option value="legacy">{strings.app.legacyCompatible}</option><option value="receiver">{strings.app.receiverModeRecommended}</option></select></label>
-          {aoaSession ? <p className="dialog-footnote">{strings.app.aoaReceiverBackendFixed}</p> : udpBackendFixed && <p className="dialog-footnote">{strings.app.udpUsesReceiver}</p>}
-        </section>
         <section className="settings-group settings-connection-shortcut" aria-labelledby="settings-phone-title">
           <h3 id="settings-phone-title">{strings.app.settingsPhoneApp}</h3>
           <div className="settings-about-actions"><button type="button" disabled={busy} onClick={onOpenReceiverManager}><Smartphone size={15} aria-hidden="true" />{strings.app.phoneApplication}</button></div>

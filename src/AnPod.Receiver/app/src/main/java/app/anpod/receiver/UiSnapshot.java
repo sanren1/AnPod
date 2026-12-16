@@ -7,7 +7,7 @@ import java.util.List;
         public final String operationId, operationState, error;
         public final String bindingFingerprint, backgroundListenerState, backgroundGrantKind, backgroundGrantPersistence;
         public final String pendingAuthorizationRequestId, backgroundAuthorizationError;
-        public final String requestedOutputEngine, actualOutputEngine, outputFallbackReason;
+        public final String actualOutputEngine;
         public final int oboeXrunCount;
         public final int versionCode, networkPort;
         public final long operationGeneration, backgroundGrantRemainingMs, pendingAuthorizationDeadlineElapsedMs;
@@ -24,8 +24,7 @@ import java.util.List;
                 long backgroundGrantRemainingMs,
                 String pendingAuthorizationRequestId, long pendingAuthorizationDeadlineElapsedMs,
                 String backgroundAuthorizationError, P5cDiscovery.SearchSnapshot search,
-                String requestedOutputEngine, String actualOutputEngine, String outputFallbackReason,
-                int oboeXrunCount) {
+                String actualOutputEngine, int oboeXrunCount) {
             this.serviceState = serviceState; this.bindingState = bindingState;
             this.bindingFingerprint = bindingFingerprint;
             this.connectionMethod = connectionMethod; this.playbackMode = playbackMode;
@@ -42,9 +41,7 @@ import java.util.List;
             this.pendingAuthorizationRequestId = pendingAuthorizationRequestId;
             this.pendingAuthorizationDeadlineElapsedMs = pendingAuthorizationDeadlineElapsedMs;
             this.backgroundAuthorizationError = backgroundAuthorizationError;
-            this.requestedOutputEngine = requestedOutputEngine;
             this.actualOutputEngine = actualOutputEngine;
-            this.outputFallbackReason = outputFallbackReason;
             this.oboeXrunCount = oboeXrunCount;
             this.searchActive = search.active; this.searchCandidates = search.candidates;
             this.connectionRequestStatus = search.lastRequestStatus;

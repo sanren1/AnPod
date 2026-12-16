@@ -74,19 +74,16 @@ pub(crate) fn timeline_events(
     }
     if previous.session_generation != next.session_generation
         || previous.session_transport != next.session_transport
-        || previous.session_wireless_protocol != next.session_wireless_protocol
     {
         events.push(event(
             Level::Info,
             "session",
             "session.changed",
             format!(
-                "generation={}->{generation_text} transport={}->{} protocol={}->{}",
+                "generation={}->{generation_text} transport={}->{}",
                 generation(previous.session_generation),
                 text(&previous.session_transport),
                 text(&next.session_transport),
-                text(&previous.session_wireless_protocol),
-                text(&next.session_wireless_protocol),
             ),
         ));
     }
@@ -231,7 +228,6 @@ mod tests {
             state: state.into(),
             transport: "usb".into(),
             session_transport: generation.map(|_| "lan".into()),
-            session_wireless_protocol: generation.map(|_| "udp".into()),
             output: "phone".into(),
             playback_mode: "Balanced".into(),
             audio_quality: "standard".into(),
@@ -295,7 +291,7 @@ mod tests {
                 ),
                 (
                     "session.changed",
-                    "generation=none->7 transport=none->lan protocol=none->udp".to_string()
+                    "generation=none->7 transport=none->lan".to_string()
                 ),
                 (
                     "mode.changed",

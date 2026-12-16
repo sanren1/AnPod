@@ -61,7 +61,7 @@ impl AppState {
         if self.session.lock().await.is_some() {
             return;
         }
-        let protocol = {
+        {
             let view = self
                 .view
                 .lock()
@@ -72,11 +72,8 @@ impl AppState {
             {
                 return;
             }
-            view.settings.wireless_protocol.clone()
-        };
-        // Filter before decrypting: ADB-wireless Android mode loads no material here.
-        let bindings =
-            self.discovery_bindings(|r| binding_uses_udp(&self.data_dir, &protocol, Some(r)));
+        }
+        let bindings = self.discovery_bindings(|_| true);
         if bindings.is_empty() {
             return;
         }
@@ -100,24 +97,45 @@ impl AppState {
         if due.is_empty() {
             return;
         }
-        let Some(interface) = self.preferred_interface() else {
+        let probe_interfaces = self.presence_interfaces();
+        if probe_interfaces.is_empty() {
             return;
-        };
+        }
         let due_bindings: Vec<discovery::DiscoveryBinding> = bindings
             .into_iter()
             .filter(|binding| due.iter().any(|reference| reference == &binding.reference))
             .collect();
-        let targets = discovery::probe_targets(&interface);
         let cancellation = CancellationToken::new();
         let outcome = tokio::task::spawn_blocking(move || {
-            discovery::discover_on_interface(
-                &interface,
-                &targets,
-                cached_default,
-                &due_bindings,
-                Duration::from_millis(900),
-                &cancellation,
-            )
+            let mut found = Vec::new();
+            for interface in &probe_interfaces {
+                let targets = discovery::probe_targets(interface);
+                if let Ok(candidates) = discovery::discover_on_interface(
+                    interface,
+                    &targets,
+                    cached_default,
+                    &due_bindings,
+                    Duration::from_millis(700),
+                    &cancellation,
+                ) {
+                    for candidate in candidates {
+                        if !found.iter().any(|existing: &discovery::Candidate| {
+                            existing.endpoint == candidate.endpoint
+                                && existing.binding_reference == candidate.binding_reference
+                        }) {
+                            found.push(candidate);
+                        }
+                    }
+                }
+                if due_bindings.iter().all(|binding| {
+                    found.iter().any(|candidate| {
+                        candidate.binding_reference.as_deref() == Some(binding.reference.as_str())
+                    })
+                }) {
+                    break;
+                }
+            }
+            Ok::<Vec<discovery::Candidate>, String>(found)
         })
         .await;
         let now = Instant::now();
@@ -141,12 +159,28 @@ impl AppState {
         }
     }
 
+    /// Routed private interfaces to probe for presence, ordered with physical Wi-Fi/Ethernet
+    /// adapters first (capped to avoid stalling on large virtual adapter lists).
+    fn presence_interfaces(&self) -> Vec<Ipv4Interface> {
+        let Ok(interfaces) = self.network_interfaces() else {
+            return Vec::new();
+        };
+        let mut routed: Vec<Ipv4Interface> = interfaces
+            .into_iter()
+            .filter(|item| {
+                item.address.is_private()
+                    && !item.address.is_link_local()
+                    && !item.gateways.is_empty()
+            })
+            .collect();
+        routed.truncate(3);
+        routed
+    }
+
     /// First private interface with a default route; the presence prober needs one
     /// without asking the user, and a routed interface is the only useful guess.
     pub(crate) fn preferred_interface(&self) -> Option<Ipv4Interface> {
-        self.network_interfaces().ok()?.into_iter().find(|item| {
-            item.address.is_private() && !item.address.is_link_local() && !item.gateways.is_empty()
-        })
+        self.presence_interfaces().into_iter().next()
     }
 
     /// Binding secrets used to authenticate discovery replies. Unreadable bindings are
@@ -461,14 +495,8 @@ impl AppState {
         };
         let references = self.receiver_binding_references()?;
         let binding = automatic_reception_binding(&references, selected_binding)?;
-        if !settings.preferred_transport.eq_ignore_ascii_case("wifi")
-            || !binding_uses_udp(
-                &self.data_dir,
-                &settings.wireless_protocol,
-                binding.as_deref(),
-            )
-        {
-            return Err("请先将无线连接方式明确设为 UDP，再允许 Receiver 发起连接请求。".into());
+        if !settings.preferred_transport.eq_ignore_ascii_case("wifi") {
+            return Err("请先将连接方式切换到无线，再允许手机发起连接请求。".into());
         }
         if active {
             return Err("活动会话期间不能更改无线连接请求监听。".into());
@@ -570,13 +598,8 @@ impl AppState {
                 .settings
                 .preferred_transport
                 .eq_ignore_ascii_case("wifi")
-                || !binding_uses_udp(
-                    &self.data_dir,
-                    &view.settings.wireless_protocol,
-                    Some(binding_ref),
-                )
             {
-                return Err("无线连接方式已更改；请先明确选择 UDP 并重新允许连接。".into());
+                return Err("连接方式已更改；请先切换到无线并重新允许连接。".into());
             }
             if view.session_active {
                 return Err("已有活动会话；请先断开后再接受连接请求。".into());

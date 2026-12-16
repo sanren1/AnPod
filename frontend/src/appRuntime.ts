@@ -16,26 +16,17 @@ export const effectiveWiredMode = (saved: Snapshot["settings"]["wiredMode"], dev
 // With a tablet attached the picker lists devices even in USB Direct mode, so the tablet stays choosable.
 export const pickerOpensUsbDirect = (snapshot: Snapshot, wiredMode: Snapshot["settings"]["wiredMode"]) =>
   snapshot.connectionTransport === "usb" && wiredMode === "aoa" && !snapshot.devices.some(device => isHarmony(device));
-export const byTransport = (snapshot: Snapshot) => {
-  const deviceTransport = snapshot.connectionTransport === "usb" ? "usb" : snapshot.settings.wirelessProtocol === "adb" ? "wifi" : null;
-  return deviceTransport ? snapshot.devices.filter(device => device.transport === deviceTransport || device.transport === "unknown") : [];
-};
+export const byTransport = (snapshot: Snapshot) =>
+  snapshot.connectionTransport === "usb"
+    ? snapshot.devices.filter(device => device.transport === "usb" || device.transport === "unknown")
+    : [];
 export const hasActiveSession = (snapshot: Snapshot | null) => !!snapshot && (!!snapshot.sessionSerial || !!snapshot.sessionReceiverBinding || snapshot.sessionConnectionTransport !== null);
-// `wirelessProtocol` is the effective one: a tablet target plays over UDP whatever is saved.
-export const canSetAudioQuality = (snapshot: Snapshot, quality: Snapshot["settings"]["audioQuality"], wirelessProtocol = snapshot.settings.wirelessProtocol) => {
-  const settings = snapshot.settings;
-  const adbQualityOnly = settings.audioBackend === "legacy" && (snapshot.sessionTransport === "aoa" ? false : snapshot.sessionConnectionTransport !== null
-    ? snapshot.sessionConnectionTransport === "usb" && settings.wiredMode !== "aoa"
-      || snapshot.sessionConnectionTransport === "wireless" && snapshot.sessionWirelessProtocol === "adb"
-      : snapshot.connectionTransport === "usb" ? settings.wiredMode !== "aoa" : wirelessProtocol === "adb");
-  return snapshot.canChangeModes && (!adbQualityOnly || quality === "standard");
-};
-export const connectionLabel = (transport: Snapshot["connectionTransport"] | Snapshot["sessionConnectionTransport"], protocol: Snapshot["sessionWirelessProtocol"] | null) =>
+export const canSetAudioQuality = (snapshot: Snapshot) => snapshot.canChangeModes;
+export const connectionLabel = (transport: Snapshot["connectionTransport"] | Snapshot["sessionConnectionTransport"]) =>
   transport === "usb" ? strings.connection.usb : transport === "usbDirect" ? strings.connection.usbDirect
-    : transport === "wireless" ? protocol === "udp" ? strings.connection.udp : strings.connection.adb : strings.connection.unknown;
-export const intendedConnectionLabel = (snapshot: Snapshot) => connectionLabel(snapshot.connectionTransport,
-  snapshot.connectionTransport === "wireless" ? snapshot.settings.wirelessProtocol : null);
-export const actualConnectionLabel = (snapshot: Snapshot) => connectionLabel(snapshot.sessionConnectionTransport, snapshot.sessionWirelessProtocol);
+    : transport === "wireless" ? strings.connection.udp : strings.connection.unknown;
+export const intendedConnectionLabel = (snapshot: Snapshot) => connectionLabel(snapshot.connectionTransport);
+export const actualConnectionLabel = (snapshot: Snapshot) => connectionLabel(snapshot.sessionConnectionTransport);
 // Phone model per binding reference, from receiver_binding_profiles; bindings saved before models were recorded have none.
 const bindingModels = new Map<string, string>();
 export const rememberBindingModels = (profiles: Record<string, { model?: string | null }>) => {
@@ -62,8 +53,6 @@ export const offerBindingFor = (offers: { automaticBinding?: string | null }, re
 export const offerRowFor = (offer: { endpoint: string }, listenerRow: string | null, rowRefs: string[], presence: { bindingReference: string; lastAddress: string | null }[]) =>
   !listenerRow ? null : rowRefs.length === 1 ? listenerRow
     : presence.find(entry => entry.bindingReference === listenerRow)?.lastAddress === offer.endpoint.split(":")[0] ? listenerRow : null;
-export const bindingWirelessProtocol = (saved: Snapshot["settings"]["wirelessProtocol"], profiles: Record<string, { platform?: string }>, reference: string | null | undefined) =>
-  reference && profiles[reference]?.platform === "harmony" ? "udp" : saved;
 export const harmonyBindingReferences = (profiles: Record<string, { platform?: string }>) =>
   Object.keys(profiles).filter(reference => profiles[reference].platform === "harmony");
 export const bindingLabel = (reference: string | null | undefined) => (reference && bindingModels.get(reference)) || strings.connection.pairedReceiver;

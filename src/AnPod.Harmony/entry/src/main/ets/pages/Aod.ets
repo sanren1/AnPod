@@ -43,7 +43,6 @@ struct Aod {
   private dragY: number = 0;
   private lastVolumeMove: number = -1;
   private savedWindow?: window.Window;
-  private savedBrightness: number = -1;
   private savedKeepOn: boolean = false;
   private savedOrientation: window.Orientation = window.Orientation.UNSPECIFIED;
   private visibleBars: window.SpecificSystemBar[] = [];
@@ -105,7 +104,6 @@ struct Aod {
       if (!this.active) return;
       const properties = win.getWindowProperties();
       this.savedWindow = win;
-      this.savedBrightness = properties.brightness;
       this.savedKeepOn = properties.isKeepScreenOn;
       this.savedOrientation = win.getPreferredOrientation();
       this.visibleBars = [];
@@ -116,14 +114,13 @@ struct Aod {
       await win.setPreferredOrientation(window.Orientation.AUTO_ROTATION_LANDSCAPE)  // AOD is always landscape
         .catch((e: Error) => console.error('AOD orientation: ' + e.message.slice(0, 200)));
       await win.setWindowKeepScreenOn(true);
-      await win.setWindowBrightness(properties.brightness < 0 ? 0.08 : Math.min(0.08, properties.brightness));
       await Promise.all(this.visibleBars.map((bar: window.SpecificSystemBar) =>
         win.setSpecificSystemBarEnabled(bar, false).catch((e: Error) =>
           console.warn('AOD system bar ' + bar + ': ' + e.message.slice(0, 200)))));
     } else if (this.savedWindow !== undefined) {
       const win = this.savedWindow;
       this.savedWindow = undefined;
-      const changes = [win.setWindowBrightness(this.savedBrightness), win.setWindowKeepScreenOn(this.savedKeepOn),
+      const changes = [win.setWindowKeepScreenOn(this.savedKeepOn),
         win.setPreferredOrientation(this.savedOrientation).catch((e: Error) => console.error('AOD orientation: ' + e.message.slice(0, 200)))];
       for (const bar of this.visibleBars) changes.push(win.setSpecificSystemBarEnabled(bar, true));
       await Promise.all(changes);

@@ -377,11 +377,6 @@ pub(crate) fn load_binding_profile(data_dir: &Path, reference: &str) -> BindingP
         .unwrap_or_default()
 }
 
-pub(crate) fn binding_uses_udp(data_dir: &Path, saved: &str, reference: Option<&str>) -> bool {
-    saved == "udp"
-        || reference.is_some_and(|r| load_binding_profile(data_dir, r).platform == "harmony")
-}
-
 /// Applies `change` and writes the profile only when it differs from what is stored.
 pub(crate) fn update_binding_profile(
     data_dir: &Path,
@@ -645,30 +640,6 @@ pub(crate) async fn drain_output_presence<R: tokio::io::AsyncRead + Unpin>(mut r
     present
 }
 
-pub(crate) async fn capture_child_output<R>(
-    reader: R,
-    stream: &'static str,
-    tail: Arc<Mutex<VecDeque<String>>>,
-) where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let entry = format!("{stream}: {line}");
-        if safe_android_diagnostic(&entry) {
-            crate::applog::info("android", "server_output", &line);
-        }
-        let mut tail = tail
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tail.push_back(entry);
-        while tail.len() > 100 {
-            tail.pop_front();
-        }
-    }
-}
-
 pub(crate) fn safe_android_diagnostic(line: &str) -> bool {
     let line = line
         .strip_prefix("stdout: ")
@@ -840,30 +811,6 @@ pub(crate) fn parse_getprop(text: &str) -> HashMap<String, String> {
         .collect()
 }
 
-pub(crate) fn normalize_endpoint(value: &str) -> Result<String, String> {
-    let value = value.trim().trim_start_matches("tcp:");
-    let (host, port) = value.rsplit_once(':').ok_or("地址格式应为 IPv4:端口。")?;
-    host.parse::<std::net::Ipv4Addr>()
-        .map_err(|_| "地址格式应为 IPv4:端口。")?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err("端口需为 1–65535。".into());
-    }
-    let port: u16 = port.parse().map_err(|_| "端口需为 1–65535。")?;
-    if port == 0 {
-        return Err("端口需为 1–65535。".into());
-    }
-    Ok(format!("{host}:{port}"))
-}
-
-pub(crate) fn normalize_mdns_instance(value: &str) -> String {
-    value
-        .trim()
-        .trim_end_matches('.')
-        .replace("._adb-tls-pairing._tcp", "")
-        .replace("._adb-tls-connect._tcp", "")
-        .replace("._adb._tcp", "")
-}
-
 pub(crate) fn validate_audio_quality(value: &str) -> Result<(), String> {
     match value {
         "standard" | "hifi" | "hires" => Ok(()),
@@ -888,20 +835,6 @@ pub(crate) fn normalize_settings(mut settings: AppSettings) -> AppSettings {
         _ => "Usb".into(),
     };
     settings.wired_mode = normalize_wired_mode(&settings.wired_mode).into();
-    settings.wireless_protocol = if settings.wireless_protocol.is_empty() {
-        if settings.preferred_transport == "Wifi" {
-            "adb"
-        } else {
-            "udp"
-        }
-        .into()
-    } else {
-        normalize_wireless_protocol(&settings.wireless_protocol).into()
-    };
-    settings.audio_backend = normalize_audio_backend(&settings.audio_backend).into();
-    if legacy_standard_only(&settings) {
-        settings.audio_quality = "standard".into();
-    }
     settings.playback_mode = match settings.playback_mode.to_ascii_lowercase().as_str() {
         "lowlatency" | "low_latency" => "LowLatency".into(),
         _ => "Balanced".into(),
@@ -921,13 +854,6 @@ pub(crate) fn normalize_transport(value: &str) -> &'static str {
         "Usb"
     }
 }
-pub(crate) fn normalize_wireless_protocol(value: &str) -> &'static str {
-    if value.eq_ignore_ascii_case("adb") {
-        "adb"
-    } else {
-        "udp"
-    }
-}
 pub(crate) fn normalize_wired_mode(value: &str) -> &'static str {
     if value.eq_ignore_ascii_case("aoa") {
         "aoa"
@@ -935,53 +861,21 @@ pub(crate) fn normalize_wired_mode(value: &str) -> &'static str {
         "adb"
     }
 }
-/// Legacy ADB playback is Standard only; a HarmonyOS wireless target plays over UDP instead.
-pub(crate) fn legacy_standard_only(settings: &AppSettings) -> bool {
-    !(settings.harmony_wireless && settings.preferred_transport == "Wifi")
-        && adb_transport_enabled(settings)
-        && settings.audio_backend == "legacy"
-}
-pub(crate) fn adb_transport_enabled(settings: &AppSettings) -> bool {
-    if settings.preferred_transport == "Wifi" {
-        settings.wireless_protocol == "adb"
-    } else {
-        settings.wired_mode == "adb"
-    }
-}
-pub(crate) fn normalize_audio_backend(value: &str) -> &'static str {
-    if value.eq_ignore_ascii_case("legacy") {
-        "legacy"
-    } else {
-        "receiver"
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReconfigureSelection {
     Playback,
-    AudioBackend,
     Usb,
-    WirelessAdb,
     WirelessUdp,
-}
-pub(crate) fn wireless_adb_enabled(settings: &AppSettings) -> bool {
-    settings.wireless_protocol == "adb"
 }
 pub(crate) fn reconfigure_selection(
     kind: &str,
     value: &str,
-    settings: &AppSettings,
+    _settings: &AppSettings,
 ) -> Result<ReconfigureSelection, String> {
     match (kind, value) {
         ("playback", "balanced" | "lowLatency") => Ok(ReconfigureSelection::Playback),
-        ("audioBackend", "receiver" | "legacy") => Ok(ReconfigureSelection::AudioBackend),
         ("transport", "usb") => Ok(ReconfigureSelection::Usb),
-        ("transport", "wireless" | "wifi") => Ok(if settings.wireless_protocol == "adb" {
-            ReconfigureSelection::WirelessAdb
-        } else {
-            ReconfigureSelection::WirelessUdp
-        }),
-        ("wirelessProtocol", "udp") => Ok(ReconfigureSelection::WirelessUdp),
-        ("wirelessProtocol", "adb") => Ok(ReconfigureSelection::WirelessAdb),
+        ("transport", "wireless" | "wifi") => Ok(ReconfigureSelection::WirelessUdp),
         _ => Err("未知的连接或播放模式。".into()),
     }
 }
@@ -996,14 +890,7 @@ pub(crate) fn session_connection_transport(transport: &str) -> Option<&'static s
     match transport {
         "usb" => Some("usb"),
         "aoa" => Some("usbDirect"),
-        "wifi" | "lan" => Some("wireless"),
-        _ => None,
-    }
-}
-pub(crate) fn session_wireless_protocol(transport: &str) -> Option<&'static str> {
-    match transport {
-        "wifi" => Some("adb"),
-        "lan" => Some("udp"),
+        "lan" => Some("wireless"),
         _ => None,
     }
 }

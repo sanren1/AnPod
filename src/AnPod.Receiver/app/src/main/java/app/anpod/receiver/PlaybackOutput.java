@@ -1,12 +1,10 @@
 package app.anpod.receiver;
 
-import android.media.AudioTrack;
 import java.io.IOException;
 
 /** One session's output endpoint. All writes are called by its audio worker. */
 interface PlaybackOutput extends AutoCloseable {
     String engine();
-    AudioTrack audioTrack();
     int sampleRate();
     int channels();
     int formatCode();

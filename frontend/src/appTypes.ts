@@ -9,7 +9,6 @@ export type Settings = {
   schemaVersion: number; lastDeviceId: string | null;
   minimizeToTray: boolean; launchAtLogin: boolean; preferredTransport: "Usb" | "Wifi";
   wiredMode: "adb" | "aoa"; lastUsbDirectTargetId: string | null; lastUsbDirectBindingReference: string | null;
-  wirelessProtocol: "udp" | "adb"; audioBackend: "receiver" | "legacy";
   lastWirelessEndpoint: string | null;
   lastReceiverEndpoint: string | null;
   audioQuality: "standard" | "hifi" | "hires";
@@ -31,7 +30,7 @@ export type Snapshot = {
   message: string; deviceName: string | null; devices: Device[]; selectedSerial: string | null; sessionSerial: string | null;
   sessionReceiverBinding: string | null; sessionTransport: Device["transport"] | "lan" | "aoa" | null;
   sessionGeneration: number | null;
-  sessionConnectionTransport: "usb" | "wireless" | "usbDirect" | null; sessionWirelessProtocol: "udp" | "adb" | null;
+  sessionConnectionTransport: "usb" | "wireless" | "usbDirect" | null;
   sessionAndroidVersion: string | null; connectionTransport: "usb" | "wireless"; transport: "usb" | "wifi";
   presence: PresenceEntry[];
   sessionCapabilities: ReceiverCapabilities | null; wirelessConnectionOffers: HostDiscoverySnapshot;
@@ -94,12 +93,12 @@ export type BackgroundTrustStatus = {
 };
 export type OperationResult = { success: boolean; message: string; snapshot: Snapshot };
 
-export type Panel = "device" | "settings" | "audio" | "pair" | "network" | "receiver" | "setup" | "aoa" | "help" | "diagnostics";
-export type ConfirmRequest = { kind: "transport" | "wirelessProtocol" | "audioBackend" | "playback" | "wiredMode" | "device" | "network" | "receiverUsb" | "aoa"; value: string };
+export type Panel = "device" | "settings" | "audio" | "network" | "receiver" | "setup" | "aoa" | "help" | "diagnostics";
+export type ConfirmRequest = { kind: "transport" | "playback" | "wiredMode" | "device" | "network" | "receiverUsb" | "aoa"; value: string };
 
 export type ConnectionTarget = {
   platform: string;
-  route: "usbAdb" | "wifiAdb" | "aoa" | "udp" | "hdc";
+  route: "usbAdb" | "aoa" | "udp" | "hdc";
   backend?: string | null;
   serial?: string | null;
   bindingReference?: string | null;

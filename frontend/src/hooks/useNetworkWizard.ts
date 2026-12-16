@@ -3,7 +3,7 @@ import type { RefObject } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { preflight, preflightMessage } from "../preflight";
 import { strings } from "../strings";
-import { isDesktop, invokeApp, hasActiveSession, endpointFitsInterface } from "../appRuntime";
+import { isDesktop, invokeApp, hasActiveSession, endpointFitsInterface, sameIpv4Subnet } from "../appRuntime";
 import type { Snapshot, PrivateIpv4Interface, NetworkCandidate, HostDiscoverySnapshot, NetworkStartRequest, OperationResult, Panel, ConfirmRequest } from "../appTypes";
 
 /** Wireless (LAN) connection flow: network dialog state, starting/cancelling a network start, and the
@@ -210,7 +210,15 @@ export function useNetworkWizard({ active, apply, bindingProfiles, cancelOperati
     if (!selectedBinding && !bindingWasSpecified && availableBinding(snapshotBinding)) selectedBinding = snapshotBinding!;
     if (!selectedAddress && !addressWasSpecified && availableAddress(rememberedChoice?.localAddress)) selectedAddress = rememberedChoice!.localAddress;
     if (!selectedBinding && !bindingWasSpecified && availableBinding(rememberedChoice?.bindingReference)) selectedBinding = rememberedChoice!.bindingReference;
-    if (!selectedAddress && !addressWasSpecified && !addressChoiceInvalidated && availableInterfaces.length === 1) selectedAddress = availableInterfaces[0].address;
+    if (!selectedAddress && !addressWasSpecified && !addressChoiceInvalidated && availableInterfaces.length > 0) {
+      const peerAddress = (snapshot?.presence ?? []).find(entry =>
+        (selectedBinding ? entry.bindingReference === selectedBinding : entry.online) && entry.lastAddress
+      )?.lastAddress;
+      const matching = peerAddress
+        ? availableInterfaces.find(iface => sameIpv4Subnet(iface.address, iface.prefixLength, peerAddress, iface.prefixLength))
+        : undefined;
+      selectedAddress = matching?.address ?? availableInterfaces[0].address;
+    }
     if (!selectedBinding && !bindingWasSpecified && !bindingChoiceInvalidated && availableBindings.length === 1) selectedBinding = availableBindings[0];
     return { selectedAddress, selectedBinding, addressChoiceInvalidated, bindingChoiceInvalidated, availableInterfaces, availableBindings };
   };

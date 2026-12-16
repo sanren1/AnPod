@@ -12,7 +12,6 @@ mod network_ops;
 mod receiver_ops;
 pub use receiver_ops::Preflight;
 mod teardown_ops;
-mod wifi_ops;
 
 use crate::receiver::{
     self, PlaybackDiagnostics, ReceiverStatus, StartupDiagnosticsCapture, StartupDiagnosticsExport,
@@ -141,12 +140,8 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     #[serde(default = "usb")]
     pub preferred_transport: String,
-    #[serde(default = "aoa")]
+    #[serde(default = "adb")]
     pub wired_mode: String,
-    #[serde(default)]
-    pub wireless_protocol: String,
-    #[serde(default = "receiver")]
-    pub audio_backend: String,
     #[serde(default)]
     pub last_wireless_endpoint: Option<String>,
     /// Last Receiver control endpoint that accepted a session; probed first on the
@@ -163,10 +158,6 @@ pub struct AppSettings {
     pub playback_mode: String,
     #[serde(default = "system")]
     pub appearance_theme: String,
-    /// In memory only: the quality was chosen for a HarmonyOS wireless target, which always
-    /// plays over UDP, so the saved ADB + legacy pair must not force Standard on it.
-    #[serde(skip)]
-    pub harmony_wireless: bool,
 }
 
 fn schema_version() -> u32 {
@@ -178,15 +169,8 @@ fn yes() -> bool {
 fn usb() -> String {
     "Usb".into()
 }
-fn udp() -> String {
-    "udp".into()
-}
-
-fn aoa() -> String {
-    "aoa".into()
-}
-fn receiver() -> String {
-    "receiver".into()
+fn adb() -> String {
+    "adb".into()
 }
 fn standard() -> String {
     "standard".into()
@@ -207,9 +191,7 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             launch_at_login: false,
             preferred_transport: usb(),
-            wired_mode: "aoa".into(),
-            wireless_protocol: udp(),
-            audio_backend: receiver(),
+            wired_mode: adb(),
             last_wireless_endpoint: None,
             last_receiver_endpoint: None,
             last_usb_direct_target_id: None,
@@ -217,7 +199,6 @@ impl Default for AppSettings {
             audio_quality: standard(),
             playback_mode: balanced(),
             appearance_theme: system(),
-            harmony_wireless: false,
         }
     }
 }
@@ -350,7 +331,6 @@ pub struct AppSnapshot {
     pub session_generation: Option<u64>,
     pub session_transport: Option<String>,
     pub session_connection_transport: Option<String>,
-    pub session_wireless_protocol: Option<String>,
     pub session_capabilities: Option<ReceiverCapabilities>,
     pub playback_diagnostics: Option<PlaybackDiagnostics>,
     pub negotiated_audio_format: Option<NegotiatedAudioFormat>,
@@ -398,14 +378,12 @@ pub struct DiagnosticsExport {
     pub transport: String,
     pub connection_transport: String,
     pub session_transport: Option<String>,
-    pub session_wireless_protocol: Option<String>,
     pub output: String,
     pub playback_mode: String,
     pub audio_quality: String,
     pub negotiated_audio_format: Option<NegotiatedAudioFormat>,
     pub windows_mix_format: Option<WindowsMixFormat>,
     pub android_output_format: Option<AndroidOutputFormat>,
-    pub audio_backend: String,
     pub audio_bitrate_bps: Option<u64>,
     pub session_capabilities: Option<ReceiverCapabilities>,
     pub playback: Option<PlaybackDiagnostics>,
@@ -427,7 +405,6 @@ pub struct DiagnosticsTimelineSample {
     pub state: String,
     pub transport: String,
     pub session_transport: Option<String>,
-    pub session_wireless_protocol: Option<String>,
     pub output: String,
     pub playback_mode: String,
     pub audio_quality: String,
@@ -556,14 +533,12 @@ fn diagnostics_export(snapshot: &AppSnapshot, timeline: DiagnosticsTimeline) -> 
         transport: snapshot.transport.clone(),
         connection_transport: snapshot.connection_transport.clone(),
         session_transport: snapshot.session_transport.clone(),
-        session_wireless_protocol: snapshot.session_wireless_protocol.clone(),
         output: snapshot.output.clone(),
         playback_mode: snapshot.settings.playback_mode.clone(),
         audio_quality: snapshot.settings.audio_quality.clone(),
         negotiated_audio_format: snapshot.negotiated_audio_format.clone(),
         windows_mix_format: snapshot.windows_mix_format.clone(),
         android_output_format: snapshot.android_output_format.clone(),
-        audio_backend: snapshot.settings.audio_backend.clone(),
         audio_bitrate_bps: snapshot.audio_bitrate_bps,
         session_capabilities: snapshot.session_capabilities.clone(),
         playback: snapshot.playback_diagnostics.clone(),
@@ -947,11 +922,6 @@ pub(crate) struct ActiveOperation {
     receiver_preemptible: bool,
 }
 
-pub(crate) struct ActiveQrOperation {
-    generation: u64,
-    token: CancellationToken,
-}
-
 impl ViewState {
     /// `busy` only counts while connecting or reconnecting, so a terminal path that sets the
     /// state directly cannot leave the UI stuck in "processing" with every action refused.
@@ -994,9 +964,6 @@ pub struct AppState {
     usb_direct_configuration_sequence: AtomicU64,
     recovering: AtomicBool,
     pending_adb_cleanup: Mutex<Vec<PendingAdbCleanup>>,
-    qr_operation: Mutex<Option<ActiveQrOperation>>,
-    qr_generation: AtomicU64,
-    last_pairing_endpoint: Mutex<Option<String>>,
     gate: AsyncMutex<()>,
     session: AsyncMutex<Option<Session>>,
     session_cancel: Mutex<Option<(u64, SessionCancelSignal)>>,
@@ -1011,7 +978,6 @@ pub struct AppState {
     adb_path: PathBuf,
     hdc_path: Option<PathBuf>,
     hdc_server_started: AtomicBool,
-    server_path: PathBuf,
     receiver_apk_path: PathBuf,
     receiver_metadata_path: PathBuf,
     presence: Mutex<PresenceTracker>,
@@ -1030,9 +996,6 @@ fn prepare_audio_settings(
     let mut candidate = current.clone();
     candidate.audio_quality = audio_quality.into();
     candidate.playback_mode = playback_mode.into();
-    if legacy_standard_only(&candidate) && candidate.audio_quality != "standard" {
-        return Err("ADB 连接仅支持标准音质。".into());
-    }
     let candidate = normalize_settings(candidate);
     if candidate.audio_quality != "standard" {
         let profile = audio_quality_profile(&candidate.audio_quality).ok_or("所选音质不可用。")?;
@@ -1047,7 +1010,6 @@ fn merge_audio_preferences(current: &AppSettings, requested: &AppSettings) -> Ap
     let mut settings = current.clone();
     settings.audio_quality = requested.audio_quality.clone();
     settings.playback_mode = requested.playback_mode.clone();
-    settings.harmony_wireless = requested.harmony_wireless;
     normalize_settings(settings)
 }
 
@@ -1236,26 +1198,24 @@ impl AppState {
             .unwrap_or_else(env::temp_dir)
             .join("AnPod");
         #[cfg(debug_assertions)]
-        let (adb_path, server_path, receiver_apk_path, receiver_metadata_path, audio_path) = {
+        let (adb_path, receiver_apk_path, receiver_metadata_path, audio_path) = {
             let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             let deps = root.join("../deps");
             (
                 deps.join("adb.exe"),
-                deps.join("server"),
                 deps.join("receiver.apk"),
                 deps.join("receiver.json"),
                 deps.join("audio_capture.dll"),
             )
         };
         #[cfg(not(debug_assertions))]
-        let (adb_path, server_path, receiver_apk_path, receiver_metadata_path, audio_path) = {
+        let (adb_path, receiver_apk_path, receiver_metadata_path, audio_path) = {
             let app_dir = env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .unwrap_or_default();
             (
                 app_dir.join("adb.exe"),
-                app_dir.join("server"),
                 app_dir.join("receiver.apk"),
                 app_dir.join("receiver.json"),
                 app_dir.join("audio_capture.dll"),
@@ -1293,9 +1253,6 @@ impl AppState {
             usb_direct_configuration_sequence: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
             pending_adb_cleanup: Mutex::new(Vec::new()),
-            qr_operation: Mutex::new(None),
-            qr_generation: AtomicU64::new(0),
-            last_pairing_endpoint: Mutex::new(None),
             gate: AsyncMutex::new(()),
             session: AsyncMutex::new(None),
             session_cancel: Mutex::new(None),
@@ -1319,7 +1276,6 @@ impl AppState {
                 )
             },
             hdc_server_started: AtomicBool::new(false),
-            server_path,
             receiver_apk_path,
             receiver_metadata_path,
             presence: Mutex::new(PresenceTracker::default()),
@@ -1418,11 +1374,6 @@ impl AppState {
                 .as_deref()
                 .and_then(session_connection_transport)
                 .map(str::to_owned),
-            session_wireless_protocol: view
-                .session_transport
-                .as_deref()
-                .and_then(session_wireless_protocol)
-                .map(str::to_owned),
             session_capabilities: view.session_capabilities.clone(),
             playback_diagnostics: view.playback_diagnostics.clone(),
             negotiated_audio_format: snapshot_negotiated_audio_format(
@@ -1509,7 +1460,7 @@ impl AppState {
         let session = self.session.lock().await;
         let snapshot = self.snapshot();
         self.remember_binding_version(&snapshot);
-        let (session_generation, session_transport, session_wireless_protocol, playback, queue) =
+        let (session_generation, session_transport, playback, queue) =
             if let Some(active) = session.as_ref() {
                 if !diagnostics_generation_is_consistent(
                     Some(active.generation),
@@ -1541,7 +1492,6 @@ impl AppState {
                 (
                     Some(active.generation),
                     snapshot.session_transport.clone(),
-                    snapshot.session_wireless_protocol.clone(),
                     playback,
                     queue,
                 )
@@ -1549,7 +1499,7 @@ impl AppState {
                 if !diagnostics_generation_is_consistent(None, snapshot.session_generation) {
                     return;
                 }
-                (None, None, None, None, None)
+                (None, None, None, None)
             };
         drop(session);
         let now = Instant::now();
@@ -1577,7 +1527,6 @@ impl AppState {
             state: snapshot.state,
             transport: snapshot.transport,
             session_transport,
-            session_wireless_protocol,
             output: snapshot.output,
             playback_mode: snapshot.settings.playback_mode,
             audio_quality: snapshot.settings.audio_quality,
@@ -2111,28 +2060,11 @@ impl AppState {
                     _ => return Err("transport 必须为 usb 或 wireless。".into()),
                 }
             }
-            "wirelessProtocol" => {
-                settings.wireless_protocol = match value.as_str().ok_or("无效无线协议")? {
-                    value if value.eq_ignore_ascii_case("udp") => "udp".into(),
-                    value if value.eq_ignore_ascii_case("adb") => "adb".into(),
-                    _ => return Err("无线协议必须为 udp 或 adb。".into()),
-                }
-            }
-            "audioBackend" => {
-                settings.audio_backend = match value.as_str().ok_or("无效 Receiver 后端")? {
-                    value if value.eq_ignore_ascii_case("receiver") => "receiver".into(),
-                    value if value.eq_ignore_ascii_case("legacy") => "legacy".into(),
-                    _ => return Err("Receiver 后端必须为 receiver 或 legacy。".into()),
-                }
-            }
             "audioQuality" => {
                 let quality = value
                     .as_str()
                     .ok_or("无效音质设置 / Invalid audio quality")?;
                 validate_audio_quality(quality)?;
-                if legacy_standard_only(&settings) && quality != "standard" {
-                    return Err("ADB连接仅支持标准音质。".into());
-                }
                 settings.audio_quality = quality.into();
             }
             "playbackMode" => {
@@ -2145,20 +2077,8 @@ impl AppState {
             }
             _ => return Err("未知设置项。".into()),
         }
-        if matches!(
-            key,
-            "transport" | "preferredTransport" | "wiredMode" | "wirelessProtocol" | "audioBackend"
-        ) {
-            settings.harmony_wireless = false;
-        }
-        if legacy_standard_only(&settings) {
-            settings.audio_quality = "standard".into();
-        }
         let settings = normalize_settings(settings);
-        if matches!(
-            key,
-            "transport" | "preferredTransport" | "wiredMode" | "wirelessProtocol"
-        ) {
+        if matches!(key, "transport" | "preferredTransport" | "wiredMode") {
             self.host_offer_listener
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -84,8 +84,6 @@ impl AppState {
         };
         let actual = if connects_over_hdc(&device) {
             "hdc"
-        } else if device.transport == "wifi" {
-            "wifiAdb"
         } else {
             "usbAdb"
         };
@@ -100,7 +98,7 @@ impl AppState {
                 "offline"
             }));
         }
-        if route == "hdc" || target.backend.as_deref() == Some("legacy") {
+        if route == "hdc" {
             return Ok(Preflight::new("ready"));
         }
         let Some(version) =
@@ -129,8 +127,6 @@ impl AppState {
         )?;
         if version < bundled {
             result.status = "upgrade".into();
-        } else if route == "wifiAdb" && self.receiver_binding_choices(true)?.is_empty() {
-            result.status = "pair".into();
         } else if !bootstrap {
             use receiver::AdbBindingError;
             match receiver::adb_binding_material(
@@ -267,6 +263,47 @@ impl AppState {
             receiver::InstallProgressStage::Failed
         });
         result
+    }
+
+    #[cfg(windows)]
+    pub async fn pair_usb_receiver(&self, serial: &str) -> Result<String, String> {
+        let (generation, token, _guard) = self.begin_receiver_operation(false).await?;
+        let result = async {
+            token_check(&token)?;
+            let reference = receiver::binding_reference(&self.adb_path, serial, &token).await?;
+            let path = binding_store_path(&self.data_dir, &reference)?;
+            receiver::provision(
+                &self.adb_path,
+                serial,
+                &self.receiver_apk_path,
+                &self.receiver_metadata_path,
+                &path,
+                &token,
+            )
+            .await?;
+            let model = self
+                .view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .devices
+                .iter()
+                .find(|device| device.serial == serial)
+                .map(|device| device.display_name.clone());
+            if let Some(model) = model.filter(|model| !model.is_empty()) {
+                let _ = update_binding_profile(&self.data_dir, &reference, |profile| {
+                    profile.model = Some(model);
+                });
+            }
+            Ok(reference)
+        }
+        .await;
+        self.finish_operation(generation);
+        result
+    }
+
+    #[cfg(not(windows))]
+    pub async fn pair_usb_receiver(&self, _serial: &str) -> Result<String, String> {
+        Err("USB 配对仅在 Windows 上可用。".into())
     }
 
     pub async fn receiver_upgrade_usb(

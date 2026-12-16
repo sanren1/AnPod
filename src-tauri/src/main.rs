@@ -201,43 +201,6 @@ fn update_setting(
 }
 
 #[tauri::command]
-async fn connect_wifi(
-    state: State<'_, AppState>,
-    endpoint: String,
-) -> Result<OperationResult, String> {
-    state.connect_wifi(&endpoint).await
-}
-
-#[tauri::command]
-async fn pair_wifi(
-    state: State<'_, AppState>,
-    endpoint: String,
-    code: String,
-) -> Result<OperationResult, String> {
-    state.pair_wifi(&endpoint, &code).await
-}
-
-#[tauri::command]
-async fn discover_wifi(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    state.discover_wifi().await
-}
-
-#[tauri::command]
-fn qr_credentials(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    state.qr_credentials()
-}
-
-#[tauri::command]
-async fn pair_qr(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    instance_name: String,
-    password: String,
-) -> Result<OperationResult, String> {
-    state.pair_qr(&app, instance_name, password).await
-}
-
-#[tauri::command]
 async fn receiver_status(
     state: State<'_, AppState>,
     serial: String,
@@ -271,6 +234,11 @@ async fn receiver_installed_version(
     serial: String,
 ) -> Result<Option<u32>, String> {
     state.receiver_installed_version(&serial).await
+}
+
+#[tauri::command]
+async fn pair_usb_receiver(state: State<'_, AppState>, serial: String) -> Result<String, String> {
+    log_command_error("pair_usb_receiver", state.pair_usb_receiver(&serial).await)
 }
 
 #[tauri::command]
@@ -466,11 +434,6 @@ async fn accept_wireless_connection_offer(
             .accept_wireless_connection_offer(&app, &offer_id, &binding_reference)
             .await,
     )
-}
-
-#[tauri::command]
-fn cancel_qr_pairing(state: State<'_, AppState>) {
-    state.cancel_qr_pairing();
 }
 
 #[tauri::command]
@@ -736,16 +699,12 @@ fn main() {
             set_output,
             cancel_operation,
             update_setting,
-            connect_wifi,
-            pair_wifi,
-            discover_wifi,
-            qr_credentials,
-            pair_qr,
             receiver_status,
             receiver_installed_version,
             preflight_connection,
             receiver_binding_profiles,
             answer_harmony_pairing,
+            pair_usb_receiver,
             receiver_install,
             receiver_upgrade_usb,
             receiver_start,
@@ -764,7 +723,6 @@ fn main() {
             revoke_background_trust,
             set_wireless_connection_offers,
             accept_wireless_connection_offer,
-            cancel_qr_pairing,
             reconfigure_session,
             apply_audio_settings,
             begin_usb_direct_configuration,

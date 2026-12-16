@@ -9,10 +9,10 @@ type Step = 1 | 2 | 3;
 export function NetworkSetupWizard({
   step, stepRef, setStep, busy, serial, setSerial, onReceiverSerialChange, usbDevices, unauthorizedUsb, onRefreshDevices,
   receiverAction, receiverError, receiverStatus, receiverNeedsUpgrade, receiverOperationResult, updateCandidate,
-  candidateLoading, updateCandidateError, canRequestUsbInstall, audioSessionActive, checkReceiver, serialRef,
+  candidateLoading, updateCandidateError, canRequestUsbInstall, audioSessionActive, checkReceiver, serialRef: _serialRef,
   error, alertRef, interfaces, localAddress, setLocalAddress, receiverAddress, setReceiverAddress, receiverInterfaces,
   compatibleReceiverInterfaces, hasValidBootstrapPairs, singleBootstrapPair, localError, loadNetworkInfo, canStart,
-  onInstallOrUpgrade, onClearErrors,
+  onInstallOrUpgrade, onUsbPair, onClearErrors,
 }: {
   step: Step; stepRef: Ref<HTMLDivElement>; setStep: (step: Step) => void; busy: boolean; serial: string;
   setSerial: (serial: string) => void; onReceiverSerialChange: (serial: string) => void; usbDevices: Device[];
@@ -25,12 +25,13 @@ export function NetworkSetupWizard({
   setReceiverAddress: (address: string) => void; receiverInterfaces: ReceiverIpv4Interface[];
   compatibleReceiverInterfaces: ReceiverIpv4Interface[]; hasValidBootstrapPairs: boolean; singleBootstrapPair: boolean; localError: string;
   loadNetworkInfo: () => Promise<void>; canStart: boolean; onInstallOrUpgrade: (kind: "install" | "upgrade") => void;
+  onUsbPair: (serial: string) => Promise<void>;
   onClearErrors: () => void;
 }) {
   const setUpStep = (next: Step) => { setStep(next); onClearErrors(); };
   return <section className="setup-wizard" aria-label={strings.network.setupUsb}>
     <ol className="setup-step-list" aria-label={strings.network.setupSteps}>
-      {([strings.network.setupStepUsb, strings.network.setupStepReceiver, strings.network.setupStepBinding] as const).map((label, index) => {
+      {([strings.network.setupStepUsb, strings.network.setupStepReceiver] as const).map((label, index) => {
         const currentStep = (index + 1) as Step;
         return <li key={label}><button type="button" className="setup-step" aria-current={step === currentStep ? "step" : undefined} disabled={busy || currentStep > step} onClick={() => setUpStep(currentStep)}><span>{currentStep}</span>{label}</button></li>;
       })}
@@ -73,7 +74,7 @@ export function NetworkSetupWizard({
         {error && <ErrorDetails summary={needsReceiverUpdate(error) ? receiverErrorMessage(error) : strings.app.operationNotCompleted} details={error} summaryRef={alertRef} />}
         {canRequestUsbInstall && <p className="network-note">{strings.network.verifiedPackageInstallNote}</p>}
       </section> : <p className="network-recovery" role="status">{strings.network.goBackChooseUsb}</p>}
-      <div className="setup-wizard-actions"><button className="dialog-secondary" type="button" disabled={busy} onClick={() => setUpStep(1)}>{strings.network.back}</button><button className="primary-button" type="button" disabled={busy || receiverStatus?.installed !== true || !!receiverError || !!error} onClick={async () => { const checkedSerial = serial; const checked = await checkReceiver(checkedSerial); if (checked?.installed === true && serialRef.current === checkedSerial) setUpStep(3); }}>{strings.network.next}</button></div>
+      <div className="setup-wizard-actions"><button className="dialog-secondary" type="button" disabled={busy} onClick={() => setUpStep(1)}>{strings.network.back}</button><button className="primary-button" type="button" disabled={busy || receiverStatus?.installed !== true || !!receiverError || !!error} onClick={() => void onUsbPair(serial)}>{strings.network.bindAndConnect}</button></div>
     </div>}
     {step === 3 && <div ref={stepRef} className="setup-wizard-step">
       {/* The dialog already selects the only matching pair; show the lists only when there is a choice. */}
