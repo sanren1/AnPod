@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::hdc::hdc_run;
-use crate::hdc_bootstrap::{accept_with_token, host_pair, host_proceed, PAIR_TIMEOUT};
+use crate::hdc_bootstrap::{
+    accept_with_token, host_pair, host_pair_concurrent, host_proceed, PAIR_TIMEOUT,
+};
 use crate::security::BindingMaterial;
 use crate::security::SecurityError;
 use std::net::{Shutdown, TcpStream};
@@ -55,6 +57,7 @@ pub(crate) fn load_harmony_material(
 }
 
 /// The user's answer, or "no" once the pairing deadline passes (the tablet gives up then too).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wait_pairing_answer(
     answer: &std::sync::mpsc::Receiver<bool>,
     deadline: Instant,
@@ -102,6 +105,7 @@ pub(crate) fn stopped_session_error(last_error: Option<String>, harmony: bool) -
 }
 
 /// Runs pairing and stores material + profile only after both sides confirmed (PairSaved checked).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pair_and_store(
     stream: &mut TcpStream,
     data_dir: &Path,
@@ -111,6 +115,32 @@ pub(crate) fn pair_and_store(
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<(), String> {
     host_pair(stream, material, confirm)?;
+    store_harmony_pairing(data_dir, reference, model, material)
+}
+
+/// Runs concurrent pairing (either side may confirm or cancel first) and stores material + profile
+/// only after both sides confirmed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pair_and_store_concurrent(
+    stream: &mut TcpStream,
+    data_dir: &Path,
+    reference: &str,
+    model: &str,
+    material: &BindingMaterial,
+    on_code: impl FnOnce(&str),
+    answer: &std::sync::mpsc::Receiver<bool>,
+    deadline: Instant,
+) -> Result<(), String> {
+    host_pair_concurrent(stream, material, on_code, answer, deadline)?;
+    store_harmony_pairing(data_dir, reference, model, material)
+}
+
+fn store_harmony_pairing(
+    data_dir: &Path,
+    reference: &str,
+    model: &str,
+    material: &BindingMaterial,
+) -> Result<(), String> {
     let path = binding_store_path(data_dir, reference)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|_| "无法保存平板绑定。".to_string())?;
@@ -449,7 +479,7 @@ impl AppState {
         let model = model.to_owned();
         let deadline = Instant::now() + PAIR_TIMEOUT;
         let mut pairing = tokio::task::spawn_blocking(move || {
-            pair_and_store(
+            pair_and_store_concurrent(
                 &mut stream,
                 &data_dir,
                 &reference,
@@ -457,8 +487,9 @@ impl AppState {
                 &material,
                 |code| {
                     let _ = code_sender.send(code.to_owned());
-                    wait_pairing_answer(&answer_receiver, deadline)
                 },
+                &answer_receiver,
+                deadline,
             )
             .map(|()| (stream, material))
         });

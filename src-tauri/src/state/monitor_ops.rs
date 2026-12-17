@@ -1,6 +1,93 @@
 use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+const ADB_TRACK_DEVICES_REQUEST: &[u8] = b"0012host:track-devices";
+const ADB_TRACK_MAX_PAYLOAD: usize = 256 * 1024;
 
 impl AppState {
+    pub async fn run_adb_device_tracker(&self, app: &AppHandle) {
+        loop {
+            if self.usb_direct_configuration_active() {
+                self.adb_tracker_healthy.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let Ok(Ok(mut stream)) = timeout(
+                Duration::from_secs(2),
+                TcpStream::connect(("127.0.0.1", 5037)),
+            )
+            .await
+            else {
+                self.adb_tracker_healthy.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            };
+            if stream.write_all(ADB_TRACK_DEVICES_REQUEST).await.is_err() {
+                self.adb_tracker_healthy.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            let mut status = [0u8; 4];
+            if stream.read_exact(&mut status).await.is_err() || &status != b"OKAY" {
+                self.adb_tracker_healthy.store(false, Ordering::Release);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+            self.adb_tracker_healthy.store(true, Ordering::Release);
+            let mut last_payload: Option<Vec<u8>> = None;
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let Ok(len_str) = std::str::from_utf8(&len_buf) else {
+                    break;
+                };
+                let Ok(payload_len) = usize::from_str_radix(len_str, 16) else {
+                    break;
+                };
+                if payload_len > ADB_TRACK_MAX_PAYLOAD {
+                    break;
+                }
+                let mut payload = vec![0u8; payload_len];
+                if payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                if last_payload.as_deref() != Some(payload.as_slice()) {
+                    last_payload = Some(payload);
+                    self.handle_adb_track_devices_change(app).await;
+                }
+            }
+            self.adb_tracker_healthy.store(false, Ordering::Release);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    async fn handle_adb_track_devices_change(&self, app: &AppHandle) {
+        if self.usb_direct_configuration_active() {
+            return;
+        }
+        let Ok(_gate) = self.gate.try_lock() else {
+            return;
+        };
+        if self.usb_direct_configuration_active() {
+            return;
+        }
+        if self
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|operation| !operation.token.is_cancelled())
+        {
+            return;
+        }
+        if self.refresh_devices().await.is_ok() {
+            self.emit(app);
+        }
+    }
+
     pub async fn monitor_once(&self, app: &AppHandle) {
         if self.usb_direct_configuration_active() {
             return;

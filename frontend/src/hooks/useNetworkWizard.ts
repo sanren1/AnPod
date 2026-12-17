@@ -223,28 +223,38 @@ export function useNetworkWizard({ active, apply, bindingProfiles, cancelOperati
     return { selectedAddress, selectedBinding, addressChoiceInvalidated, bindingChoiceInvalidated, availableInterfaces, availableBindings };
   };
 
-  // Connects a saved phone from the dialog; every failure is reported through the dialog error so the row can show it.
+  // Connects a saved phone from the dialog or main screen; every failure is reported through the dialog error so the row can show it.
   const startBackgroundConnection = async (bindingReference?: string, localAddress = "") => {
     if (!snapshot || working || snapshot.busy || active) return;
     setWorking(true); setNetworkDialogError("");
+    let resolvedChoices = { localAddress, bindingReference: bindingReference ?? "" };
+    const reportFailure = (message: string, choices = resolvedChoices) => {
+      if (panelRef.current === "network" || panelRef.current === "setup") {
+        setNetworkDialogError(message);
+      } else if (panelRef.current === null) {
+        openNetworkDialog(true, choices, true);
+        setNetworkDialogError(message);
+      }
+    };
     try {
       const choice = await resolveWirelessChoice(localAddress, bindingReference);
       setNetworkChoiceNeedsConfirmation({ interfaceAddress: choice.addressChoiceInvalidated, bindingReference: choice.bindingChoiceInvalidated });
       const choices = { localAddress: choice.selectedAddress, bindingReference: choice.selectedBinding ?? "" };
+      resolvedChoices = choices;
       if (!choices.bindingReference && choice.availableBindings.length === 0) {
         setBackgroundStartMode(false);
         setPanel("setup");
         return;
       }
       if (!choices.localAddress || !choices.bindingReference) {
-        setNetworkDialogError(strings.network.chooseComputerInterface);
+        reportFailure(strings.network.chooseComputerInterface, choices);
         return;
       }
       const local = choice.availableInterfaces.find(value => value.address === choices.localAddress);
       const candidates = (await invokeApp<NetworkCandidate[]>("discover_network_receivers", { localAddress: choices.localAddress }))
         .filter(candidate => (!candidate.bindingReference || candidate.bindingReference === choices.bindingReference) && endpointFitsInterface(candidate.endpoint, local));
       if (candidates.length !== 1) {
-        setNetworkDialogError(candidates.length === 0 ? strings.network.rowNotFound : strings.network.manyUnverifiedCandidates);
+        reportFailure(candidates.length === 0 ? strings.network.rowNotFound : strings.network.manyUnverifiedCandidates, choices);
         return;
       }
       try {
@@ -261,12 +271,10 @@ export function useNetworkWizard({ active, apply, bindingProfiles, cancelOperati
         lastOfferListenerChoice.current = { localAddress: choices.localAddress, bindingReference: choices.bindingReference };
         setPanel(null);
       } catch (error) {
-        if (panelRef.current !== "network" && panelRef.current !== "setup") return;
-        setNetworkDialogError(String(error));
+        reportFailure(String(error), choices);
       }
     } catch (error) {
-      if (panelRef.current !== "network" && panelRef.current !== "setup") return;
-      setNetworkDialogError(String(error));
+      reportFailure(String(error), resolvedChoices);
     } finally { setWorking(false); }
   };
 

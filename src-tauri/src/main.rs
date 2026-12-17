@@ -754,6 +754,12 @@ fn main() {
                     state.probe_hdc_path().await;
                 }
             });
+            let tracker_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(state) = tracker_app.try_state::<AppState>() {
+                    state.run_adb_device_tracker(&tracker_app).await;
+                }
+            });
             let monitor_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(state) = monitor_app.try_state::<AppState>() {
@@ -761,7 +767,7 @@ fn main() {
                         .get_webview_window("main")
                         .is_some_and(|window| !window.is_visible().unwrap_or(true));
                     let snapshot = state.snapshot();
-                    let poll_interval = if hidden
+                    let poll_interval = if (hidden || state.is_adb_tracker_healthy())
                         && !snapshot.can_disconnect
                         && !snapshot.wireless_connection_offers.active
                     {

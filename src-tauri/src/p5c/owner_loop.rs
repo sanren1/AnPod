@@ -89,6 +89,52 @@ pub(super) fn execute_background_trust_command(
     }
 }
 
+fn rediscover_bound_endpoint(
+    endpoint: &SessionEndpoint,
+    binding: &BindingMaterial,
+    cancellation: &CancellationToken,
+) -> Option<SessionEndpoint> {
+    if endpoint.local_address.is_loopback() || cancellation.is_cancelled() {
+        return None;
+    }
+    let interfaces = crate::network_interface::enumerate_private_ipv4().ok()?;
+    let interface = interfaces
+        .iter()
+        .find(|iface| endpoint.interface_index != 0 && iface.index == endpoint.interface_index)
+        .or_else(|| {
+            interfaces
+                .iter()
+                .find(|iface| iface.address == endpoint.local_address)
+        })
+        .or_else(|| interfaces.first())?;
+    let targets = crate::discovery::probe_targets(interface);
+    if targets.is_empty() {
+        return None;
+    }
+    let discovery_binding = crate::discovery::DiscoveryBinding {
+        reference: "recovery".into(),
+        secret: binding.discovery_secret(),
+    };
+    let candidates = crate::discovery::discover_on_interface(
+        interface,
+        &targets,
+        None,
+        &[discovery_binding],
+        Duration::from_secs(2),
+        cancellation,
+    )
+    .ok()?;
+    let candidate = candidates
+        .into_iter()
+        .find(|candidate| candidate.binding_reference.as_deref() == Some("recovery"))?;
+    let mut updated = *endpoint;
+    updated.interface_index = interface.index;
+    updated.local_address = interface.address;
+    updated.prefix_length = interface.prefix_length;
+    updated.peer = candidate.endpoint;
+    Some(updated)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_session_owner(
     endpoint: SessionEndpoint,
@@ -113,6 +159,7 @@ pub(super) fn run_session_owner(
     let mut generation = 0u64;
     let mut attempts = 0u64;
     let mut retry_index = 0;
+    let mut consecutive_auth_failures = 0u32;
     let mut last_error = None;
     let mut last_active_at = None;
     let mut recovery_started_at = None;
@@ -163,7 +210,10 @@ pub(super) fn run_session_owner(
             cancellation.clone(),
         );
         let mut session = match result {
-            Ok(session) => session,
+            Ok(session) => {
+                consecutive_auth_failures = 0;
+                session
+            }
             Err(error) => {
                 if !enabled.load(Ordering::Acquire) || cancellation.is_cancelled() {
                     break;
@@ -174,6 +224,26 @@ pub(super) fn run_session_owner(
                 // first connection into background retry policy.
                 if last_active_at.is_none() {
                     break 'owner;
+                }
+                consecutive_auth_failures = consecutive_auth_failures.saturating_add(1);
+                if consecutive_auth_failures >= 2 {
+                    if let Some(updated) =
+                        rediscover_bound_endpoint(&endpoint, &binding, &cancellation)
+                    {
+                        endpoint = updated;
+                        consecutive_auth_failures = 0;
+                        retry_index = 0;
+                        crate::applog::info(
+                            "session",
+                            "p5c.recovery_rediscovered",
+                            format_args!(
+                                "interface_index={} port={}",
+                                endpoint.interface_index,
+                                endpoint.peer.port()
+                            ),
+                        );
+                        continue 'owner;
+                    }
                 }
                 publish_session(
                     &status,
@@ -195,7 +265,10 @@ pub(super) fn run_session_owner(
                     &mut desired_paused,
                 ) {
                     RetryWait::Stop => break,
-                    RetryWait::ReconnectNow => retry_index = 0,
+                    RetryWait::ReconnectNow => {
+                        retry_index = 0;
+                        consecutive_auth_failures = 0;
+                    }
                     RetryWait::DelayElapsed => {
                         retry_index = (retry_index + 1).min(timing.reconnect_delays.len() - 1);
                         if recovery_window_expired(

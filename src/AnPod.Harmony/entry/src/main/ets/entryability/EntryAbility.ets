@@ -11,6 +11,7 @@ const DOMAIN = 0xA0D0;
 export default class EntryAbility extends UIAbility {
   private avSession?: avSession.AVSession;
   private live = false;
+  private backgroundHeld = false;
   private removeAvoidListener?: () => void;
   // Start / end of the background hold run strictly in order.
   private background: Promise<void> = Promise.resolve();
@@ -36,6 +37,9 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     AppStorage.setOrCreate('aodForeground', true);
+    if (this.live && !this.backgroundHeld) {
+      this.background = this.background.then(() => this.live ? this.holdBackground() : Promise.resolve());
+    }
   }
 
   onBackground(): void {
@@ -81,7 +85,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   private setLive(live: boolean): void {
-    if (live === this.live) {
+    if (live === this.live && (!live || this.backgroundHeld)) {
       return;
     }
     this.live = live;
@@ -89,11 +93,16 @@ export default class EntryAbility extends UIAbility {
   }
 
   private async holdBackground(): Promise<void> {
+    if (this.backgroundHeld) {
+      return;
+    }
     try {
-      const session = await avSession.createAVSession(this.context, 'AnPod', 'audio');
-      this.avSession = session;
-      await session.setAVMetadata({ assetId: 'anpod', title: 'AnPod' });
-      await session.activate();
+      if (this.avSession === undefined) {
+        const session = await avSession.createAVSession(this.context, 'AnPod', 'audio');
+        this.avSession = session;
+        await session.setAVMetadata({ assetId: 'anpod', title: 'AnPod' });
+        await session.activate();
+      }
       const agent = await wantAgent.getWantAgent({
         wants: [{ bundleName: this.context.abilityInfo.bundleName, abilityName: this.context.abilityInfo.name }],
         actionType: wantAgent.OperationType.START_ABILITY,
@@ -102,12 +111,14 @@ export default class EntryAbility extends UIAbility {
       });
       await backgroundTaskManager.startBackgroundRunning(this.context,
         backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK, agent);
+      this.backgroundHeld = true;
     } catch (e) {
       hilog.error(DOMAIN, 'AnPod', 'background hold failed: %{public}s', JSON.stringify(e));
     }
   }
 
   private async releaseBackground(): Promise<void> {
+    this.backgroundHeld = false;
     try {
       await backgroundTaskManager.stopBackgroundRunning(this.context);
     } catch (e) {

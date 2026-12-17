@@ -125,7 +125,7 @@ impl AppState {
         let targets = tokio::task::spawn_blocking(aoa_winusb::discover_switch_targets)
             .await
             .map_err(|error| format!("AOA 切换目标枚举任务失败：{error}"))?
-            .map_err(|error| format!("无法读取 iQOO 11 WinUSB 接口：{error}"))?;
+            .map_err(|error| format!("无法读取 Android WinUSB 接口：{error}"))?;
         Ok(targets
             .into_iter()
             .map(|target| AoaDeviceTarget {
@@ -159,6 +159,17 @@ impl AppState {
             if self.session.lock().await.is_some() {
                 return Err("AnPod 有活动会话；请先断开后再切换 USB 模式。".into());
             }
+            let selected_id = target_id.to_owned();
+            let fresh_targets = tokio::task::spawn_blocking(aoa_winusb::discover_switch_targets)
+                .await
+                .map_err(|error| format!("重新检查 Android WinUSB 接口失败：{error}"))?
+                .map_err(|error| format!("重新检查 Android WinUSB 接口失败：{error}"))?;
+            let Some(selected_target) = fresh_targets.iter().find(|target| target.id == selected_id)
+            else {
+                return Err(
+                    "所选 Android WinUSB 接口已不可用或发生变化；请刷新设备列表后重试。".into(),
+                );
+            };
             {
                 let mut view = self.view.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if view.is_busy() || view.session_active {
@@ -169,19 +180,10 @@ impl AppState {
                 view.busy = true;
                 view.state = "connecting".into();
                 view.message = "正在停止 ADB server 并请求切换 USB 模式…".into();
-                view.device_name = Some("iQOO 11 V2243A".into());
-                view.status_detail = "正在停止本机 ADB server（会影响该服务上的全部调试连接），随后通过已确认的 WinUSB MI_02 接口发送 Android Open Accessory 请求。".into();
+                view.device_name = Some(selected_target.label());
+                view.status_detail = "正在停止本机 ADB server（会影响该服务上的全部调试连接），随后通过已确认的 WinUSB 接口发送 Android Open Accessory 请求。".into();
             }
             self.emit(app);
-
-            let selected_id = target_id.to_owned();
-            let fresh_targets = tokio::task::spawn_blocking(aoa_winusb::discover_switch_targets)
-                .await
-                .map_err(|error| format!("重新检查 iQOO 11 WinUSB 接口失败：{error}"))?
-                .map_err(|error| format!("重新检查 iQOO 11 WinUSB 接口失败：{error}"))?;
-            if !fresh_targets.iter().any(|target| target.id == selected_id) {
-                return Err("所选 iQOO 11 WinUSB 接口已不可用或发生变化；请刷新设备列表后重试。".into());
-            }
 
             with_confirmed_adb_release(release_adb_server, || async {
                 let stopped = adb_run(
@@ -545,7 +547,7 @@ impl AppState {
                 None,
             )
         } else {
-            let native = self.audio.probe_float_format()?;
+            let native = self.audio.probe_float_format_for_rate(format.sample_rate)?;
             crate::audio::validate_float_format_for_session(&native, format)?;
             let queue = Arc::new(FloatPcmQueue::new(format.mode == 1));
             queue.set_expected_format(format.sample_rate, 4096)?;

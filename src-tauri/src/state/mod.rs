@@ -158,6 +158,8 @@ pub struct AppSettings {
     pub playback_mode: String,
     #[serde(default = "system")]
     pub appearance_theme: String,
+    #[serde(default)]
+    pub auto_accept_paired_offers: bool,
 }
 
 fn schema_version() -> u32 {
@@ -199,6 +201,7 @@ impl Default for AppSettings {
             audio_quality: standard(),
             playback_mode: balanced(),
             appearance_theme: system(),
+            auto_accept_paired_offers: false,
         }
     }
 }
@@ -1015,6 +1018,7 @@ pub struct AppState {
     adb_path: PathBuf,
     hdc_path: Mutex<Option<PathBuf>>,
     hdc_server_started: AtomicBool,
+    adb_tracker_healthy: AtomicBool,
     receiver_apk_path: PathBuf,
     receiver_metadata_path: PathBuf,
     presence: Mutex<PresenceTracker>,
@@ -1306,6 +1310,7 @@ impl AppState {
             adb_path,
             hdc_path: Mutex::new(None),
             hdc_server_started: AtomicBool::new(false),
+            adb_tracker_healthy: AtomicBool::new(false),
             receiver_apk_path,
             receiver_metadata_path,
             presence: Mutex::new(PresenceTracker::default()),
@@ -1341,6 +1346,10 @@ impl AppState {
 
     pub(crate) fn usb_direct_configuration_active(&self) -> bool {
         self.usb_direct_configuration_id.load(Ordering::Acquire) != 0
+    }
+
+    pub fn is_adb_tracker_healthy(&self) -> bool {
+        self.adb_tracker_healthy.load(Ordering::Acquire)
     }
 
     fn finish_operation(&self, generation: u64) {
@@ -2138,6 +2147,9 @@ impl AppState {
             "appearanceTheme" => {
                 settings.appearance_theme =
                     normalize_theme(value.as_str().ok_or("无效主题")?).into()
+            }
+            "autoAcceptPairedOffers" => {
+                settings.auto_accept_paired_offers = value.as_bool().ok_or("无效设置值")?
             }
             _ => return Err("未知设置项。".into()),
         }

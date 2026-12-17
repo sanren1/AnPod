@@ -28,6 +28,8 @@ struct DeviceNode {
     service: String,
     interface_path: String,
     interface_guid: String,
+    friendly_name: Option<String>,
+    compatible_ids: Vec<String>,
 }
 
 fn accessory_target(node: DeviceNode) -> Option<AoaTarget> {
@@ -85,16 +87,63 @@ fn is_iqoo_11_pre_aoa_instance_id(id: &str) -> bool {
         && tokens.contains(&"MI_02")
 }
 
+fn is_android_adb_compatible_id(compatible_id: &str) -> bool {
+    let upper = compatible_id.to_ascii_uppercase();
+    let mut parts = upper.split('\\');
+    let bus = parts.next().unwrap_or_default();
+    let tokens: Vec<_> = parts.next().unwrap_or_default().split('&').collect();
+    bus == "USB"
+        && tokens.contains(&"CLASS_FF")
+        && tokens.contains(&"SUBCLASS_42")
+        && tokens.contains(&"PROT_01")
+}
+
+fn is_pre_aoa_switch_candidate(instance_id: &str, compatible_ids: &[String]) -> bool {
+    let upper = instance_id.to_ascii_uppercase();
+    if !upper.starts_with("USB\\") || is_accessory_instance_id(&upper) {
+        return false;
+    }
+    is_iqoo_11_pre_aoa_instance_id(&upper)
+        || compatible_ids
+            .iter()
+            .any(|cid| is_android_adb_compatible_id(cid))
+}
+
+fn format_switch_target_label(instance_id: &str, friendly_name: Option<&str>) -> String {
+    if let Some(name) = friendly_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return name.to_owned();
+    }
+    let upper = instance_id.to_ascii_uppercase();
+    if is_iqoo_11_pre_aoa_instance_id(&upper) {
+        return "iQOO 11 V2243A".into();
+    }
+    let hardware_id = upper.split('\\').nth(1).unwrap_or_default();
+    let mut vid = None;
+    let mut pid = None;
+    for token in hardware_id.split('&') {
+        if let Some(v) = token.strip_prefix("VID_") {
+            vid = Some(v);
+        } else if let Some(p) = token.strip_prefix("PID_") {
+            pid = Some(p);
+        }
+    }
+    match (vid, pid) {
+        (Some(v), Some(p)) => format!("Android USB ({v}:{p})"),
+        _ => "Android USB".into(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AoaSwitchTarget {
     pub(crate) id: String,
     instance_id: String,
     interface_path: String,
+    label: String,
 }
 
 impl AoaSwitchTarget {
     pub(crate) fn label(&self) -> String {
-        "iQOO 11 V2243A".into()
+        self.label.clone()
     }
 }
 
@@ -408,7 +457,8 @@ mod windows_backend {
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
         SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
         SetupDiGetDeviceRegistryPropertyW, SetupDiOpenDevRegKey, DICS_FLAG_GLOBAL,
-        DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DIREG_DEV, HDEVINFO, SPDRP_SERVICE,
+        DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, DIREG_DEV, HDEVINFO,
+        SPDRP_COMPATIBLEIDS, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME, SPDRP_SERVICE,
         SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
     };
     use windows::Win32::Devices::Usb::{
@@ -566,7 +616,81 @@ mod windows_backend {
         Ok(Some((value_type.0, bytes)))
     }
 
-    fn enumerate_nodes(is_target_instance_id: fn(&str) -> bool) -> io::Result<Vec<DeviceNode>> {
+    fn device_registry_string(
+        set: HDEVINFO,
+        devinfo: &SP_DEVINFO_DATA,
+        property: windows::Win32::Devices::DeviceAndDriverInstallation::SETUP_DI_REGISTRY_PROPERTY,
+    ) -> Option<String> {
+        let mut bytes = [0u8; 512];
+        unsafe {
+            SetupDiGetDeviceRegistryPropertyW(set, devinfo, property, None, Some(&mut bytes), None)
+        }
+        .ok()?;
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    fn device_compatible_ids(set: HDEVINFO, devinfo: &SP_DEVINFO_DATA) -> Vec<String> {
+        let mut required = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                set,
+                devinfo,
+                SPDRP_COMPATIBLEIDS,
+                None,
+                None,
+                Some(&mut required),
+            )
+        };
+        if required == 0 || required > 16 * 1024 {
+            return Vec::new();
+        }
+        let mut bytes = vec![0u8; required as usize];
+        if unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                set,
+                devinfo,
+                SPDRP_COMPATIBLEIDS,
+                None,
+                Some(&mut bytes),
+                None,
+            )
+        }
+        .is_err()
+        {
+            return Vec::new();
+        }
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let mut values = Vec::new();
+        let mut start = 0;
+        for (index, unit) in units.iter().enumerate() {
+            if *unit == 0 {
+                if index > start {
+                    values.push(String::from_utf16_lossy(&units[start..index]));
+                }
+                start = index + 1;
+            }
+        }
+        values
+    }
+
+    fn enumerate_nodes(is_target: impl Fn(&str, &[String]) -> bool) -> io::Result<Vec<DeviceNode>> {
         let set = unsafe {
             SetupDiGetClassDevsW(
                 None,
@@ -595,7 +719,8 @@ mod windows_backend {
             let Ok(instance_id) = device_instance_id(set.0, &devinfo) else {
                 continue;
             };
-            if !is_target_instance_id(&instance_id.to_ascii_uppercase()) {
+            let upper_instance_id = instance_id.to_ascii_uppercase();
+            if !upper_instance_id.starts_with("USB\\") {
                 continue;
             }
             let Ok(service) = device_service(set.0, &devinfo) else {
@@ -604,6 +729,12 @@ mod windows_backend {
             if !service.eq_ignore_ascii_case("WinUSB") {
                 continue;
             }
+            let compatible_ids = device_compatible_ids(set.0, &devinfo);
+            if !is_target(&upper_instance_id, &compatible_ids) {
+                continue;
+            }
+            let friendly_name = device_registry_string(set.0, &devinfo, SPDRP_FRIENDLYNAME)
+                .or_else(|| device_registry_string(set.0, &devinfo, SPDRP_DEVICEDESC));
             let Ok(registered_guids) = registered_interface_guids(set.0, &devinfo) else {
                 continue;
             };
@@ -699,6 +830,8 @@ mod windows_backend {
                         service: service.clone(),
                         interface_path: path,
                         interface_guid: registered.to_owned(),
+                        friendly_name: friendly_name.clone(),
+                        compatible_ids: compatible_ids.clone(),
                     });
                 }
                 Ok(interfaces)
@@ -794,15 +927,16 @@ mod windows_backend {
 
     #[allow(dead_code)]
     pub(crate) fn discover_targets() -> io::Result<Vec<AoaTarget>> {
-        Ok(enumerate_nodes(is_accessory_instance_id)?
+        Ok(enumerate_nodes(|id, _| is_accessory_instance_id(id))?
             .into_iter()
             .filter_map(accessory_target)
             .collect())
     }
 
     fn switch_target(node: DeviceNode) -> Option<AoaSwitchTarget> {
-        let id = node.instance_id.to_ascii_uppercase();
-        if !is_iqoo_11_pre_aoa_instance_id(&id) || !node.service.eq_ignore_ascii_case("WinUSB") {
+        if !is_pre_aoa_switch_candidate(&node.instance_id, &node.compatible_ids)
+            || !node.service.eq_ignore_ascii_case("WinUSB")
+        {
             return None;
         }
         let digest = Sha256::digest(
@@ -813,15 +947,17 @@ mod windows_backend {
             ]
             .concat(),
         );
+        let label = format_switch_target_label(&node.instance_id, node.friendly_name.as_deref());
         Some(AoaSwitchTarget {
             id: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
             instance_id: node.instance_id,
             interface_path: node.interface_path,
+            label,
         })
     }
 
     pub(crate) fn discover_switch_targets() -> io::Result<Vec<AoaSwitchTarget>> {
-        Ok(enumerate_nodes(is_iqoo_11_pre_aoa_instance_id)?
+        Ok(enumerate_nodes(is_pre_aoa_switch_candidate)?
             .into_iter()
             .filter_map(switch_target)
             .collect())
@@ -856,13 +992,13 @@ mod windows_backend {
                 None,
             )
         }
-        .map_err(|error| last_error(error, "open selected iQOO 11 WinUSB interface (MI_02)"))?;
+        .map_err(|error| last_error(error, "open selected Android WinUSB interface"))?;
         let mut interface = WINUSB_INTERFACE_HANDLE::default();
         if let Err(error) = unsafe { WinUsb_Initialize(file, &mut interface) } {
             let _ = unsafe { CloseHandle(file) };
             return Err(last_error(
                 error,
-                "initialize selected iQOO 11 WinUSB interface",
+                "initialize selected Android WinUSB interface",
             ));
         }
         Ok(SwitchDevice { file, interface })
@@ -971,7 +1107,7 @@ mod windows_backend {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    "selected iQOO 11 target is no longer available",
+                    "selected Android WinUSB target is no longer available",
                 )
             })?;
         let _identity = &target.instance_id;
@@ -1199,6 +1335,8 @@ mod tests {
                     service: service.into(),
                     interface_path: "test-path".into(),
                     interface_guid: "{registered-guid}".into(),
+                    friendly_name: None,
+                    compatible_ids: Vec::new(),
                 })
                 .is_some(),
                 accepted,
@@ -1211,6 +1349,8 @@ mod tests {
             service: "WinUSB".into(),
             interface_path: "test-path".into(),
             interface_guid: "{registered-guid}".into(),
+            friendly_name: None,
+            compatible_ids: Vec::new(),
         })
         .unwrap();
         assert_eq!(target.label(), "AnPod USB Direct");
@@ -1235,6 +1375,54 @@ mod tests {
                 "{instance_id}"
             );
         }
+    }
+
+    #[test]
+    fn generic_android_adb_interface_matching_and_labeling() {
+        let adb_compat = vec!["USB\\Class_FF&SubClass_42&Prot_01".to_owned()];
+        assert!(is_pre_aoa_switch_candidate(
+            "USB\\VID_18D1&PID_4EE7&MI_01\\pixel-serial",
+            &adb_compat
+        ));
+        assert!(is_pre_aoa_switch_candidate(
+            "USB\\VID_04E8&PID_6860&MI_03\\galaxy-serial",
+            &["usb\\class_ff&subclass_42&prot_01".to_owned()]
+        ));
+        // Already in AOA accessory mode must be excluded from pre-AOA switch targets.
+        assert!(!is_pre_aoa_switch_candidate(
+            "USB\\VID_18D1&PID_2D00\\aoa-device",
+            &adb_compat
+        ));
+        assert!(!is_pre_aoa_switch_candidate(
+            "USB\\VID_18D1&PID_2D01&MI_00\\aoa-device",
+            &adb_compat
+        ));
+        // Non-ADB interface without iQOO VID/PID must be rejected.
+        assert!(!is_pre_aoa_switch_candidate(
+            "USB\\VID_18D1&PID_4EE7&MI_00\\mtp",
+            &["USB\\Class_06&SubClass_01&Prot_01".to_owned()]
+        ));
+        // Existing iQOO 11 MI_02 interface still matches without ADB compatible IDs.
+        assert!(is_pre_aoa_switch_candidate(
+            "USB\\VID_2D95&PID_6013&MI_02\\device",
+            &[]
+        ));
+
+        assert_eq!(
+            format_switch_target_label(
+                "USB\\VID_18D1&PID_4EE7&MI_01\\pixel",
+                Some("Pixel 9 ADB Interface")
+            ),
+            "Pixel 9 ADB Interface"
+        );
+        assert_eq!(
+            format_switch_target_label("USB\\VID_18D1&PID_4EE7&MI_01\\pixel", None),
+            "Android USB (18D1:4EE7)"
+        );
+        assert_eq!(
+            format_switch_target_label("USB\\VID_2D95&PID_6013&MI_02\\device", None),
+            "iQOO 11 V2243A"
+        );
     }
 
     #[test]

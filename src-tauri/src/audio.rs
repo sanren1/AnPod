@@ -16,6 +16,7 @@ type FloatPcmCallback = unsafe extern "C" fn(*const f32, u32, u32, u16, u64, *mu
 const FLOAT_CAPTURE_CAPABILITY: u32 = 1;
 const FLOAT_CAPTURE_FORMAT_INTEGER: u32 = 1;
 const FLOAT_CAPTURE_FORMAT_FLOAT: u32 = 2;
+const FLOAT_CONVERSION_RESAMPLED: u32 = 1;
 const FLOAT_CONVERSION_FLAGS: u32 = 7;
 static HANDSHAKES: OnceLock<Mutex<Option<async_mpsc::UnboundedSender<String>>>> = OnceLock::new();
 
@@ -31,7 +32,10 @@ enum Request {
     Start(mpsc::SyncSender<Result<(), String>>),
     StartPcmSink(Arc<PcmQueue>, mpsc::SyncSender<Result<(), String>>),
     PcmFormat(mpsc::SyncSender<Result<PcmFormat, String>>),
-    ProbeFloatFormat(mpsc::SyncSender<Result<CaptureFormatV2, String>>),
+    ProbeFloatFormat(
+        Option<u32>,
+        mpsc::SyncSender<Result<CaptureFormatV2, String>>,
+    ),
     StartFloatSink(
         Arc<FloatPcmQueue>,
         AudioFormatV2,
@@ -99,6 +103,7 @@ struct NativeV2Fns {
     get_capabilities: unsafe extern "C" fn(*mut CapabilitiesV2) -> i32,
     get_capture_format: unsafe extern "C" fn(*mut CaptureFormatV2) -> i32,
     initialize_float: unsafe extern "C" fn() -> i32,
+    initialize_float_for_rate: Option<unsafe extern "C" fn(u32, *mut CaptureFormatV2) -> i32>,
     set_float_callback: unsafe extern "C" fn(Option<FloatPcmCallback>, *mut c_void) -> i32,
 }
 
@@ -132,6 +137,7 @@ fn assemble_v2_functions(
             get_capabilities,
             get_capture_format,
             initialize_float,
+            initialize_float_for_rate: None,
             set_float_callback,
         }),
         _ => None,
@@ -144,6 +150,7 @@ impl NativeV2Fns {
         if format.size < std::mem::size_of::<CaptureFormatV2>() as u32 || format.version != 2 {
             return Err("Native DLL 返回了不兼容的 Float32 格式结构（size/version）。".into());
         }
+        let resampled = (format.conversion_flags & FLOAT_CONVERSION_RESAMPLED) != 0;
         if format.mix_sample_rate == 0
             || format.mix_channels == 0
             || !matches!(
@@ -152,7 +159,8 @@ impl NativeV2Fns {
             )
             || format.mix_container_bits == 0
             || (format.mix_valid_bits != 0 && format.mix_valid_bits > format.mix_container_bits)
-            || format.capture_sample_rate != format.mix_sample_rate
+            || format.capture_sample_rate == 0
+            || (!resampled && format.capture_sample_rate != format.mix_sample_rate)
             || format.capture_channels != 2
             || format.capture_sample_format != FLOAT_CAPTURE_FORMAT_FLOAT
             || format.conversion_flags & !FLOAT_CONVERSION_FLAGS != 0
@@ -175,7 +183,8 @@ pub(crate) fn validate_float_format_for_session(
             "Authenticated session does not describe a supported high quality audio format.".into(),
         );
     }
-    if format.mix_sample_rate != expected.sample_rate
+    let resampled = (format.conversion_flags & FLOAT_CONVERSION_RESAMPLED) != 0;
+    if (!resampled && format.mix_sample_rate != expected.sample_rate)
         || format.capture_sample_rate != expected.sample_rate
         || format.capture_channels != u32::from(expected.channels)
         || format.capture_sample_format != FLOAT_CAPTURE_FORMAT_FLOAT
@@ -233,18 +242,27 @@ impl NativeFns {
             .get::<unsafe extern "C" fn() -> i32>(b"AudioCapture_InitializeFloatV2\0")
             .ok()
             .map(|symbol| *symbol);
+        let initialize_float_v2_for_rate = library
+            .get::<unsafe extern "C" fn(u32, *mut CaptureFormatV2) -> i32>(
+                b"AudioCapture_InitializeFloatV2ForRate\0",
+            )
+            .ok()
+            .map(|symbol| *symbol);
         let set_float_callback_v2 = library
             .get::<unsafe extern "C" fn(Option<FloatPcmCallback>, *mut c_void) -> i32>(
                 b"AudioCapture_SetFloatPcmCallbackV2\0",
             )
             .ok()
             .map(|symbol| *symbol);
-        let (v2, v2_incomplete) = assemble_v2_functions(
+        let (mut v2, v2_incomplete) = assemble_v2_functions(
             get_capabilities_v2,
             get_capture_format_v2,
             initialize_float_v2,
             set_float_callback_v2,
         );
+        if let Some(v2_fns) = v2.as_mut() {
+            v2_fns.initialize_float_for_rate = initialize_float_v2_for_rate;
+        }
         Ok(Self {
             initialize: sym!("AudioCapture_Initialize", unsafe extern "C" fn() -> i32),
             listen: sym!(
@@ -362,6 +380,31 @@ impl NativeFns {
         NativeV2Fns::validate_capture_format(&format)?;
         Ok(format)
     }
+
+    fn initialize_float_for_target(
+        &self,
+        target_rate: Option<u32>,
+        error_context: &str,
+    ) -> Result<CaptureFormatV2, String> {
+        let v2 = self.require_v2()?;
+        if let (Some(rate), Some(init_for_rate)) = (target_rate, v2.initialize_float_for_rate) {
+            let mut format = CaptureFormatV2 {
+                size: std::mem::size_of::<CaptureFormatV2>() as u32,
+                version: 2,
+                ..CaptureFormatV2::default()
+            };
+            if unsafe { init_for_rate(rate, &mut format) } == 0 {
+                return Err(self.describe_error(error_context));
+            }
+            NativeV2Fns::validate_capture_format(&format)?;
+            Ok(format)
+        } else {
+            if unsafe { (v2.initialize_float)() } == 0 {
+                return Err(self.describe_error(error_context));
+            }
+            self.float_capture_format()
+        }
+    }
 }
 
 fn missing_v2_error(incomplete: bool) -> String {
@@ -477,10 +520,10 @@ impl AudioActor {
                                         .and_then(|()| {
                                             float_capture_format = None;
                                             let v2 = native.require_v2()?;
-                                            if unsafe { (v2.initialize_float)() } == 0 {
-                                                return Err(native.describe_error("无法初始化 WASAPI Float32 采集"));
-                                            }
-                                            let format = native.float_capture_format()?;
+                                            let format = native.initialize_float_for_target(
+                                                Some(expected_format.sample_rate),
+                                                "无法初始化 WASAPI Float32 采集",
+                                            )?;
                                             validate_float_format_for_session(&format, expected_format)?;
                                             queue.set_expected_format(
                                                 format.capture_sample_rate,
@@ -510,7 +553,7 @@ impl AudioActor {
                         } else { Err("音频采集组件尚未初始化。".into()) };
                         let _ = reply.send(result);
                     }
-                    Request::ProbeFloatFormat(reply) => {
+                    Request::ProbeFloatFormat(target_rate, reply) => {
                         let result = (|| {
                             if native.is_none() {
                                 native = Some(unsafe { NativeFns::load(&dll_path)? });
@@ -519,15 +562,21 @@ impl AudioActor {
                             cleanup_capture_contexts(native, &mut pcm_sink, &mut float_sink)
                                 .and_then(|()| {
                                     let probe = (|| {
-                                        let v2 = native.require_v2()?;
-                                        if unsafe { (v2.initialize_float)() } == 0 {
-                                            return Err(native.describe_error("无法查询 WASAPI Float32 格式"));
-                                        }
-                                        let format = native.float_capture_format()?;
-                                        if format.capture_sample_rate != format.mix_sample_rate
+                                        let format = native.initialize_float_for_target(
+                                            target_rate,
+                                            "无法查询 WASAPI Float32 格式",
+                                        )?;
+                                        let resampled = (format.conversion_flags
+                                            & FLOAT_CONVERSION_RESAMPLED)
+                                            != 0;
+                                        if (!resampled
+                                            && format.capture_sample_rate != format.mix_sample_rate)
                                             || format.capture_channels != 2
                                         {
-                                            return Err("Native DLL 的 Float32 格式与 mix 格式不一致。".into());
+                                            return Err(
+                                                "Native DLL 的 Float32 格式与 mix 格式不一致。"
+                                                    .into(),
+                                            );
                                         }
                                         Ok(format)
                                     })();
@@ -628,8 +677,15 @@ impl AudioActor {
     pub fn pcm_format(&self) -> Result<PcmFormat, String> {
         self.call(Request::PcmFormat)
     }
+    #[allow(dead_code)]
     pub(crate) fn probe_float_format(&self) -> Result<CaptureFormatV2, String> {
-        self.call(Request::ProbeFloatFormat)
+        self.call(|reply| Request::ProbeFloatFormat(None, reply))
+    }
+    pub(crate) fn probe_float_format_for_rate(
+        &self,
+        target_rate: u32,
+    ) -> Result<CaptureFormatV2, String> {
+        self.call(|reply| Request::ProbeFloatFormat(Some(target_rate), reply))
     }
     pub(crate) fn start_float_sink(
         &self,

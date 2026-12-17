@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <hilog/log.h>
 #include <ohaudio/native_audio_session_manager.h>
@@ -18,6 +19,10 @@ constexpr uint32_t kStartMs[2] = {40, 20};
 constexpr uint32_t kReprimeMs = 10;
 constexpr uint32_t kCapacityMs[2] = {200, 75};
 constexpr int64_t kAdvancingWindowNanos = 200'000'000;
+constexpr uint32_t kDriftDeadbandMs = 4;
+constexpr uint32_t kDriftFullScaleMs = 16;
+constexpr double kDriftEwmaTauSec = 1.5;
+constexpr double kMaxDriftRate = 1.0 / 2000.0;  // max ±500 ppm (1 frame per 2,000 frames)
 
 // AudioSession belongs to the process. A replaced renderer may close after its successor starts.
 std::mutex mixMutex;
@@ -150,6 +155,12 @@ bool OhAudioOutput::open(const AudioFormatV2& format) {
     reprimeThresholdFrames_ = std::min(startThresholdFrames_, format.sampleRate * kReprimeMs / 1000);
     fadeFrames_ = std::clamp(format.sampleRate / 750, uint32_t{64}, uint32_t{128});
     lastSample_.assign(format.channels, 0.0f);
+    dropScratch_.assign(format.channels, 0.0f);
+    targetFillFrames_ = static_cast<double>(startThresholdFrames_);
+    driftDeadbandFrames_ = static_cast<double>(format.sampleRate * kDriftDeadbandMs / 1000);
+    driftFullScaleFrames_ = static_cast<double>(format.sampleRate * kDriftFullScaleMs / 1000);
+    resetDriftState();
+    driftResetPending_.store(false, std::memory_order_relaxed);
     activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
     paused_ = interrupted_ = primed_ = closing_ = resumeFailed_ = false;
     failure_.clear();
@@ -179,6 +190,49 @@ bool OhAudioOutput::write(const float* interleaved, size_t frames) {
     return ring_.write(interleaved, static_cast<uint32_t>(frames)) == frames;
 }
 
+void OhAudioOutput::resetDriftState() noexcept {
+    ewmaFillFrames_ = targetFillFrames_;
+    driftAccum_ = 0.0;
+    ewmaInitialized_ = false;
+}
+
+int32_t OhAudioOutput::updateDriftController(uint32_t pendingFrames, uint32_t frames) noexcept {
+    if (sampleRate_ == 0 || frames < 2) return 0;
+    const double fill = static_cast<double>(pendingFrames);
+    if (!ewmaInitialized_) {
+        ewmaFillFrames_ = fill;
+        ewmaInitialized_ = true;
+        driftAccum_ = 0.0;
+        return 0;
+    }
+    const double dtSec = static_cast<double>(frames) / static_cast<double>(sampleRate_);
+    const double alpha = std::min(1.0, dtSec / kDriftEwmaTauSec);
+    ewmaFillFrames_ += alpha * (fill - ewmaFillFrames_);
+
+    const double error = ewmaFillFrames_ - targetFillFrames_;
+    const double absError = std::abs(error);
+    if (absError <= driftDeadbandFrames_) {
+        driftAccum_ = 0.0;
+        return 0;
+    }
+    const double excess = absError - driftDeadbandFrames_;
+    const double ratio = std::min(1.0, excess / std::max(1.0, driftFullScaleFrames_));
+    const double rate = ratio * kMaxDriftRate;
+    const double step = rate * static_cast<double>(frames);
+    driftAccum_ += (error > 0.0 ? -step : step);
+    driftAccum_ = std::clamp(driftAccum_, -1.5, 1.5);
+
+    if (driftAccum_ <= -1.0 && pendingFrames >= frames + 1) {
+        driftAccum_ += 1.0;
+        return -1;
+    }
+    if (driftAccum_ >= 1.0) {
+        driftAccum_ -= 1.0;
+        return 1;
+    }
+    return 0;
+}
+
 int32_t OhAudioOutput::render(void* data, int32_t bytes) {
     float* out = static_cast<float*>(data);
     uint32_t frames = static_cast<uint32_t>(bytes) / (channels_ * sizeof(float));
@@ -192,11 +246,58 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
         primed_ = true;
         justPrimed = true;
     }
-    uint32_t consumed = ring_.render(out, frames, false, 1.0f);
-    if (consumed > 0) {
+    if (justPrimed || driftResetPending_.exchange(false, std::memory_order_acquire)) {
+        resetDriftState();
+    }
+    const uint32_t pendingBefore = ring_.pendingFrames();
+    const int32_t adjust = updateDriftController(pendingBefore, frames);
+    uint32_t produced = 0;
+    if (adjust == 1) {
+        const uint32_t targetRead = frames - 1;
+        const uint32_t readFrames = ring_.render(out, targetRead, false, 1.0f);
+        if (readFrames == targetRead) {
+            const uint32_t mid = readFrames / 2;
+            const size_t ch = channels_;
+            std::memmove(out + static_cast<size_t>(mid + 1) * ch,
+                         out + static_cast<size_t>(mid) * ch,
+                         static_cast<size_t>(readFrames - mid) * ch * sizeof(float));
+            const float* prev = mid > 0 ? out + static_cast<size_t>(mid - 1) * ch : lastSample_.data();
+            const float* next = out + static_cast<size_t>(mid + 1) * ch;
+            float* dst = out + static_cast<size_t>(mid) * ch;
+            for (size_t c = 0; c < ch; ++c) {
+                dst[c] = 0.5f * (prev[c] + next[c]);
+            }
+            produced = frames;
+        } else {
+            std::memset(out + static_cast<size_t>(targetRead) * channels_, 0,
+                        static_cast<size_t>(channels_) * sizeof(float));
+            produced = readFrames;
+        }
+    } else if (adjust == -1) {
+        const uint32_t mid = frames / 2;
+        const size_t ch = channels_;
+        const uint32_t c1 = ring_.render(out, mid, false, 1.0f);
+        const uint32_t cd = ring_.render(dropScratch_.data(), 1, false, 1.0f);
+        const uint32_t c2 = ring_.render(out + static_cast<size_t>(mid) * ch, frames - mid, false, 1.0f);
+        if (c1 == mid && cd == 1 && c2 == frames - mid) {
+            float* prev = out + static_cast<size_t>(mid - 1) * ch;
+            float* next = out + static_cast<size_t>(mid) * ch;
+            for (size_t c = 0; c < ch; ++c) {
+                const float dropped = dropScratch_[c];
+                prev[c] = 0.75f * prev[c] + 0.25f * dropped;
+                next[c] = 0.25f * dropped + 0.75f * next[c];
+            }
+            produced = frames;
+        } else {
+            produced = c1 + c2;
+        }
+    } else {
+        produced = ring_.render(out, frames, false, 1.0f);
+    }
+    if (produced > 0) {
         lastAdvanceNanos_ = nowNanos();
         if (justPrimed) {
-            uint32_t fadeLen = std::min(consumed, fadeFrames_);
+            uint32_t fadeLen = std::min(produced, fadeFrames_);
             for (uint32_t f = 0; f < fadeLen; ++f) {
                 float gain = static_cast<float>(f + 1) / static_cast<float>(fadeLen + 1);
                 for (uint32_t c = 0; c < channels_; ++c) {
@@ -205,10 +306,10 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
             }
         }
     }
-    if (consumed < frames) {
-        if (consumed > 0) {
-            uint32_t fadeLen = std::min(consumed, fadeFrames_);
-            uint32_t fadeStart = consumed - fadeLen;
+    if (produced < frames) {
+        if (produced > 0) {
+            uint32_t fadeLen = std::min(produced, fadeFrames_);
+            uint32_t fadeStart = produced - fadeLen;
             for (uint32_t f = 0; f < fadeLen; ++f) {
                 float gain = static_cast<float>(fadeLen - f) / static_cast<float>(fadeLen + 1);
                 for (uint32_t c = 0; c < channels_; ++c) {
@@ -227,12 +328,13 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
         std::fill(lastSample_.begin(), lastSample_.end(), 0.0f);
         if (!closing_ && !paused_) underruns_++;  // the drained read while stopping is not an underrun
         activePrimeThresholdFrames_.store(reprimeThresholdFrames_, std::memory_order_relaxed);
+        resetDriftState();
         primed_ = false;  // re-prime briefly (~10 ms) to avoid a jarring 40 ms silence gap
-    } else if (consumed > 0) {
-        const float* last = out + static_cast<size_t>(consumed - 1) * channels_;
+    } else if (produced > 0) {
+        const float* last = out + static_cast<size_t>(produced - 1) * channels_;
         for (uint32_t c = 0; c < channels_; ++c) lastSample_[c] = last[c];
     }
-    return static_cast<int32_t>(consumed);
+    return static_cast<int32_t>(produced);
 }
 
 void OhAudioOutput::interrupt(int32_t forceType, int32_t hint) {
@@ -245,6 +347,7 @@ void OhAudioOutput::interrupt(int32_t forceType, int32_t hint) {
         if (onInterrupt_) onInterrupt_(true);
     } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME && interrupted_) {
         activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
+        driftResetPending_.store(true, std::memory_order_release);
         primed_ = false;
         if (!paused_ && !startMixedRenderer()) {
             resumeFailed_ = true;  // the session ends with kOutputResumeError at the next HEARTBEAT / progress query
@@ -274,6 +377,7 @@ void OhAudioOutput::pause() {
 
 bool OhAudioOutput::resume() {
     activePrimeThresholdFrames_.store(startThresholdFrames_, std::memory_order_relaxed);
+    driftResetPending_.store(true, std::memory_order_release);
     primed_ = false;
     if (!renderer_ || (!interrupted_ && !startMixedRenderer())) return false;
     paused_ = false;

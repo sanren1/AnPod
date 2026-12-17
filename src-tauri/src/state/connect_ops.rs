@@ -768,7 +768,7 @@ impl AppState {
         };
         let format = AudioFormatV2::for_profile(profile, mode)
             .map_err(|_| "Unable to construct the authenticated Float32 format.".to_string())?;
-        let native = self.audio.probe_float_format()?;
+        let native = self.audio.probe_float_format_for_rate(format.sample_rate)?;
         crate::audio::validate_float_format_for_session(&native, format)?;
         let queue = Arc::new(FloatPcmQueue::new(mode == 1));
         queue.set_expected_format(format.sample_rate, 4096)?;

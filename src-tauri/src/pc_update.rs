@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
+    time::Duration,
 };
 use tauri::AppHandle;
 
@@ -63,6 +66,7 @@ pub struct PcUpdater {
 
 impl PcUpdater {
     pub fn new() -> Self {
+        cleanup_stale_update_dirs();
         Self {
             operation: tokio::sync::Mutex::new(()),
             install_gate: tokio::sync::Mutex::new(()),
@@ -147,11 +151,11 @@ impl PcUpdater {
                 "-StageDirectory",
                 stage_path,
             ];
-            run_powershell(&script, &args)
+            run_powershell(&script, &args)?;
+            verify_downloaded_zip_sha256(&result_stage, &result_release.asset_name)
         })
         .await
-        .map_err(|e| format!("更新下载任务失败：{e}"))?
-        .map(|_| ());
+        .map_err(|e| format!("更新下载任务失败：{e}"))?;
         if let Err(error) = result {
             let _ = fs::remove_dir_all(&stage);
             return Err(error);
@@ -375,6 +379,88 @@ fn updates_directory() -> Result<PathBuf, String> {
 
 fn result_path() -> Result<PathBuf, String> {
     Ok(updates_directory()?.join("last-install-result.json"))
+}
+
+const STALE_UPDATE_DIR_AGE: Duration = Duration::from_secs(3600);
+
+fn cleanup_stale_update_dirs() {
+    if let Ok(parent) = updates_directory() {
+        cleanup_stale_update_dirs_in(&parent, STALE_UPDATE_DIR_AGE);
+    }
+}
+
+fn cleanup_stale_update_dirs_in(parent: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+        }
+        let is_stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn verify_downloaded_zip_sha256(stage: &Path, asset_name: &str) -> Result<(), String> {
+    let sums_path = stage.join("SHA256SUMS.txt");
+    let sums_text =
+        fs::read_to_string(&sums_path).map_err(|e| format!("无法读取 SHA256SUMS.txt：{e}"))?;
+    let mut matched = sums_text.lines().filter_map(|line| {
+        let line = line.trim_end_matches('\r');
+        let (hash, name) = line.split_once("  ")?;
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && name == asset_name {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+    let expected = matched
+        .next()
+        .ok_or_else(|| "SHA256SUMS.txt 中未找到目标更新包的摘要行。".to_string())?;
+    if matched.next().is_some() {
+        return Err("SHA256SUMS.txt 中存在重复的目标更新包摘要行。".into());
+    }
+    let zip_path = stage.join(asset_name);
+    let mut file =
+        fs::File::open(&zip_path).map_err(|e| format!("无法打开已下载的更新包进行校验：{e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("读取已下载的更新包失败：{e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    if actual != expected {
+        return Err("下载更新包的原生 SHA-256 校验失败。".into());
+    }
+    Ok(())
 }
 
 fn validate_release(release: &Release) -> Result<(), String> {
@@ -898,5 +984,50 @@ mod tests {
         run_case(&root, "retry", false, true);
         // The restarted fake app may still hold its directory; the next run removes it.
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_sha256_verifies_downloaded_zip_and_rejects_tampering() {
+        let dir = std::env::temp_dir().join(format!("anpod-sha256-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let asset = "AnPod-2.0.0-tauri-win-x64-portable.zip";
+        let payload = b"anpod-portable-zip-test-payload";
+        fs::write(dir.join(asset), payload).unwrap();
+        let digest: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        fs::write(dir.join("SHA256SUMS.txt"), format!("{digest}  {asset}\r\n")).unwrap();
+        assert!(verify_downloaded_zip_sha256(&dir, asset).is_ok());
+
+        // Tamper with payload
+        fs::write(dir.join(asset), b"tampered-payload").unwrap();
+        assert!(verify_downloaded_zip_sha256(&dir, asset).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_update_dirs_removes_only_expired_subdirectories() {
+        let dir = std::env::temp_dir().join(format!("anpod-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sub = dir.join("1234-0");
+        fs::create_dir_all(&sub).unwrap();
+        let result_file = dir.join("last-install-result.json");
+        fs::write(&result_file, b"{}").unwrap();
+
+        // Fresh directory should NOT be removed when max_age is 1 hour.
+        cleanup_stale_update_dirs_in(&dir, Duration::from_secs(3600));
+        assert!(sub.is_dir());
+        assert!(result_file.is_file());
+
+        // With max_age = ZERO, stale subdirectory is removed while regular files remain.
+        cleanup_stale_update_dirs_in(&dir, Duration::ZERO);
+        assert!(!sub.exists());
+        assert!(result_file.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

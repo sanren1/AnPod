@@ -78,6 +78,25 @@ fn authenticated_pcm24_format_is_checked_against_each_actual_native_mix_before_s
     actual.capture_channels = 2;
     actual.capture_sample_format = super::FLOAT_CAPTURE_FORMAT_INTEGER;
     assert!(super::validate_float_format_for_session(&actual, hifi).is_err());
+
+    // WASAPI auto-resampled capture (48 kHz mix -> 96 kHz capture with RESAMPLED flag)
+    let resampled = super::CaptureFormatV2 {
+        size: 48,
+        version: 2,
+        mix_sample_rate: 48_000,
+        mix_channels: 2,
+        mix_sample_format: super::FLOAT_CAPTURE_FORMAT_FLOAT,
+        mix_container_bits: 32,
+        mix_valid_bits: 32,
+        capture_sample_rate: 96_000,
+        capture_channels: 2,
+        capture_sample_format: super::FLOAT_CAPTURE_FORMAT_FLOAT,
+        conversion_flags: super::FLOAT_CONVERSION_RESAMPLED,
+        ..super::CaptureFormatV2::default()
+    };
+    assert!(super::NativeV2Fns::validate_capture_format(&resampled).is_ok());
+    assert!(super::validate_float_format_for_session(&resampled, hires).is_ok());
+    assert!(super::validate_float_format_for_session(&resampled, hifi).is_err());
 }
 
 #[test]

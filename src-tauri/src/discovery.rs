@@ -692,7 +692,7 @@ pub(crate) fn discover_on_interface(
         }
     }
     if candidates.is_empty() {
-        return Err("No AnPod Receiver answered on the selected interface; it may be unreachable or stopped and require authorized USB/bootstrap. Discovery cannot determine the cause.".into());
+        return Err("所选网卡未搜索到 AnPod Receiver；设备可能离线、不在同一局域网，或尚未启动无线接收服务。".into());
     }
     Ok(candidates)
 }

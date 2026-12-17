@@ -13,6 +13,7 @@ export type Settings = {
   lastReceiverEndpoint: string | null;
   audioQuality: "standard" | "hifi" | "hires";
   playbackMode: "Balanced" | "LowLatency"; appearanceTheme: "System" | "Light" | "Dark";
+  autoAcceptPairedOffers?: boolean;
 };
 export type NegotiatedAudioFormat = {
   codecVersion: 1 | 2; sampleFormat: "pcm16le" | "pcm24le" | "float32le"; sampleRateHz: number;

@@ -189,3 +189,62 @@ fn read_anhb_rejects_oversized_length_and_bad_magic() {
     let mut bad: &[u8] = b"XXXX\x01\x01\x00\x00";
     assert!(read_anhb(&mut bad).is_err());
 }
+
+#[test]
+fn concurrent_pairing_allows_tablet_confirm_or_cancel_first() {
+    // Case 1: Tablet sends PAIR_SAVED before PC confirms.
+    let (mut host, mut tablet) = pair();
+    let material = test_adb_binding_material();
+    let commitment = material.commitment();
+    let tablet_handle = thread::spawn(move || {
+        read_anhb(&mut tablet).unwrap();
+        tablet
+            .write_all(&encode_anhb(PAIR_NONCE, &[5; 16]))
+            .unwrap();
+        tablet
+            .write_all(&encode_anhb(PAIR_SAVED, &commitment))
+            .unwrap();
+        assert_eq!(read_anhb(&mut tablet).unwrap().0, PAIR_CONFIRMED);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let pc_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        tx.send(true).unwrap();
+    });
+    host_pair_concurrent(
+        &mut host,
+        &material,
+        |code| assert_eq!(code.len(), 6),
+        &rx,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    pc_handle.join().unwrap();
+    tablet_handle.join().unwrap();
+
+    // Case 2: Tablet cancels before PC answers; PC unblocks immediately.
+    let (mut host, mut tablet) = pair();
+    let tablet_handle = thread::spawn(move || {
+        read_anhb(&mut tablet).unwrap();
+        tablet
+            .write_all(&encode_anhb(PAIR_NONCE, &[5; 16]))
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+        tablet
+            .write_all(&encode_anhb(PAIR_CANCEL, &[CANCEL_USER]))
+            .unwrap();
+    });
+    let (_tx, rx) = std::sync::mpsc::channel::<bool>();
+    let started = Instant::now();
+    let err = host_pair_concurrent(
+        &mut host,
+        &material,
+        |_| {},
+        &rx,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap_err();
+    assert_eq!(err, "平板已取消配对");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    tablet_handle.join().unwrap();
+}

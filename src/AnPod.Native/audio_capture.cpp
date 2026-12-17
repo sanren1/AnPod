@@ -63,6 +63,9 @@ static const DWORD kStereoChannelMask = 0x1 | 0x2;
 static IMMDeviceEnumerator* g_pEnumerator = NULL;
 static IAudioClient* g_pAudioClient = NULL;
 static IAudioCaptureClient* g_pCaptureClient = NULL;
+static std::mutex g_audioClientMutex;
+static HANDLE g_hCaptureEvent = NULL;
+static HANDLE g_hStopEvent = NULL;
 static HANDLE g_hCaptureThread = NULL;
 static HANDLE g_hListenThread = NULL;
 static volatile BOOL g_bRunning = FALSE;
@@ -75,6 +78,7 @@ static void* g_pcmCallbackUserData = NULL;
 static FloatPcmCallbackV2 g_floatPcmCallback = NULL;
 static void* g_floatPcmCallbackUserData = NULL;
 static BOOL g_bFloatCaptureMode = FALSE;
+static uint32_t g_requestedFloatSampleRate = 0;
 static AudioCaptureFormatV2 g_captureFormatV2 = {};
 
 /* What the capture thread forwards. FALSE keeps the socket alive but feeds the
@@ -309,201 +313,104 @@ static void CopyStereoPcm16(const BYTE* source, UINT32 frames, short* destinatio
     memcpy(destination, source, (size_t)frames * kOutputChannels * sizeof(short));
 }
 
-static DWORD WINAPI CaptureThread(LPVOID lpParam)
+static void BuildPcm16TargetFormat(WAVEFORMATEXTENSIBLE* target)
 {
-    (void)lpParam;
-    uint64_t nextFrameIndex = 0;
-    DWORD mmcssTaskIndex = 0;
-    HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
-    if (mmcssHandle == NULL)
+    memset(target, 0, sizeof(*target));
+    target->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    target->Format.nChannels = kOutputChannels;
+    target->Format.nSamplesPerSec = kOutputSampleRate;
+    target->Format.wBitsPerSample = kOutputBitsPerSample;
+    target->Format.nBlockAlign = (WORD)(kOutputChannels * kOutputBitsPerSample / 8);
+    target->Format.nAvgBytesPerSec = kOutputSampleRate * target->Format.nBlockAlign;
+    target->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    target->SubFormat = kSubtypePcm;
+    target->Samples.wValidBitsPerSample = kOutputBitsPerSample;
+    target->dwChannelMask = kStereoChannelMask;
+}
+
+static void BuildFloat32TargetFormat(UINT32 sampleRate, WAVEFORMATEXTENSIBLE* target)
+{
+    memset(target, 0, sizeof(*target));
+    target->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+    target->Format.nChannels = 2;
+    target->Format.nSamplesPerSec = sampleRate;
+    target->Format.wBitsPerSample = 32;
+    target->Format.nBlockAlign = 2 * sizeof(float);
+    target->Format.nAvgBytesPerSec = sampleRate * target->Format.nBlockAlign;
+    target->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+    target->SubFormat = kSubtypeFloat;
+    target->Samples.wValidBitsPerSample = 32;
+    target->dwChannelMask = kStereoChannelMask;
+}
+
+static BOOL EnsureCaptureEventsCreated(void)
+{
+    if (g_hCaptureEvent == NULL)
     {
-        char message[128];
-        snprintf(message, sizeof(message),
-            "capture thread could not join MMCSS Pro Audio (error %lu)", GetLastError());
-        SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, message);
-        g_bRunning = FALSE;
-        return 1;
-    }
-
-    /* 1 ms timer resolution so Sleep(1) does not become a 15.6 ms burst that
-       underruns the Android AudioTrack. Balanced in the exit path below. */
-    timeBeginPeriod(1);
-
-    const int kMaxFrames = 48000; /* one second of stereo PCM16 */
-    short* outBuf = (short*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)kMaxFrames * 2 * sizeof(short));
-
-    if (outBuf == NULL)
-    {
-        SetLastErrorState(ANPOD_ERR_OUT_OF_MEMORY, "out of memory allocating conversion buffer");
-        timeEndPeriod(1);
-        if (mmcssHandle != NULL && !AvRevertMmThreadCharacteristics(mmcssHandle))
+        g_hCaptureEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (g_hCaptureEvent == NULL)
         {
-            char message[128];
-            snprintf(message, sizeof(message),
-                "capture thread could not leave MMCSS Pro Audio (error %lu)", GetLastError());
-            SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, message);
-        }
-        return 1;
-    }
-
-    PcmCallback pcmCallback = NULL;
-    {
-        std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
-        pcmCallback = g_pcmCallback;
-    }
-
-    /* Format header first only for the legacy TCP sink. */
-    if (pcmCallback == NULL && g_clientSocket != INVALID_SOCKET)
-    {
-        if (!SendFormatHeader(g_clientSocket))
-        {
-            SetLastErrorState(ANPOD_ERR_SEND_FAILED, "audio format header was not sent completely");
-            g_bRunning = FALSE;
-            closesocket(g_clientSocket);
-            g_clientSocket = INVALID_SOCKET;
-            g_bConnected = FALSE;
+            SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "could not create WASAPI capture event");
+            return FALSE;
         }
     }
-
-    while (g_bRunning)
+    if (g_hStopEvent == NULL)
     {
-        Sleep(1);
-
-        if (!g_pCaptureClient || !g_bRunning)
+        g_hStopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (g_hStopEvent == NULL)
         {
-            break;
-        }
-
-        UINT32 packetLength = 0;
-        HRESULT hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
-
-        if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
-        {
-            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
-                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-            break;
-        }
-
-        if (FAILED(hr))
-        {
-            break;
-        }
-
-        while (packetLength != 0 && g_bRunning)
-        {
-            BYTE* pData = NULL;
-            UINT32 numFramesAvailable = 0;
-            DWORD flags = 0;
-
-            hr = g_pCaptureClient->GetBuffer(&pData, &numFramesAvailable, &flags, NULL, NULL);
-
-            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
-            {
-                SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
-                    DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-                g_bRunning = FALSE;
-                break;
-            }
-
-            if (FAILED(hr))
-            {
-                break;
-            }
-
-            UINT32 frames = numFramesAvailable;
-            if (frames > (UINT32)kMaxFrames)
-            {
-                /* Only the leading second is converted; the rest is released
-                   below so the engine is not stalled. */
-                frames = (UINT32)kMaxFrames;
-            }
-
-            if (!g_bStreamingEnabled)
-            {
-                /* Paused: the peer must keep receiving frames or its AudioTrack
-                   underruns and the resume is audible as a gap. Silence keeps
-                   the pipeline primed and the socket alive (plan §5.3). */
-                memset(outBuf, 0, (size_t)frames * 2 * sizeof(short));
-            }
-            else if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || pData == NULL)
-            {
-                memset(outBuf, 0, (size_t)frames * 2 * sizeof(short));
-            }
-            else
-            {
-                CopyStereoPcm16(pData, frames, outBuf);
-            }
-
-            /* Release before sending so the engine can keep filling while we
-               are blocked on the socket (avoids DATA_DISCONTINUITY). */
-            g_pCaptureClient->ReleaseBuffer(numFramesAvailable);
-
-            if (frames > UINT64_MAX - nextFrameIndex)
-            {
-                SetLastErrorState(ANPOD_ERR_PCM_CALLBACK, "PCM sample frame index exhausted");
-                g_bRunning = FALSE;
-                break;
-            }
-
-            BOOL forwardedToPcmSink = FALSE;
-            {
-                std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
-                if (g_pcmCallback != NULL)
-                {
-                    g_pcmCallback((const int16_t*)outBuf, frames, kOutputSampleRate,
-                        kOutputChannels, nextFrameIndex, g_pcmCallbackUserData);
-                    forwardedToPcmSink = TRUE;
-                }
-            }
-            nextFrameIndex += frames;
-
-            if (!forwardedToPcmSink && g_clientSocket != INVALID_SOCKET)
-            {
-                int result = SendPacket(
-                    g_clientSocket,
-                    (const char*)outBuf,
-                    (int)(frames * 2 * sizeof(short)),
-                    TRUE);
-
-                if (result < 0)
-                {
-                    SetLastErrorState(ANPOD_ERR_SEND_FAILED,
-                        "audio send timed out or ended before the PCM packet was complete");
-                    g_bRunning = FALSE;
-                    closesocket(g_clientSocket);
-                    g_clientSocket = INVALID_SOCKET;
-                    g_bConnected = FALSE;
-                    break;
-                }
-            }
-
-            hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
-
-            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
-            {
-                SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
-                    DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-                g_bRunning = FALSE;
-                break;
-            }
-
-            if (FAILED(hr))
-            {
-                break;
-            }
+            SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "could not create capture stop event");
+            return FALSE;
         }
     }
+    return TRUE;
+}
 
-    HeapFree(GetProcessHeap(), 0, outBuf);
-    timeEndPeriod(1);
-    if (mmcssHandle != NULL && !AvRevertMmThreadCharacteristics(mmcssHandle))
+static BOOL InitializeWasapiClient(
+    IAudioClient* audioClient,
+    const WAVEFORMATEXTENSIBLE* target,
+    HANDLE captureEvent,
+    HRESULT* outHr)
+{
+    const DWORD eventFlags =
+        AUDCLNT_STREAMFLAGS_LOOPBACK |
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    HRESULT hr = audioClient->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        eventFlags,
+        0,
+        0,
+        (const WAVEFORMATEX*)target,
+        NULL);
+
+    if (hr == E_INVALIDARG)
     {
-        char message[128];
-        snprintf(message, sizeof(message),
-            "capture thread could not leave MMCSS Pro Audio (error %lu)", GetLastError());
-        SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, message);
+        /* Fallback for legacy drivers that reject EVENTCALLBACK on loopback. */
+        const DWORD fallbackFlags =
+            AUDCLNT_STREAMFLAGS_LOOPBACK |
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            fallbackFlags,
+            0,
+            0,
+            (const WAVEFORMATEX*)target,
+            NULL);
+        if (outHr != NULL) *outHr = hr;
+        return SUCCEEDED(hr);
     }
-    return 0;
+
+    if (SUCCEEDED(hr) && captureEvent != NULL)
+    {
+        hr = audioClient->SetEventHandle(captureEvent);
+    }
+
+    if (outHr != NULL) *outHr = hr;
+    return SUCCEEDED(hr);
 }
 
 static BOOL ReadMixFormatV2(IAudioClient* audioClient, AudioCaptureFormatV2* result)
@@ -571,6 +478,404 @@ static BOOL ReadMixFormatV2(IAudioClient* audioClient, AudioCaptureFormatV2* res
     return TRUE;
 }
 
+static BOOL WaitForCaptureTick(DWORD timeoutMs)
+{
+    if (!g_bRunning)
+    {
+        return FALSE;
+    }
+
+    if (g_hCaptureEvent != NULL && g_hStopEvent != NULL)
+    {
+        HANDLE handles[2] = { g_hCaptureEvent, g_hStopEvent };
+        DWORD waitResult = WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+        if (waitResult == WAIT_OBJECT_0 + 1)
+        {
+            return FALSE;
+        }
+        return g_bRunning;
+    }
+
+    if (g_hCaptureEvent != NULL)
+    {
+        WaitForSingleObject(g_hCaptureEvent, timeoutMs);
+        return g_bRunning;
+    }
+
+    Sleep(timeoutMs);
+    return g_bRunning;
+}
+
+static void ReleaseActiveCaptureInterfaces(void)
+{
+    IAudioCaptureClient* oldCapture = NULL;
+    IAudioClient* oldAudio = NULL;
+    {
+        std::lock_guard<std::mutex> lock(g_audioClientMutex);
+        oldCapture = g_pCaptureClient;
+        oldAudio = g_pAudioClient;
+        g_pCaptureClient = NULL;
+        g_pAudioClient = NULL;
+    }
+    if (oldCapture != NULL)
+    {
+        oldCapture->Release();
+    }
+    if (oldAudio != NULL)
+    {
+        oldAudio->Stop();
+        oldAudio->Release();
+    }
+}
+
+/* Rebinds WASAPI loopback to the current default render endpoint after
+   AUDCLNT_E_DEVICE_INVALIDATED without terminating the capture thread. */
+static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
+{
+    OutputDebugStringW(L"AnPod: WASAPI device invalidated; rebinding default render endpoint.\n");
+    ReleaseActiveCaptureInterfaces();
+
+    while (g_bRunning)
+    {
+        if (g_hStopEvent != NULL)
+        {
+            if (WaitForSingleObject(g_hStopEvent, 100) == WAIT_OBJECT_0)
+            {
+                return FALSE;
+            }
+        }
+        else
+        {
+            Sleep(100);
+        }
+
+        if (!g_bRunning)
+        {
+            return FALSE;
+        }
+
+        IMMDeviceEnumerator* enumerator = NULL;
+        HRESULT hr = CoCreateInstance(
+            __uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), (void**)&enumerator);
+        if (FAILED(hr) || enumerator == NULL)
+        {
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        IMMDevice* device = NULL;
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        enumerator->Release();
+        if (FAILED(hr) || device == NULL)
+        {
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        IAudioClient* newAudioClient = NULL;
+        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&newAudioClient);
+        device->Release();
+        if (FAILED(hr) || newAudioClient == NULL)
+        {
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        AudioCaptureFormatV2 newFormat = {};
+        WAVEFORMATEXTENSIBLE target = {};
+        if (isFloatMode)
+        {
+            if (!ReadMixFormatV2(newAudioClient, &newFormat))
+            {
+                newAudioClient->Release();
+                continue;
+            }
+            if (targetSampleRate != 0 && targetSampleRate != newFormat.mixSampleRate)
+            {
+                newFormat.captureSampleRate = targetSampleRate;
+                newFormat.conversionFlags |= ANPOD_AUDIO_CONVERSION_RESAMPLED;
+            }
+            BuildFloat32TargetFormat(newFormat.captureSampleRate, &target);
+        }
+        else
+        {
+            BuildPcm16TargetFormat(&target);
+        }
+
+        if (g_hCaptureEvent != NULL)
+        {
+            ResetEvent(g_hCaptureEvent);
+        }
+
+        if (!InitializeWasapiClient(newAudioClient, &target, g_hCaptureEvent, &hr))
+        {
+            newAudioClient->Release();
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        IAudioCaptureClient* newCaptureClient = NULL;
+        hr = newAudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&newCaptureClient);
+        if (FAILED(hr) || newCaptureClient == NULL)
+        {
+            newAudioClient->Release();
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        hr = newAudioClient->Start();
+        if (FAILED(hr))
+        {
+            newCaptureClient->Release();
+            newAudioClient->Release();
+            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
+                DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
+            continue;
+        }
+
+        BOOL installed = FALSE;
+        {
+            std::lock_guard<std::mutex> lock(g_audioClientMutex);
+            if (g_bRunning)
+            {
+                g_pAudioClient = newAudioClient;
+                g_pCaptureClient = newCaptureClient;
+                if (isFloatMode)
+                {
+                    g_captureFormatV2 = newFormat;
+                }
+                installed = TRUE;
+            }
+        }
+
+        if (!installed)
+        {
+            newAudioClient->Stop();
+            newCaptureClient->Release();
+            newAudioClient->Release();
+            return FALSE;
+        }
+
+        SetLastErrorState(ANPOD_OK, NULL);
+        OutputDebugStringW(L"AnPod: WASAPI default render endpoint rebound successfully.\n");
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static DWORD WINAPI CaptureThread(LPVOID lpParam)
+{
+    (void)lpParam;
+    const HRESULT comHr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    const BOOL comInitialized = SUCCEEDED(comHr);
+
+    uint64_t nextFrameIndex = 0;
+    DWORD mmcssTaskIndex = 0;
+    HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
+    if (mmcssHandle == NULL)
+    {
+        OutputDebugStringW(L"AnPod: CaptureThread could not join MMCSS Pro Audio; continuing without MMCSS.\n");
+    }
+
+    const int kMaxFrames = 48000; /* one second of stereo PCM16 */
+    short* outBuf = (short*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)kMaxFrames * 2 * sizeof(short));
+
+    if (outBuf == NULL)
+    {
+        SetLastErrorState(ANPOD_ERR_OUT_OF_MEMORY, "out of memory allocating conversion buffer");
+        if (mmcssHandle != NULL)
+        {
+            AvRevertMmThreadCharacteristics(mmcssHandle);
+        }
+        if (comInitialized)
+        {
+            CoUninitialize();
+        }
+        return 1;
+    }
+
+    PcmCallback pcmCallback = NULL;
+    {
+        std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
+        pcmCallback = g_pcmCallback;
+    }
+
+    /* Format header first only for the legacy TCP sink. */
+    if (pcmCallback == NULL && g_clientSocket != INVALID_SOCKET)
+    {
+        if (!SendFormatHeader(g_clientSocket))
+        {
+            SetLastErrorState(ANPOD_ERR_SEND_FAILED, "audio format header was not sent completely");
+            g_bRunning = FALSE;
+            closesocket(g_clientSocket);
+            g_clientSocket = INVALID_SOCKET;
+            g_bConnected = FALSE;
+        }
+    }
+
+    while (g_bRunning)
+    {
+        if (!WaitForCaptureTick(10))
+        {
+            break;
+        }
+
+        if (!g_pCaptureClient || !g_bRunning)
+        {
+            break;
+        }
+
+        UINT32 packetLength = 0;
+        HRESULT hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
+
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+        {
+            if (!RebindDefaultEndpoint(FALSE, kOutputSampleRate))
+            {
+                break;
+            }
+            continue;
+        }
+
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        BOOL deviceInvalidated = FALSE;
+        while (packetLength != 0 && g_bRunning)
+        {
+            BYTE* pData = NULL;
+            UINT32 numFramesAvailable = 0;
+            DWORD flags = 0;
+
+            hr = g_pCaptureClient->GetBuffer(&pData, &numFramesAvailable, &flags, NULL, NULL);
+
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            {
+                deviceInvalidated = TRUE;
+                break;
+            }
+
+            if (FAILED(hr))
+            {
+                break;
+            }
+
+            UINT32 frames = numFramesAvailable;
+            if (frames > (UINT32)kMaxFrames)
+            {
+                /* Only the leading second is converted; the rest is released
+                   below so the engine is not stalled. */
+                frames = (UINT32)kMaxFrames;
+            }
+
+            if (!g_bStreamingEnabled)
+            {
+                /* Paused: the peer must keep receiving frames or its AudioTrack
+                   underruns and the resume is audible as a gap. Silence keeps
+                   the pipeline primed and the socket alive (plan §5.3). */
+                memset(outBuf, 0, (size_t)frames * 2 * sizeof(short));
+            }
+            else if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || pData == NULL)
+            {
+                memset(outBuf, 0, (size_t)frames * 2 * sizeof(short));
+            }
+            else
+            {
+                CopyStereoPcm16(pData, frames, outBuf);
+            }
+
+            /* Release before sending so the engine can keep filling while we
+               are blocked on the socket (avoids DATA_DISCONTINUITY). */
+            hr = g_pCaptureClient->ReleaseBuffer(numFramesAvailable);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            {
+                deviceInvalidated = TRUE;
+                break;
+            }
+
+            if (frames > UINT64_MAX - nextFrameIndex)
+            {
+                SetLastErrorState(ANPOD_ERR_PCM_CALLBACK, "PCM sample frame index exhausted");
+                g_bRunning = FALSE;
+                break;
+            }
+
+            BOOL forwardedToPcmSink = FALSE;
+            {
+                std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
+                if (g_pcmCallback != NULL)
+                {
+                    g_pcmCallback((const int16_t*)outBuf, frames, kOutputSampleRate,
+                        kOutputChannels, nextFrameIndex, g_pcmCallbackUserData);
+                    forwardedToPcmSink = TRUE;
+                }
+            }
+            nextFrameIndex += frames;
+
+            if (!forwardedToPcmSink && g_clientSocket != INVALID_SOCKET)
+            {
+                int result = SendPacket(
+                    g_clientSocket,
+                    (const char*)outBuf,
+                    (int)(frames * 2 * sizeof(short)),
+                    TRUE);
+
+                if (result < 0)
+                {
+                    SetLastErrorState(ANPOD_ERR_SEND_FAILED,
+                        "audio send timed out or ended before the PCM packet was complete");
+                    g_bRunning = FALSE;
+                    closesocket(g_clientSocket);
+                    g_clientSocket = INVALID_SOCKET;
+                    g_bConnected = FALSE;
+                    break;
+                }
+            }
+
+            hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
+
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            {
+                deviceInvalidated = TRUE;
+                break;
+            }
+
+            if (FAILED(hr))
+            {
+                break;
+            }
+        }
+
+        if (deviceInvalidated)
+        {
+            if (!RebindDefaultEndpoint(FALSE, kOutputSampleRate))
+            {
+                break;
+            }
+        }
+    }
+
+    HeapFree(GetProcessHeap(), 0, outBuf);
+    if (mmcssHandle != NULL)
+    {
+        AvRevertMmThreadCharacteristics(mmcssHandle);
+    }
+    if (comInitialized)
+    {
+        CoUninitialize();
+    }
+    return 0;
+}
+
 static void ReportFloatCaptureFailure(const char* operation, HRESULT hr)
 {
     char message[160];
@@ -582,25 +887,31 @@ static void ReportFloatCaptureFailure(const char* operation, HRESULT hr)
 static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
 {
     (void)lpParam;
+    const HRESULT comHr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    const BOOL comInitialized = SUCCEEDED(comHr);
+
     uint64_t nextFrameIndex = 0;
     DWORD mmcssTaskIndex = 0;
     HANDLE mmcssHandle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mmcssTaskIndex);
     if (mmcssHandle == NULL)
     {
-        SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "capture thread could not join MMCSS Pro Audio");
-        g_bRunning = FALSE;
-        return 1;
+        OutputDebugStringW(L"AnPod: FloatCaptureThread could not join MMCSS Pro Audio; continuing without MMCSS.\n");
     }
 
-    timeBeginPeriod(1);
     const UINT32 maxFrames = kMaxFloatCallbackFrames;
     float* outBuf = (float*)HeapAlloc(GetProcessHeap(), 0,
         (SIZE_T)maxFrames * 2 * sizeof(float));
     if (outBuf == NULL)
     {
         SetLastErrorState(ANPOD_ERR_OUT_OF_MEMORY, "out of memory allocating Float32 callback buffer");
-        timeEndPeriod(1);
-        AvRevertMmThreadCharacteristics(mmcssHandle);
+        if (mmcssHandle != NULL)
+        {
+            AvRevertMmThreadCharacteristics(mmcssHandle);
+        }
+        if (comInitialized)
+        {
+            CoUninitialize();
+        }
         g_bRunning = FALSE;
         return 1;
     }
@@ -609,10 +920,14 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
        and its context remain immutable for the thread lifetime. */
     FloatPcmCallbackV2 callback = g_floatPcmCallback;
     void* userData = g_floatPcmCallbackUserData;
+    const UINT32 activeSampleRate = g_captureFormatV2.captureSampleRate;
 
     while (g_bRunning)
     {
-        Sleep(1);
+        if (!WaitForCaptureTick(10))
+        {
+            break;
+        }
         if (g_pCaptureClient == NULL || !g_bRunning)
         {
             break;
@@ -622,8 +937,11 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
         HRESULT hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
         if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
         {
-            SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED, DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-            break;
+            if (!RebindDefaultEndpoint(TRUE, activeSampleRate))
+            {
+                break;
+            }
+            continue;
         }
         if (FAILED(hr))
         {
@@ -632,6 +950,7 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
             break;
         }
 
+        BOOL deviceInvalidated = FALSE;
         while (packetLength != 0 && g_bRunning)
         {
             BYTE* data = NULL;
@@ -640,8 +959,7 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
             hr = g_pCaptureClient->GetBuffer(&data, &framesAvailable, &flags, NULL, NULL);
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
             {
-                SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED, DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-                g_bRunning = FALSE;
+                deviceInvalidated = TRUE;
                 break;
             }
             if (FAILED(hr))
@@ -662,7 +980,7 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
             if (!AnPodDispatchFloatFramesV2(
                 (const float*)data,
                 framesAvailable,
-                g_captureFormatV2.captureSampleRate,
+                activeSampleRate,
                 (uint16_t)g_captureFormatV2.captureChannels,
                 !g_bStreamingEnabled || (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == NULL,
                 outBuf,
@@ -677,6 +995,11 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
             }
 
             hr = g_pCaptureClient->ReleaseBuffer(framesAvailable);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            {
+                deviceInvalidated = TRUE;
+                break;
+            }
             if (FAILED(hr))
             {
                 ReportFloatCaptureFailure("WASAPI ReleaseBuffer", hr);
@@ -687,8 +1010,7 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
             hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
             if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
             {
-                SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED, DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
-                g_bRunning = FALSE;
+                deviceInvalidated = TRUE;
                 break;
             }
             if (FAILED(hr))
@@ -698,13 +1020,24 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
                 break;
             }
         }
+
+        if (deviceInvalidated)
+        {
+            if (!RebindDefaultEndpoint(TRUE, activeSampleRate))
+            {
+                break;
+            }
+        }
     }
 
     HeapFree(GetProcessHeap(), 0, outBuf);
-    timeEndPeriod(1);
-    if (!AvRevertMmThreadCharacteristics(mmcssHandle))
+    if (mmcssHandle != NULL)
     {
-        SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "capture thread could not leave MMCSS Pro Audio");
+        AvRevertMmThreadCharacteristics(mmcssHandle);
+    }
+    if (comInitialized)
+    {
+        CoUninitialize();
     }
     g_bRunning = FALSE;
     return 0;
@@ -785,27 +1118,19 @@ int ANPOD_CALL AudioCapture_Initialize(void)
         return 0;
     }
 
+    if (!EnsureCaptureEventsCreated())
+    {
+        pDevice->Release();
+        AudioCapture_Cleanup();
+        return 0;
+    }
+
     /* Request the protocol format; shared-mode flags let Windows convert the
        endpoint mix format while capture remains 48 kHz stereo PCM16. */
     WAVEFORMATEXTENSIBLE target = {};
-    target.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    target.Format.nChannels = kOutputChannels;
-    target.Format.nSamplesPerSec = kOutputSampleRate;
-    target.Format.wBitsPerSample = kOutputBitsPerSample;
-    target.Format.nBlockAlign = (WORD)(kOutputChannels * kOutputBitsPerSample / 8);
-    target.Format.nAvgBytesPerSec = kOutputSampleRate * target.Format.nBlockAlign;
-    target.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    target.SubFormat = kSubtypePcm;
-    target.Samples.wValidBitsPerSample = kOutputBitsPerSample;
-    target.dwChannelMask = kStereoChannelMask;
+    BuildPcm16TargetFormat(&target);
 
-    hr = g_pAudioClient->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        0, 0, (WAVEFORMATEX*)&target, NULL);
-
-    if (FAILED(hr))
+    if (!InitializeWasapiClient(g_pAudioClient, &target, g_hCaptureEvent, &hr))
     {
         char message[128];
         snprintf(message, sizeof(message),
@@ -868,20 +1193,24 @@ int ANPOD_CALL AudioCapture_GetCaptureFormatV2(AudioCaptureFormatV2* format)
         SetLastErrorState(ANPOD_ERR_UNSUPPORTED_FORMAT, "invalid AudioCaptureFormatV2 size or version");
         return 0;
     }
-    if (g_pAudioClient == NULL)
-    {
-        SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "capture format is unavailable before initialization");
-        return 0;
-    }
 
     AudioCaptureFormatV2 value = {};
-    if (g_captureFormatV2.mixSampleRate != 0)
     {
-        value = g_captureFormatV2;
-    }
-    else if (!ReadMixFormatV2(g_pAudioClient, &value))
-    {
-        return 0;
+        std::lock_guard<std::mutex> lock(g_audioClientMutex);
+        if (g_pAudioClient == NULL)
+        {
+            SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, "capture format is unavailable before initialization");
+            return 0;
+        }
+
+        if (g_captureFormatV2.mixSampleRate != 0)
+        {
+            value = g_captureFormatV2;
+        }
+        else if (!ReadMixFormatV2(g_pAudioClient, &value))
+        {
+            return 0;
+        }
     }
 
     if (!g_bFloatCaptureMode)
@@ -905,8 +1234,20 @@ int ANPOD_CALL AudioCapture_GetCaptureFormatV2(AudioCaptureFormatV2* format)
     return 1;
 }
 
-int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
+int ANPOD_CALL AudioCapture_InitializeFloatV2ForRate(
+    uint32_t targetSampleRate,
+    AudioCaptureFloatFormat* outFormat)
 {
+    if (outFormat != NULL)
+    {
+        if ((outFormat->size != 0 && outFormat->size < sizeof(*outFormat)) ||
+            (outFormat->version != 0 && outFormat->version != 2))
+        {
+            SetLastErrorState(ANPOD_ERR_UNSUPPORTED_FORMAT, "invalid AudioCaptureFormatV2 size or version");
+            return 0;
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
         if (g_pcmCallback != NULL)
@@ -918,7 +1259,22 @@ int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
     }
     if (g_pAudioClient != NULL)
     {
-        if (g_bFloatCaptureMode) return 1;
+        if (g_bFloatCaptureMode)
+        {
+            if (targetSampleRate == g_requestedFloatSampleRate ||
+                (targetSampleRate != 0 && targetSampleRate == g_captureFormatV2.captureSampleRate))
+            {
+                if (outFormat != NULL)
+                {
+                    *outFormat = g_captureFormatV2;
+                }
+                SetLastErrorState(ANPOD_OK, NULL);
+                return 1;
+            }
+            SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT,
+                "Float32 capture is already initialized with a different sample rate; Cleanup is required");
+            return 0;
+        }
         SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT,
             "legacy PCM16 capture is initialized; Cleanup is required before Float32 initialization");
         return 0;
@@ -971,6 +1327,13 @@ int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
         return 0;
     }
 
+    if (!EnsureCaptureEventsCreated())
+    {
+        device->Release();
+        AudioCapture_Cleanup();
+        return 0;
+    }
+
     AudioCaptureFormatV2 format = {};
     if (!ReadMixFormatV2(g_pAudioClient, &format))
     {
@@ -979,27 +1342,21 @@ int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
         return 0;
     }
 
+    if (targetSampleRate != 0 && targetSampleRate != format.mixSampleRate)
+    {
+        format.captureSampleRate = targetSampleRate;
+        format.conversionFlags |= ANPOD_AUDIO_CONVERSION_RESAMPLED;
+    }
+
     WAVEFORMATEXTENSIBLE target = {};
-    target.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    target.Format.nChannels = 2;
-    target.Format.nSamplesPerSec = format.mixSampleRate;
-    target.Format.wBitsPerSample = 32;
-    target.Format.nBlockAlign = 2 * sizeof(float);
-    target.Format.nAvgBytesPerSec = format.mixSampleRate * target.Format.nBlockAlign;
-    target.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    target.SubFormat = kSubtypeFloat;
-    target.Samples.wValidBitsPerSample = 32;
-    target.dwChannelMask = kStereoChannelMask;
-    hr = g_pAudioClient->Initialize(AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-        0, 0, (WAVEFORMATEX*)&target, NULL);
-    if (FAILED(hr))
+    BuildFloat32TargetFormat(format.captureSampleRate, &target);
+
+    if (!InitializeWasapiClient(g_pAudioClient, &target, g_hCaptureEvent, &hr))
     {
         char message[160];
         snprintf(message, sizeof(message),
             "WASAPI could not initialize %lu Hz stereo Float32 shared-mode capture (HRESULT 0x%08lX)",
-            (unsigned long)format.mixSampleRate, (unsigned long)hr);
+            (unsigned long)format.captureSampleRate, (unsigned long)hr);
         SetLastErrorState(ANPOD_ERR_AUDIO_CLIENT_INIT, message);
         device->Release();
         AudioCapture_Cleanup();
@@ -1024,10 +1381,20 @@ int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
     }
 
     g_captureFormatV2 = format;
+    g_requestedFloatSampleRate = targetSampleRate;
     g_bFloatCaptureMode = TRUE;
     ResetSessionState();
+    if (outFormat != NULL)
+    {
+        *outFormat = format;
+    }
     SetLastErrorState(ANPOD_OK, NULL);
     return 1;
+}
+
+int ANPOD_CALL AudioCapture_InitializeFloatV2(void)
+{
+    return AudioCapture_InitializeFloatV2ForRate(0, NULL);
 }
 
 int ANPOD_CALL AudioCapture_SetFloatPcmCallbackV2(FloatPcmCallbackV2 callback, void* userData)
@@ -1220,6 +1587,15 @@ int ANPOD_CALL AudioCapture_Start(void)
         return 0;
     }
 
+    if (g_hStopEvent != NULL)
+    {
+        ResetEvent(g_hStopEvent);
+    }
+    if (g_hCaptureEvent != NULL)
+    {
+        ResetEvent(g_hCaptureEvent);
+    }
+
     HRESULT hr = g_pAudioClient->Start();
 
     if (FAILED(hr))
@@ -1260,6 +1636,16 @@ void ANPOD_CALL AudioCapture_Stop(void)
     g_bRunning = FALSE;
     g_bListening = FALSE;
 
+    if (g_hStopEvent != NULL)
+    {
+        SetEvent(g_hStopEvent);
+    }
+
+    if (g_hCaptureEvent != NULL)
+    {
+        SetEvent(g_hCaptureEvent);
+    }
+
     if (g_clientSocket != INVALID_SOCKET)
     {
         closesocket(g_clientSocket);
@@ -1272,9 +1658,12 @@ void ANPOD_CALL AudioCapture_Stop(void)
         g_listenSocket = INVALID_SOCKET;
     }
 
-    if (g_pAudioClient != NULL)
     {
-        g_pAudioClient->Stop();
+        std::lock_guard<std::mutex> lock(g_audioClientMutex);
+        if (g_pAudioClient != NULL)
+        {
+            g_pAudioClient->Stop();
+        }
     }
 }
 
@@ -1326,6 +1715,18 @@ void ANPOD_CALL AudioCapture_Cleanup(void)
         g_pEnumerator = NULL;
     }
 
+    if (g_hCaptureEvent != NULL)
+    {
+        CloseHandle(g_hCaptureEvent);
+        g_hCaptureEvent = NULL;
+    }
+
+    if (g_hStopEvent != NULL)
+    {
+        CloseHandle(g_hStopEvent);
+        g_hStopEvent = NULL;
+    }
+
     /* Only balance a CoInitializeEx we actually performed (plan §5.5). */
     if (g_bComInitialized)
     {
@@ -1343,6 +1744,7 @@ void ANPOD_CALL AudioCapture_Cleanup(void)
     g_floatPcmCallback = NULL;
     g_floatPcmCallbackUserData = NULL;
     g_bFloatCaptureMode = FALSE;
+    g_requestedFloatSampleRate = 0;
     memset(&g_captureFormatV2, 0, sizeof(g_captureFormatV2));
 
     g_connectCallback = NULL;

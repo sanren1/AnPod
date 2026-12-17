@@ -130,6 +130,17 @@ export const errorDetail = (message: string) => message.replace(/HARMONY_(START_
 // Discovery found nothing: a tablet only answers while its Wireless page listens.
 export const harmonyDiscoverySummary = (message: string, harmonyBinding: boolean) =>
   harmonyBinding && message.includes("No AnPod Receiver answered") ? strings.app.harmonyNotListening : null;
+// Friendly, actionable guidance when wireless discovery finds no receiver (Android or HarmonyOS).
+export const wirelessDiscoverySummary = (message: string, isHarmonyBinding: boolean) => {
+  const notFound = message.includes("No AnPod Receiver answered")
+    || message === strings.network.rowNotFound
+    || message === strings.network.noReceiverDiscovered
+    || message.includes("未收到 AnPod 接收端响应")
+    || message.includes("未发现 AnPod 接收端")
+    || message.includes("未搜索到 AnPod Receiver");
+  if (!notFound) return null;
+  return isHarmonyBinding ? strings.app.wirelessTabletNotFound : strings.app.wirelessPhoneNotFound;
+};
 export const receiverErrorMessage = (message: string) => needsReceiverUpdate(message) ? strings.app.receiverUpdateRequired : harmonyMessage(message) ?? message;
 export const isIpv4Endpoint = (value: string) => {
   const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(value.trim());

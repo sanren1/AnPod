@@ -65,7 +65,7 @@
     },
     {
       "name": "pairing_wait_pc",
-      "value": "请先在电脑上确认"
+      "value": "等待电脑确认"
     },
     {
       "name": "confirm",

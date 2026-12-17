@@ -111,7 +111,7 @@ impl AppState {
                     .ok_or_else(|| "Invalid audio quality; select Standard, HiFi, or Hi-Res.".to_string())?;
                 let format = AudioFormatV2::for_profile(profile_id, playback_mode)
                     .map_err(|_| "Unable to construct the authenticated Float32 format.".to_string())?;
-                let native = self.audio.probe_float_format()?;
+                let native = self.audio.probe_float_format_for_rate(format.sample_rate)?;
                 crate::audio::validate_float_format_for_session(&native, format)?;
                 let mix_format = windows_mix_format(native);
                 let queue = Arc::new(FloatPcmQueue::new(playback_mode == 1));

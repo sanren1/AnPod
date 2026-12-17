@@ -183,12 +183,120 @@ pub(crate) fn host_pair(
         return Err("已取消配对".into());
     }
     send(stream, deadline, PAIR_CONFIRMED, &[])?;
-    match receive(stream, deadline)? {
-        (PAIR_SAVED, body) if equal(&body, &material.commitment()) => Ok(()),
-        (PAIR_SAVED, _) => Err("平板保存的绑定与电脑不一致".into()),
-        (PAIR_CANCEL, _) => Err("平板已取消配对".into()),
-        _ => Err("平板配对数据无效".into()),
+    loop {
+        match receive(stream, deadline)? {
+            (PAIR_CONFIRMED, _) => continue,
+            (PAIR_SAVED, body) if equal(&body, &material.commitment()) => return Ok(()),
+            (PAIR_SAVED, _) => return Err("平板保存的绑定与电脑不一致".into()),
+            (PAIR_CANCEL, _) => return Err("平板已取消配对".into()),
+            _ => return Err("平板配对数据无效".into()),
+        }
     }
+}
+
+/// Concurrent first-time pairing: either PC or tablet may confirm or cancel first.
+pub(crate) fn host_pair_concurrent(
+    stream: &mut TcpStream,
+    material: &BindingMaterial,
+    on_code: impl FnOnce(&str),
+    answer: &std::sync::mpsc::Receiver<bool>,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut pc_nonce = [0u8; 16];
+    getrandom::fill(&mut pc_nonce).map_err(|_| "生成随机数失败".to_string())?;
+    let mut offer = material.encode();
+    offer.0.extend_from_slice(&pc_nonce);
+    send(stream, deadline, PAIR_OFFER, &offer.0)?;
+
+    let tablet_nonce: [u8; 16] = match receive(stream, deadline)? {
+        (PAIR_NONCE, body) => body
+            .try_into()
+            .map_err(|_| "平板配对数据无效".to_string())?,
+        (PAIR_CANCEL, _) => return Err("平板已取消配对".into()),
+        _ => return Err("平板配对数据无效".into()),
+    };
+    on_code(&material.pairing_code(&pc_nonce, &tablet_nonce));
+
+    let mut pc_confirmed = false;
+    let mut tablet_saved = false;
+    let poll = Duration::from_millis(40);
+    while !(pc_confirmed && tablet_saved) {
+        if Instant::now() >= deadline {
+            if !pc_confirmed {
+                let _ = send(
+                    stream,
+                    Instant::now() + HELLO_TIMEOUT,
+                    PAIR_CANCEL,
+                    &[CANCEL_USER],
+                );
+            }
+            return Err("配对超时".into());
+        }
+        if !pc_confirmed {
+            match answer.try_recv() {
+                Ok(true) => {
+                    send(stream, deadline, PAIR_CONFIRMED, &[])?;
+                    pc_confirmed = true;
+                    if tablet_saved {
+                        break;
+                    }
+                }
+                Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let _ = send(stream, deadline, PAIR_CANCEL, &[CANCEL_USER]);
+                    return Err("已取消配对".into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !tablet_saved {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or("配对超时")?;
+            stream
+                .set_read_timeout(Some(remaining.min(poll)))
+                .map_err(|_| "无法设置配对超时".to_string())?;
+            let mut probe = [0u8; 1];
+            match stream.peek(&mut probe) {
+                Ok(0) => return Err("平板配对响应失败或超时".into()),
+                Ok(_) => match receive(stream, deadline)? {
+                    (PAIR_CONFIRMED, _) => {}
+                    (PAIR_SAVED, body) if equal(&body, &material.commitment()) => {
+                        tablet_saved = true;
+                    }
+                    (PAIR_SAVED, _) => return Err("平板保存的绑定与电脑不一致".into()),
+                    (PAIR_CANCEL, _) => return Err("平板已取消配对".into()),
+                    _ => return Err("平板配对数据无效".into()),
+                },
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return Err("平板配对响应失败或超时".into()),
+            }
+        } else {
+            // Tablet already saved; wait briefly for PC user's confirmation.
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or("配对超时")?;
+            match answer.recv_timeout(remaining.min(poll)) {
+                Ok(true) => {
+                    send(stream, deadline, PAIR_CONFIRMED, &[])?;
+                    pc_confirmed = true;
+                }
+                Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = send(stream, deadline, PAIR_CANCEL, &[CANCEL_USER]);
+                    return Err("已取消配对".into());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn host_proceed(stream: &mut TcpStream) -> io::Result<()> {

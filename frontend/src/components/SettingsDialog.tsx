@@ -97,6 +97,15 @@ export function SettingsDialog({ initialTab = "general", snapshot, busy, updateS
         <p className="dialog-footnote">{strings.app.audioOutputPrecisionNotice}</p>
       </section></div>
       <div className="settings-tab-panel" role="tabpanel" id="settings-panel-connection" aria-labelledby="settings-tab-connection" tabIndex={0} hidden={tab !== "connection"}>
+        <section className="settings-group" aria-label={strings.app.settingsConnection}>
+          <SettingToggle
+            disabled={snapshot.busy || savingKeys.has("autoAcceptPairedOffers")}
+            title={strings.app.autoAcceptPairedOffers}
+            description={strings.app.autoAcceptPairedOffersDescription}
+            checked={Boolean(settings.autoAcceptPairedOffers)}
+            onChange={value => void update("autoAcceptPairedOffers", value)}
+          />
+        </section>
         <section className="settings-group settings-connection-shortcut" aria-labelledby="settings-phone-title">
           <h3 id="settings-phone-title">{strings.app.settingsPhoneApp}</h3>
           <div className="settings-about-actions"><button type="button" disabled={busy} onClick={onOpenReceiverManager}><Smartphone size={15} aria-hidden="true" />{strings.app.phoneApplication}</button></div>

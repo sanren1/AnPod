@@ -6,7 +6,7 @@ import { displaySync } from '@kit.ArkGraphics2D';
 import { BAR_SURFACE, CARD_SURFACE } from '../model/Material';
 import { floatingSheet, isWideWindow, SHEET_BACKGROUND } from '../model/SheetLayout';
 import anpod from 'libanpod_core.so';
-import { KEY_CODE, KEY_ERROR, KEY_FORMAT, KEY_HOST, KEY_PC_CONFIRMED, KEY_STATE, ReceiverSession } from '../model/ReceiverSession';
+import { KEY_CODE, KEY_ERROR, KEY_FORMAT, KEY_HOST, KEY_LOCAL_CONFIRMED, KEY_PC_CONFIRMED, KEY_STATE, ReceiverSession } from '../model/ReceiverSession';
 
 const CARD_RADIUS = 24;
 
@@ -15,6 +15,7 @@ struct PairingDialog {
   controller?: CustomDialogController;
   @StorageProp(KEY_CODE) code: string = '';
   @StorageProp(KEY_PC_CONFIRMED) pcConfirmed: boolean = false;
+  @StorageProp(KEY_LOCAL_CONFIRMED) localConfirmed: boolean = false;
 
   build() {
     Column({ space: 16 }) {
@@ -28,11 +29,10 @@ struct PairingDialog {
         .letterSpacing(8)
         .fontFamily('monospace')
         .fontColor($r('sys.color.ohos_id_color_text_primary'))
-      // The PC confirms first, then the tablet (spec section 7).
       Text($r('app.string.pairing_wait_pc'))
         .fontSize(14)
         .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-        .visibility(this.pcConfirmed ? Visibility.Hidden : Visibility.Visible)
+        .visibility(this.localConfirmed && !this.pcConfirmed ? Visibility.Visible : Visibility.Hidden)
       Row({ space: 12 }) {
         Button($r('app.string.cancel'))
           .buttonStyle(ButtonStyleMode.NORMAL)
@@ -43,7 +43,7 @@ struct PairingDialog {
           .buttonStyle(ButtonStyleMode.EMPHASIZED)
           .height(48)
           .layoutWeight(1)
-          .enabled(this.pcConfirmed)
+          .enabled(!this.localConfirmed)
           .onClick(() => ReceiverSession.answerPairing(true))
       }
       .width('100%')

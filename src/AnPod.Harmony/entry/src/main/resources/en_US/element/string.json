@@ -65,7 +65,7 @@
     },
     {
       "name": "pairing_wait_pc",
-      "value": "Confirm on the PC first"
+      "value": "Waiting for confirmation on the PC"
     },
     {
       "name": "confirm",

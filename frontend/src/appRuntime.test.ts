@@ -230,6 +230,14 @@ it("explains a tablet that does not answer discovery, only for tablet bindings",
   expect(runtime.harmonyDiscoverySummary(message, true)).toBe(strings.app.harmonyNotListening);
   expect(runtime.harmonyDiscoverySummary(message, false)).toBeNull();
   expect(runtime.harmonyDiscoverySummary("other", true)).toBeNull();
+  const raw = "No AnPod Receiver answered on the selected interface; it may be unreachable.";
+  expect(runtime.wirelessDiscoverySummary(raw, false)).toBe(strings.app.wirelessPhoneNotFound);
+  expect(runtime.wirelessDiscoverySummary(raw, true)).toBe(strings.app.wirelessTabletNotFound);
+  expect(runtime.wirelessDiscoverySummary(strings.network.rowNotFound, false)).toBe(strings.app.wirelessPhoneNotFound);
+  expect(runtime.wirelessDiscoverySummary(strings.network.rowNotFound, true)).toBe(strings.app.wirelessTabletNotFound);
+  expect(runtime.wirelessDiscoverySummary(strings.network.noReceiverDiscovered, false)).toBe(strings.app.wirelessPhoneNotFound);
+  expect(runtime.wirelessDiscoverySummary("other", false)).toBeNull();
+  expect(runtime.wirelessDiscoverySummary("other", true)).toBeNull();
 });
 
 it("explains a stopped tablet session whose detail carries the tablet prefix", () => {

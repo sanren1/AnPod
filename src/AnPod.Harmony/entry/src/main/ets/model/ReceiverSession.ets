@@ -8,11 +8,12 @@ export const KEY_STATE = 'coreState';      // 'idle' | CoreState
 export const KEY_FORMAT = 'formatText';    // actual opened format, '' when none
 export const KEY_CODE = 'pairingCode';     // '' when no pairing dialog should show
 export const KEY_PC_CONFIRMED = 'pcConfirmed';
+export const KEY_LOCAL_CONFIRMED = 'localConfirmed';
 export const KEY_ERROR = 'errorMessage';
 export const KEY_HOST = 'activeHost';     // hostIdHex of the wireless peer, '' when none
 
 export interface SessionHooks {
-  live: () => void;   // a session started: hold the continuous task and AVSession
+  live: () => void;   // a session or wireless listener is active: hold the continuous task and AVSession
   ended: () => void;  // it ended: release them
 }
 
@@ -72,6 +73,7 @@ export class ReceiverSession {
     set(KEY_FORMAT, '');
     set(KEY_CODE, '');
     set(KEY_PC_CONFIRMED, false);
+    set(KEY_LOCAL_CONFIRMED, false);
     set(KEY_ERROR, '');
     set(KEY_HOST, '');
     return ReceiverSession.generation;
@@ -79,7 +81,9 @@ export class ReceiverSession {
 
   static selectMode(wireless: boolean): void {
     ReceiverSession.disconnect();
-    ReceiverSession.hooks.ended();  // the old run's own end event is dropped once the page switches
+    if (!wireless) {
+      ReceiverSession.hooks.ended();  // the old run's own end event is dropped once the page switches
+    }
     const prefs = ReceiverSession.prefs;
     if (prefs !== undefined) {
       prefs.putSync('wireless', wireless);
@@ -95,6 +99,7 @@ export class ReceiverSession {
   static wireless(hostId: string): void {
     const generation = ReceiverSession.reset('wireless', hostId === '' ? 'listening' : 'searching');
     set(KEY_HOST, hostId);
+    ReceiverSession.hooks.live();
     try {
       anpod.startWireless(hostId, (e: CoreEvent) => ReceiverSession.deliver(generation, e));
     } catch (e) {
@@ -144,7 +149,15 @@ export class ReceiverSession {
   }
 
   static answerPairing(accept: boolean): void {
-    set(KEY_CODE, '');
+    if (!accept) {
+      set(KEY_CODE, '');
+      set(KEY_LOCAL_CONFIRMED, false);
+    } else if (AppStorage.get<boolean>(KEY_PC_CONFIRMED) === true) {
+      set(KEY_CODE, '');
+      set(KEY_LOCAL_CONFIRMED, true);
+    } else {
+      set(KEY_LOCAL_CONFIRMED, true);
+    }
     anpod.answerPairing(accept);
   }
 
@@ -173,22 +186,28 @@ export class ReceiverSession {
       if (e.state === 'reconnecting') {
         set(KEY_FORMAT, '');
       }
-      if (e.state === 'connected' || e.state === 'playing') {
-        hooks.live();
-      } else if (e.state === 'listening' || e.state === 'searching') {
+      if (e.state === 'listening' || e.state === 'searching') {
         set(KEY_FORMAT, '');
-        hooks.ended();
+        hooks.live();
+      } else if (e.state === 'connected' || e.state === 'playing' || e.state === 'paused' || e.state === 'reconnecting') {
+        hooks.live();
       }
       if (e.state !== 'pairing') {
         set(KEY_CODE, '');
+        set(KEY_LOCAL_CONFIRMED, false);
       }
       if (e.state === 'stopped' || e.state === 'failed') {
         set(KEY_FORMAT, '');
         hooks.ended();
       }
     } else if (e.kind === 'pairingCode' && e.code !== undefined) {
-      set(KEY_PC_CONFIRMED, e.pcConfirmed === true);
-      set(KEY_CODE, e.code);
+      const pcConfirmed = e.pcConfirmed === true;
+      set(KEY_PC_CONFIRMED, pcConfirmed);
+      if (pcConfirmed && AppStorage.get<boolean>(KEY_LOCAL_CONFIRMED) === true) {
+        set(KEY_CODE, '');
+      } else {
+        set(KEY_CODE, e.code);
+      }
     } else if (e.kind === 'format') {
       set(KEY_FORMAT, formatText(e));
     } else if (e.kind === 'error' && e.message !== undefined) {

@@ -48,12 +48,22 @@ public:
 private:
     bool openRenderer(const AudioFormatV2& format, int latencyMode);
     bool startMixedRenderer();
+    void resetDriftState() noexcept;
+    int32_t updateDriftController(uint32_t pendingFrames, uint32_t frames) noexcept;
     InterruptListener onInterrupt_;
     OH_AudioRendererStruct* renderer_ = nullptr;
     SpscFloatRing ring_;
     uint32_t sampleRate_ = 0, channels_ = 0, startThresholdFrames_ = 0, reprimeThresholdFrames_ = 0, fadeFrames_ = 64;
     std::atomic<uint32_t> activePrimeThresholdFrames_{0};
     std::vector<float> lastSample_;
+    std::vector<float> dropScratch_;
+    double targetFillFrames_ = 0.0;
+    double driftDeadbandFrames_ = 0.0;
+    double driftFullScaleFrames_ = 0.0;
+    double ewmaFillFrames_ = 0.0;
+    double driftAccum_ = 0.0;
+    bool ewmaInitialized_ = false;
+    std::atomic<bool> driftResetPending_{false};
     std::optional<bool> fast_;
     bool mixHeld_ = false;
     std::atomic<bool> paused_{false}, interrupted_{false}, primed_{false}, closing_{false}, resumeFailed_{false};

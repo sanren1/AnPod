@@ -94,6 +94,8 @@ typedef struct AudioCaptureFormatV2
     uint32_t conversionFlags;
 } AudioCaptureFormatV2;
 
+typedef AudioCaptureFormatV2 AudioCaptureFloatFormat;
+
 #define ANPOD_AUDIO_CAPTURE_CAP_FLOAT32_V2 0x00000001u
 #define ANPOD_AUDIO_SAMPLE_FORMAT_UNKNOWN 0u
 #define ANPOD_AUDIO_SAMPLE_FORMAT_INTEGER 1u
@@ -201,6 +203,9 @@ ANPOD_API uint64_t ANPOD_CALL AudioCapture_GetSentPcmBytes(void);
 ANPOD_API int ANPOD_CALL AudioCapture_GetCapabilitiesV2(AudioCaptureCapabilitiesV2* capabilities);
 ANPOD_API int ANPOD_CALL AudioCapture_GetCaptureFormatV2(AudioCaptureFormatV2* format);
 ANPOD_API int ANPOD_CALL AudioCapture_InitializeFloatV2(void);
+ANPOD_API int ANPOD_CALL AudioCapture_InitializeFloatV2ForRate(
+    uint32_t targetSampleRate,
+    AudioCaptureFloatFormat* outFormat);
 /* Register before Start. To clear the callback, call Cleanup first. */
 ANPOD_API int ANPOD_CALL AudioCapture_SetFloatPcmCallbackV2(FloatPcmCallbackV2 callback, void* userData);
 

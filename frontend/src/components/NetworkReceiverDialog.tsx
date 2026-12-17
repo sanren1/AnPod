@@ -3,7 +3,7 @@ import { LoaderCircle, Search } from "lucide-react";
 import { createDialogOfferListener } from "../dialogOfferListener";
 import { strings } from "../strings";
 import type { Device, Snapshot, PrivateIpv4Interface, ReceiverIpv4Interface, ReceiverStatus, NetworkCandidate, ReceiverPackageCandidate, BindingResetPreview, BindingResetResult, ReceiverUsbOperation, ReceiverUsbOperationResult, ReceiverInstallProgress, HostDiscoverySnapshot, NetworkStartRequest, BackgroundTrustTarget, BackgroundTrustStatus } from "../appTypes";
-import { invokeApp, errorDetail, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, harmonyDiscoverySummary, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
+import { invokeApp, errorDetail, harmonyBindingReferences, hasActiveSession, bindingLabel, bindingChoiceLabels, offerBindingFor, offerRowFor, bindingReferenceLabel, backgroundTrustKindLabel, backgroundTrustPersistenceLabel, backgroundTrustRemaining, needsReceiverUpdate, receiverErrorMessage, wirelessDiscoverySummary, isIpv4Endpoint, sameIpv4Subnet, bootstrapNetworkPairs, endpointFitsInterface } from "../appRuntime";
 import { Modal } from "./Modal";
 import { ErrorDetails } from "./Modal";
 import { BindingReferenceList } from "./BindingReferenceList";
@@ -54,7 +54,11 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const restoreListener = useEffectEvent(onRestoreOfferListener);
   const [offerListener] = useState(createDialogOfferListener);
   const [bindingsLoaded, setBindingsLoaded] = useState(false);
-  const [rowTarget, setRowTarget] = useState({ reference: "", key: "" });
+  const [rowTarget, setRowTarget] = useState<{ reference: string; key: string | null }>(() => ({
+    reference: backgroundChoicePrefill.bindingReference,
+    key: backgroundChoicePrefill.bindingReference ? null : "",
+  }));
+  const autoAcceptedOfferIds = useRef(new Set<string>());
   const [dismissedOffers, setDismissedOffers] = useState<string[]>([]);
   const [moreOpen, setMoreOpen] = useState(networkRecoveryMode && (requiredChoices.interfaceAddress || requiredChoices.bindingReference));
   const [addressNotice, setAddressNotice] = useState("");
@@ -528,10 +532,13 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const unmatchedOffers = liveOffers.filter(offer => !offerRow(offer));
   // A target only owns later errors while the listener choice it was clicked under is unchanged.
   const targetKey = `${localAddress}|${listenerBinding}`;
-  const targetRef = rowTarget.key === targetKey ? rowTarget.reference : "";
+  const targetRef = rowTarget.key === null || rowTarget.key === targetKey ? rowTarget.reference : "";
   const selectRow = (reference: string) => setRowTarget({ reference, key: targetKey });
-  const errorBlock = <>{error ? <ErrorDetails id="network-flow-error" className="network-error" summary={needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted} details={errorDetail(error)} summaryRef={alertRef} />
-    : localError && <p id="network-flow-error" ref={alertRef} className="inline-error network-error" role="alert" tabIndex={-1}>{receiverErrorMessage(localError)}</p>}</>;
+  const selectedBindingIsHarmony = !!(bindingReference && harmonyBindingReferences(bindingProfiles).includes(bindingReference));
+  const generalDiscoverySummary = error ? wirelessDiscoverySummary(error, selectedBindingIsHarmony) : null;
+  const localDiscoverySummary = localError ? wirelessDiscoverySummary(localError, selectedBindingIsHarmony) : null;
+  const errorBlock = <>{error ? <ErrorDetails id="network-flow-error" className="network-error" summary={generalDiscoverySummary ?? (needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted)} details={errorDetail(error)} summaryRef={alertRef} />
+    : localError && <p id="network-flow-error" ref={alertRef} className="inline-error network-error" role="alert" tabIndex={-1}>{localDiscoverySummary ?? receiverErrorMessage(localError)}</p>}</>;
   const advanced = <>
   <div className="network-primary">
     {receiverManagerOnly && <ReceiverAppManager
@@ -700,10 +707,35 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
     offerListener.open();
     return () => offerListener.release(restoreListener);
   }, [offerListener]);
+  useEffect(() => {
+    if (bindingsLoaded && rowTarget.reference && rowTarget.key === null && localAddress && listenerBinding) {
+      setRowTarget({ reference: rowTarget.reference, key: `${localAddress}|${listenerBinding}` });
+    }
+  }, [bindingsLoaded, rowTarget.reference, rowTarget.key, localAddress, listenerBinding]);
+  const autoAcceptOffer = useEffectEvent((offerId: string, reference: string) => {
+    selectRow(reference);
+    onAcceptOffer(offerId, reference);
+  });
+  useEffect(() => {
+    if (!snapshot.settings.autoAcceptPairedOffers || setupWizard || receiverManagerOnly || !bindingsLoaded || busy || audioSessionActive) return;
+    for (const offer of liveOffers) {
+      if (autoAcceptedOfferIds.current.has(offer.id)) continue;
+      const matchedRef = offerRowFor(offer, offerBinding, rowRefs, snapshot.presence ?? []);
+      if (!matchedRef) continue;
+      autoAcceptedOfferIds.current.add(offer.id);
+      autoAcceptOffer(offer.id, matchedRef);
+      return;
+    }
+  }, [snapshot.settings.autoAcceptPairedOffers, setupWizard, receiverManagerOnly, bindingsLoaded, busy, audioSessionActive, liveOffers, offerBinding, rowRefs, snapshot.presence]);
   const rowErrorFor = (reference: string): DeviceRowError | null => {
     if (!error || targetRef !== reference) return null;
+    const isHarmonyRow = harmonyBindingReferences(bindingProfiles).includes(reference);
+    const discoverySummary = wirelessDiscoverySummary(error, isHarmonyRow);
+    if (discoverySummary) {
+      return { summary: discoverySummary, details: ownRowMessages.includes(error) ? "" : errorDetail(error) };
+    }
     return ownRowMessages.includes(error) ? { summary: error, details: "" }
-      : { summary: harmonyDiscoverySummary(error, harmonyBindingReferences(bindingProfiles).includes(reference)) ?? (needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted), details: errorDetail(error) };
+      : { summary: needsReceiverUpdate(error) || errorDetail(error) !== error ? receiverErrorMessage(error) : strings.app.connectionNotCompleted, details: errorDetail(error) };
   };
   const rowErrorShown = !!error && rowRefs.includes(targetRef);
   const deviceList = audioSessionActive ? <section className="connection-entry">
