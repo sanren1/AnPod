@@ -2140,7 +2140,7 @@ public final class ReceiverService extends Service {
                     // The waiter owns coordinator termination and checks this generation on the main thread.
                 }
 
-                @Override public boolean keepStandbyAfterPlaybackStop() { return receiveIntentEnabled; }
+                @Override public boolean keepStandbyAfterPlaybackStop() { return backgroundStandbyEnabled; }
             };
             P5cReceiverCoordinator coordinator = P5cReceiverCoordinator.openOnInterface(binding, playback, local,
                     prefixLength, BuildConfig.VERSION_CODE);

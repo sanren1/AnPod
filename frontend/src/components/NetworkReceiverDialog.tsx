@@ -755,6 +755,33 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
     {!rowErrorShown && errorBlock}
     <button className="text-button saved-devices-add" type="button" disabled={busy} onClick={onAddDevice}>{strings.network.addDeviceUsb}</button>
   </section>;
+  const moreOptions = <div className="network-primary">
+    <label className="network-field">{strings.network.computerInterface}
+      <select required value={localAddress} disabled={busy} onChange={event => { setLocalAddress(event.target.value); setCandidates([]); if (backgroundStartMode || !peerManuallyEdited.current) { peerSelectionSource.current = null; peerManuallyEdited.current = false; setPeer(""); } backgroundChoiceInvalidated.current.interfaceAddress = false; setLocalError(""); onError(""); }} aria-invalid={!!shownError && !localAddress || undefined} aria-describedby={shownError ? "network-flow-error" : undefined}>
+        <option value="">{strings.network.chooseIpv4Interface}</option>
+        {interfaces.map(value => <option key={`${value.index}-${value.address}`} value={value.address}>{value.name} · {value.address}/{value.prefixLength}</option>)}
+      </select>
+    </label>
+    {bindings.length > 0 && <>
+      <label className="network-field">{strings.network.pairedReceiver}
+        <select required value={bindingReference} disabled={busy} onChange={event => { setBindingReference(event.target.value); backgroundChoiceInvalidated.current.bindingReference = false; setLocalError(""); onError(""); }} aria-invalid={!!shownError && !bindingReference || undefined} aria-describedby={shownError ? "network-flow-error" : undefined}>
+          <option value="">{strings.network.chooseBinding}</option>
+          {bindings.map(value => <option key={value} value={value}>{choiceLabels.get(value)}</option>)}
+        </select>
+      </label>
+      <label className="network-field">{strings.network.receiverIpv4Endpoint}
+        <input required value={peer} disabled={busy} onChange={event => { peerManuallyEdited.current = true; peerSelectionSource.current = "manual"; setPeer(event.target.value); setLocalError(""); onError(""); }} placeholder="192.168.1.2:45678" autoComplete="off" inputMode="decimal" aria-invalid={!!shownError && !isIpv4Endpoint(peer) || peerOutsideSubnet || undefined} />
+      </label>
+      {peerOutsideSubnet && <small className="network-validation-warning">{strings.network.invalidSubnetConnectDisabled}</small>}
+      {unmatchedOffers.length > 0 && <div className="candidate-list" aria-label={strings.network.unverifiedDiscoveryCandidates}>
+        {unmatchedOffers.map(offer => <button type="button" key={offer.id} disabled={busy || !bindingReference} onClick={() => { if (bindingReference) onAcceptOffer(offer.id, bindingReference); }}><span>{offer.endpoint}</span><small>{strings.network.acceptRequest}</small></button>)}
+      </div>}
+      <div className="network-more-actions">
+        <button className="text-button network-refresh" type="button" onClick={() => void loadNetworkInfo()} disabled={busy}><Search size={15} />{strings.network.refreshInterfacesAndBindings}</button>
+        <button className="primary-button network-connect" type="submit" disabled={busy || !canStart}>{disabled ? strings.network.processing : strings.network.connectReceiverDirectly}</button>
+      </div>
+    </>}
+  </div>;
   return <><Modal title={setupWizard ? strings.network.dialogSetup : receiverManagerOnly ? strings.network.dialogReceiverManager : strings.network.dialogWirelessReceiver} onClose={onClose} className={`network-dialog${setupWizard ? " setup-wizard-dialog" : ""}`}>
     <form className="network-pane" onSubmit={submit}>
       {setupWizard && <NetworkSetupWizard
@@ -784,7 +811,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
       {!setupWizard && !receiverManagerOnly && deviceList}
       {!setupWizard && !receiverManagerOnly && <details className="network-more" open={moreOpen || unmatchedOffers.length > 0} onToggle={event => setMoreOpen(event.currentTarget.open)}>
         <summary>{strings.network.more}</summary>
-        {advanced}
+        {moreOptions}
         <div className="network-more-actions">
           <button className="text-button" type="button" disabled={busy} onClick={onOpenReceiverManager}>{strings.network.pairingRepair}</button>
           {tabletBindings.map(reference => <button className="text-button" key={reference} type="button" disabled={busy || audioSessionActive} onClick={() => setForgetTablet(reference)}>{strings.network.forgetTablet} · {choiceLabels.get(reference)}</button>)}
