@@ -2309,20 +2309,39 @@ async fn prepare_usb_install(
         return Err("所选绑定对应的 Receiver 尚未安装；未创建新绑定或继续升级。".into());
     }
     let installed = if installed_on_user {
-        let installed = verify_installed_identity(adb, serial, &user, &metadata, cancel).await?;
-        if metadata.version_code <= installed.version_code {
-            return Err(
-                "已阻止降级或同版本重装：本机 Receiver APK 必须高于设备受信版本；未执行安装。"
-                    .into(),
-            );
+        match verify_installed_identity(adb, serial, &user, &metadata, cancel).await {
+            Ok(installed) => {
+                if metadata.version_code <= installed.version_code {
+                    return Err(
+                        "已阻止降级或同版本重装：本机 Receiver APK 必须高于设备受信版本；未执行安装。"
+                            .into(),
+                    );
+                }
+                if !metadata
+                    .signer_sha256
+                    .eq_ignore_ascii_case(&installed.signer_sha256)
+                {
+                    return Err("Receiver 签名与设备上的受信版本不一致；未执行安装。".into());
+                }
+                Some(installed)
+            }
+            Err(error) if binding.is_none() && error.starts_with(RECEIVER_UPDATE_REQUIRED) => {
+                // Allow overwriting an unverified/unlisted APK with the verified bundled APK via USB;
+                // Android's `adb install -r` still enforces same-signer compatibility.
+                if let Ok(Some(code)) =
+                    installed_version_code_for_user(adb, serial, &user, cancel).await
+                {
+                    if code > metadata.version_code {
+                        return Err(
+                            "已阻止降级：设备上的手机应用版本高于本机附带安装包；未执行安装。"
+                                .into(),
+                        );
+                    }
+                }
+                None
+            }
+            Err(error) => return Err(error),
         }
-        if !metadata
-            .signer_sha256
-            .eq_ignore_ascii_case(&installed.signer_sha256)
-        {
-            return Err("Receiver 签名与设备上的受信版本不一致；未执行安装。".into());
-        }
-        Some(installed)
     } else {
         None
     };
@@ -2906,6 +2925,15 @@ pub async fn installed_version_code(
 ) -> Result<Option<u32>, String> {
     let runner = SystemAdb(adb);
     let user = current_android_user(&runner, serial, cancel).await?;
+    installed_version_code_for_user(&runner, serial, &user, cancel).await
+}
+
+async fn installed_version_code_for_user(
+    runner: &impl AdbRunner,
+    serial: &str,
+    user: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<u32>, String> {
     let result = runner
         .run(
             Some(serial),
@@ -2916,7 +2944,7 @@ pub async fn installed_version_code(
                 "packages",
                 "--show-versioncode",
                 "--user",
-                &user,
+                user,
                 PACKAGE,
             ],
             Duration::from_secs(6),

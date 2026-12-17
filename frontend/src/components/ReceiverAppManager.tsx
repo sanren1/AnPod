@@ -1,7 +1,7 @@
 import { LoaderCircle } from "lucide-react";
 import { strings } from "../strings";
 import type { BindingResetPreview, BindingResetResult, Device, ReceiverPackageCandidate, ReceiverStatus, ReceiverUsbOperation, ReceiverUsbOperationResult, Snapshot } from "../appTypes";
-import { bindingReferenceLabel, commitmentSummary, resetOutcomeLabel, resetPcStateLabel, resetPhoneStateLabel } from "../appRuntime";
+import { bindingReferenceLabel, commitmentSummary, needsReceiverUpdate, resetOutcomeLabel, resetPcStateLabel, resetPhoneStateLabel } from "../appRuntime";
 import { BindingReferenceList } from "./BindingReferenceList";
 import { ErrorDetails } from "./Modal";
 
@@ -38,7 +38,7 @@ export function ReceiverAppManager({
     </label>
     <div className="receiver-status-row">
       <div className="receiver-status-copy" role="status" aria-live="polite">
-        <strong>{candidateLoading || receiverAction === "checking" ? strings.network.checkingReceiver : receiverError ? strings.network.receiverCheckFailed : !serial ? strings.network.chooseAuthorizedUsb : !receiverStatus ? strings.network.waitingReceiverCheck : !receiverStatus.installed ? strings.network.receiverNotInstalled : receiverNeedsUpgrade ? strings.network.phoneAppUpdateAvailable : receiverAlreadyCurrent ? strings.network.phoneAppCurrent : receiverStatus.serviceActive ? receiverStatus.healthy ? strings.network.receiverHealthy : strings.network.receiverUnhealthy : strings.network.receiverStopped}</strong>
+        <strong>{candidateLoading || receiverAction === "checking" ? strings.network.checkingReceiver : receiverError ? (needsReceiverUpdate(receiverError) ? strings.network.phoneAppUpdateAvailable : strings.network.receiverCheckFailed) : !serial ? strings.network.chooseAuthorizedUsb : !receiverStatus ? strings.network.waitingReceiverCheck : !receiverStatus.installed ? strings.network.receiverNotInstalled : receiverNeedsUpgrade ? strings.network.phoneAppUpdateAvailable : receiverAlreadyCurrent ? strings.network.phoneAppCurrent : receiverStatus.serviceActive ? receiverStatus.healthy ? strings.network.receiverHealthy : strings.network.receiverUnhealthy : strings.network.receiverStopped}</strong>
         {receiverStatus?.installed && !receiverNeedsUpgrade && !receiverAlreadyCurrent && <small>{strings.network.receiverInstalled}</small>}
         {!candidateLoading && !updateCandidate && <small>{updateCandidateError ? strings.app.operationNotCompleted : strings.network.localPackageUnavailable}</small>}
         {usbDevices.length === 0 && <small>{unauthorizedUsb ? strings.network.usbDetectedUnauthorized : strings.network.noAuthorizedUsb}</small>}
@@ -78,7 +78,7 @@ export function ReceiverAppManager({
       {bindings.length > 1 && <BindingReferenceList bindings={bindings} labels={choiceLabels} />}
       {!bindingReference && <small>{strings.network.noBindingMaintenanceNote}</small>}
     </details>}
-    {receiverError && <ErrorDetails className="receiver-error" summary={strings.app.operationNotCompleted} details={receiverError} />}
+    {receiverError && <ErrorDetails className="receiver-error" summary={needsReceiverUpdate(receiverError) ? strings.app.receiverUpdateRequired : strings.app.operationNotCompleted} details={receiverError} />}
     <details className="pairing-repair-disclosure">
       <summary>{strings.network.pairingRepair}</summary>
       <section className="binding-reset" aria-label={strings.network.resetUsbPairing}>

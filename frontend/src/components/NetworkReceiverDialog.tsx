@@ -436,12 +436,14 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   const currentVersionLabel = receiverStatus?.installed === false ? strings.network.notInstalled
     : currentVersionCode === null ? strings.network.awaitingUsbVerification : String(currentVersionCode);
   const packageVersion = updateCandidate?.versionCode ?? null;
-  const receiverNeedsUpgrade = !!receiverStatus?.installed && currentVersionCode !== null && packageVersion !== null && currentVersionCode < packageVersion;
-  const receiverAlreadyCurrent = currentVersionCode !== null && packageVersion !== null && currentVersionCode >= packageVersion;
+  const receiverUpdateRequiredError = needsReceiverUpdate(receiverError);
+  const receiverNeedsUpgrade = (!!receiverStatus?.installed && currentVersionCode !== null && packageVersion !== null && currentVersionCode < packageVersion)
+    || (!!serial && receiverUpdateRequiredError && packageVersion !== null);
+  const receiverAlreadyCurrent = !receiverUpdateRequiredError && currentVersionCode !== null && packageVersion !== null && currentVersionCode >= packageVersion;
   const receiverNeedsInstall = !!serial && receiverStatus?.installed === false;
   const canRequestUsbInstall = receiverNeedsInstall && !!updateCandidate && !receiverError;
-  const canRequestUsbMaintenance = receiverNeedsUpgrade && snapshot.sessionTransport !== "lan" && !bindingReference && !!updateCandidate && !receiverError;
-  const canRequestUsbUpgrade = receiverNeedsUpgrade && bindings.length > 0 && !!updateCandidate && !!bindingReference && !receiverError;
+  const canRequestUsbMaintenance = receiverNeedsUpgrade && snapshot.sessionTransport !== "lan" && (!bindingReference || receiverUpdateRequiredError) && !!updateCandidate && (!receiverError || receiverUpdateRequiredError);
+  const canRequestUsbUpgrade = receiverNeedsUpgrade && !receiverUpdateRequiredError && bindings.length > 0 && !!updateCandidate && !!bindingReference && !receiverError;
   const canAcceptSelectedOffer = udpMode && offers.active && !!selectedOffer && !!bindingReference;
   const canStart = backgroundStartMode ? method === "paired" && !!bindingReference && endpointFitsInterface(peer, selectedLocalInterface)
     : method === "bootstrap"
