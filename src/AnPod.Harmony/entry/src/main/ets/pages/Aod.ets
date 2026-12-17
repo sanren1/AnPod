@@ -5,7 +5,7 @@ import { systemDateTime } from '@kit.BasicServicesKit';
 import { displaySync } from '@kit.ArkGraphics2D';
 import anpod from 'libanpod_core.so';
 import { AodDisplay, AodWave } from '../components/AodDisplay';
-import { AodSettings, aodMetrics, loadAodSettings } from '../model/AodSettings';
+import { aodCloseLabel, AodSettings, aodMetrics, loadAodSettings, resolveAodLanguage } from '../model/AodSettings';
 import { AodGap, aodScale, VolumeDrag } from '../model/AodGeometry';
 import { aodProtocol, aodStatus, KEY_STATE } from '../model/ReceiverSession';
 
@@ -197,7 +197,7 @@ struct Aod {
           .onTouch((event: TouchEvent) => this.onVolumeTouch(event, event.target.area.height as number))
       }
       .width('33.3%').height('100%').padding({ top: 64, right: 16, bottom: 48 })
-      Button($r('app.string.aod_close'))
+      Button(aodCloseLabel(resolveAodLanguage(this.settings.displayLanguage)))
         .height(48 * this.k).backgroundColor(Color.Transparent).fontSize(13 * this.k).fontColor('#55FFFFFF')
         .margin({ right: 10 * this.k, top: 6 * this.k }).opacity(this.showClose ? 1 : 0)
         .animation({ duration: 700 }).enabled(this.showClose)

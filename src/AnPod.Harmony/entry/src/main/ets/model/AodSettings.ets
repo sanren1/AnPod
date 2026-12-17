@@ -1,12 +1,44 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { i18n } from '@kit.LocalizationKit';
 import { AodSnapshot } from 'libanpod_core.so';
+
+export type AodDisplayLanguage = 'system' | 'zh' | 'en';
+export type ResolvedAodLanguage = 'zh' | 'en';
+
+export function resolveAodLanguage(setting: AodDisplayLanguage, systemLang?: string): ResolvedAodLanguage {
+  if (setting === 'zh' || setting === 'en') return setting;
+  let lang = systemLang;
+  if (lang === undefined) {
+    try {
+      lang = i18n.System.getSystemLanguage();
+    } catch (_e) {
+      lang = 'en';
+    }
+  }
+  return lang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
+export function aodStatusLabel(status: string, lang: ResolvedAodLanguage): string {
+  if (lang !== 'zh') return status;
+  switch (status) {
+    case 'Receiving': return '正在接收';
+    case 'Connected': return '已连接';
+    case 'Reconnecting': return '重连中';
+    case 'Not connected': return '未连接';
+    default: return status;
+  }
+}
+
+export function aodCloseLabel(lang: ResolvedAodLanguage): string {
+  return lang === 'zh' ? '退出' : 'Close';
+}
 
 const STORE = 'receiver';
 const LEGACY_STORE = 'anpod_receiver';  // the M3 draft kept AOD settings in their own file
 const KEYS = ['aod_enabled', 'aod_clock_scale', 'aod_clock_font', 'aod_clock_weight_level', 'aod_waveform_weight_level',
   'aod_show_protocol', 'aod_show_receive_rate', 'aod_show_buffer', 'aod_show_loss', 'aod_show_audio_format',
-  'aod_show_underruns', 'aod_show_output_engine'];
+  'aod_show_underruns', 'aod_show_output_engine', 'aod_display_language'];
 
 // One-time move of the draft's values into the receiver store; values already in the store win.
 export function migrateAodSettings(legacy: preferences.Preferences, store: preferences.Preferences): boolean {
@@ -94,6 +126,7 @@ export class AodSettings {
   showAudioFormat: boolean = false;
   showUnderruns: boolean = false;
   showOutputEngine: boolean = false;
+  displayLanguage: AodDisplayLanguage = 'system';
 
   static read(store: preferences.Preferences): AodSettings {
     const value = new AodSettings();
@@ -110,6 +143,8 @@ export class AodSettings {
     value.showAudioFormat = store.getSync('aod_show_audio_format', value.showAudioFormat) as boolean;
     value.showUnderruns = store.getSync('aod_show_underruns', value.showUnderruns) as boolean;
     value.showOutputEngine = store.getSync('aod_show_output_engine', value.showOutputEngine) as boolean;
+    const lang = store.getSync('aod_display_language', value.displayLanguage);
+    value.displayLanguage = lang === 'zh' || lang === 'en' || lang === 'system' ? lang : 'system';
     if (limitMetrics(value)) {
       // Write back only the metric switches; every other key stays as stored.
       store.putSync('aod_show_protocol', value.showProtocol);
@@ -137,23 +172,26 @@ export class AodSettings {
     store.putSync('aod_show_audio_format', this.showAudioFormat);
     store.putSync('aod_show_underruns', this.showUnderruns);
     store.putSync('aod_show_output_engine', this.showOutputEngine);
+    store.putSync('aod_display_language', this.displayLanguage);
     store.flushSync();
   }
 }
 
-// AOD footer labels (English by design). No snapshot (settings preview, no session): every value is "—".
-export function aodMetrics(cfg: AodSettings, s: AodSnapshot | undefined, protocol: string): string[] {
+// AOD footer labels localized according to displayLanguage. No snapshot (settings preview, no session): every value is "—".
+export function aodMetrics(cfg: AodSettings, s: AodSnapshot | undefined, protocol: string,
+  systemLang?: string): string[] {
+  const zh = resolveAodLanguage(cfg.displayLanguage, systemLang) === 'zh';
   const items: string[] = [];
-  if (cfg.showProtocol) items.push('Protocol ' + protocol);
+  if (cfg.showProtocol) items.push((zh ? '协议 ' : 'Protocol ') + protocol);
   const bps = s?.bitsPerSecond;
-  if (cfg.showReceiveRate) items.push('Recv ' + (bps === undefined ? '—' :
+  if (cfg.showReceiveRate) items.push((zh ? '接收 ' : 'Recv ') + (bps === undefined ? '—' :
     bps >= 1000000 ? (bps / 1000000).toFixed(2) + ' Mbps' : (bps / 1000).toFixed(0) + ' kbps'));
-  if (cfg.showBuffer) items.push('Buffer ' + (s?.bufferMs === undefined ? '—' : s.bufferMs.toFixed(0) + ' ms'));
-  if (cfg.showLoss) items.push('Loss ' + (s?.lossPercent === undefined ? '—' : s.lossPercent.toFixed(1) + '%'));
-  if (cfg.showAudioFormat) items.push('Format ' + (s?.sampleRate === undefined || s.channels === undefined ||
+  if (cfg.showBuffer) items.push((zh ? '缓冲 ' : 'Buffer ') + (s?.bufferMs === undefined ? '—' : s.bufferMs.toFixed(0) + ' ms'));
+  if (cfg.showLoss) items.push((zh ? '丢包 ' : 'Loss ') + (s?.lossPercent === undefined ? '—' : s.lossPercent.toFixed(1) + '%'));
+  if (cfg.showAudioFormat) items.push((zh ? '格式 ' : 'Format ') + (s?.sampleRate === undefined || s.channels === undefined ||
     s.encoding === undefined ? '—' : (s.sampleRate / 1000) + ' kHz Float32 ' + s.channels + 'ch'));
-  if (cfg.showUnderruns) items.push('Underruns ' + (s?.underruns ?? '—'));
-  if (cfg.showOutputEngine) items.push('Output ' + (s?.latencyMode === undefined ? '—' :
+  if (cfg.showUnderruns) items.push((zh ? '欠载 ' : 'Underruns ') + (s?.underruns ?? '—'));
+  if (cfg.showOutputEngine) items.push((zh ? '引擎 ' : 'Engine ') + (s?.latencyMode === undefined ? '—' :
     s.latencyMode === 'fast' ? 'OHAudio Fast' : 'OHAudio'));
   return items;
 }

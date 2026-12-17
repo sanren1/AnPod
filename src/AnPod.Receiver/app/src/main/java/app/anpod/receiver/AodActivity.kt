@@ -4,6 +4,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.Configuration
+import android.content.res.Resources
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -48,6 +50,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.MaterialTheme
@@ -265,6 +270,7 @@ private fun AodVisualLayout(
             } else Modifier
         )
     ) {
+        val aodResources = rememberAodResources(settings)
         val baseClockSize = (maxHeight.value * 0.40f).coerceIn(96f, 184f)
         val density = LocalDensity.current
         val textMeasurer = rememberTextMeasurer()
@@ -375,7 +381,7 @@ private fun AodVisualLayout(
                 .offset(x = driftX.dp, y = driftY.dp)
         )
         MetricsRow(
-            telemetry, settings,
+            telemetry, settings, aodResources,
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .padding(start = 28.dp, end = 28.dp, bottom = 22.dp)
                 .offset(x = driftX.dp, y = driftY.dp)
@@ -395,7 +401,7 @@ private fun AodVisualLayout(
                 enabled = exitVisible,
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 10.dp)
                     .graphicsLayer { alpha = exitAlpha }
-            ) { Text(stringResource(R.string.aod_close), color = Color(0x55FFFFFF), fontSize = 13.sp) }
+            ) { Text(aodResources.getString(R.string.aod_close), color = Color(0x55FFFFFF), fontSize = 13.sp) }
         }
     }
 }
@@ -479,6 +485,28 @@ internal fun AodSettingsDialog(
                             modifier = Modifier.semantics { contentDescription = waveformWeightLabel }
                         )
                         Text(stringResource(R.string.aod_waveform_weight_value, settings.waveformStrokeScale))
+                        Text(stringResource(R.string.aod_display_language), style = MaterialTheme.typography.titleMedium)
+                        val displayLanguages = listOf(
+                            AodDisplayLanguage.SYSTEM to R.string.aod_display_language_system,
+                            AodDisplayLanguage.ZH to R.string.aod_display_language_zh,
+                            AodDisplayLanguage.EN to R.string.aod_display_language_en
+                        )
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            displayLanguages.forEachIndexed { index, (language, labelRes) ->
+                                val label = stringResource(labelRes)
+                                SegmentedButton(
+                                    selected = settings.displayLanguage == language,
+                                    onClick = { onChange(settings.copy(displayLanguage = language)) },
+                                    shape = SegmentedButtonDefaults.itemShape(index, displayLanguages.size),
+                                    icon = {},
+                                    modifier = Modifier.heightIn(min = 48.dp).semantics {
+                                        contentDescription = label
+                                    }
+                                ) {
+                                    Text(label, maxLines = 2, softWrap = true, textAlign = TextAlign.Center)
+                                }
+                            }
+                        }
                         Text(stringResource(R.string.aod_detail_metrics), style = MaterialTheme.typography.titleMedium)
                         AodSettingSwitch(R.string.aod_metric_protocol, settings.showProtocol) {
                             onChange(settings.copy(showProtocol = it))
@@ -781,20 +809,25 @@ private fun DrawScope.smoothWaveformPath(offsets: FloatArray, centerY: Float): P
 }
 
 @Composable
-private fun MetricsRow(telemetry: AodTelemetrySnapshot?, settings: AodDisplaySettings, modifier: Modifier) {
+private fun MetricsRow(
+    telemetry: AodTelemetrySnapshot?,
+    settings: AodDisplaySettings,
+    aodResources: Resources,
+    modifier: Modifier
+) {
     val items = buildList {
-        if (settings.showProtocol) add(stringResource(R.string.aod_metric_protocol_value, protocolLabel(telemetry)))
-        if (settings.showReceiveRate) add(stringResource(R.string.aod_metric_receive_rate_value, rateLabel(telemetry?.recvAudioPayloadBps)))
-        if (settings.showBuffer) add(stringResource(R.string.aod_metric_buffer_value, latencyLabel(telemetry?.receiverBufferMs)))
-        if (settings.showLoss) add(stringResource(R.string.aod_metric_loss_value, lossLabel(telemetry?.lossPercent)))
-        if (settings.showAudioFormat) add(stringResource(R.string.aod_metric_audio_format_value, audioFormatLabel(telemetry)))
-        if (settings.showUnderruns) add(stringResource(R.string.aod_metric_underruns_value, countLabel(telemetry?.underrunCount)))
-        if (settings.showOutputEngine) add(stringResource(R.string.aod_metric_output_engine_value, outputEngineLabel(telemetry)))
+        if (settings.showProtocol) add(aodResources.getString(R.string.aod_metric_protocol_value, protocolLabel(telemetry)))
+        if (settings.showReceiveRate) add(aodResources.getString(R.string.aod_metric_receive_rate_value, rateLabel(telemetry?.recvAudioPayloadBps)))
+        if (settings.showBuffer) add(aodResources.getString(R.string.aod_metric_buffer_value, latencyLabel(telemetry?.receiverBufferMs)))
+        if (settings.showLoss) add(aodResources.getString(R.string.aod_metric_loss_value, lossLabel(telemetry?.lossPercent)))
+        if (settings.showAudioFormat) add(aodResources.getString(R.string.aod_metric_audio_format_value, audioFormatLabel(telemetry)))
+        if (settings.showUnderruns) add(aodResources.getString(R.string.aod_metric_underruns_value, countLabel(telemetry?.underrunCount)))
+        if (settings.showOutputEngine) add(aodResources.getString(R.string.aod_metric_output_engine_value, outputEngineLabel(telemetry)))
     }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
             StatusDot(telemetry)
-            Text(statusLabel(telemetry), color = Color(0xFFD8D8D8), fontSize = 14.sp)
+            Text(statusLabel(telemetry, aodResources), color = Color(0xFFD8D8D8), fontSize = 14.sp)
         }
         if (items.isNotEmpty()) Layout(
             content = {
@@ -855,8 +888,41 @@ private fun StatusDot(telemetry: AodTelemetrySnapshot?) {
     Box(Modifier.size(8.dp).background(color, CircleShape))
 }
 
+private fun primaryLocale(configuration: Configuration): Locale =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !configuration.locales.isEmpty) {
+        configuration.locales[0]
+    } else {
+        @Suppress("DEPRECATION")
+        configuration.locale ?: Locale.getDefault()
+    }
+
+internal fun aodLocalizedResources(
+    context: Context,
+    settings: AodDisplaySettings,
+    systemLocale: Locale = primaryLocale(context.resources.configuration)
+): Resources {
+    val targetLocale = when (settings.resolvedLanguage(systemLocale)) {
+        AodDisplayLanguage.ZH -> Locale.SIMPLIFIED_CHINESE
+        AodDisplayLanguage.EN, AodDisplayLanguage.SYSTEM -> Locale.ENGLISH
+    }
+    val localizedConfig = Configuration(context.resources.configuration).apply {
+        setLocale(targetLocale)
+    }
+    return context.createConfigurationContext(localizedConfig).resources
+}
+
 @Composable
-private fun statusLabel(telemetry: AodTelemetrySnapshot?): String = stringResource(
+private fun rememberAodResources(settings: AodDisplaySettings): Resources {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val systemLocale = primaryLocale(configuration)
+    val resolved = settings.resolvedLanguage(systemLocale)
+    return remember(context, configuration, resolved) {
+        aodLocalizedResources(context, settings, systemLocale)
+    }
+}
+
+private fun statusLabel(telemetry: AodTelemetrySnapshot?, resources: Resources): String = resources.getString(
     when (telemetry?.status) {
         AodTelemetrySnapshot.DisplayStatus.RECEIVING -> R.string.aod_receiving
         AodTelemetrySnapshot.DisplayStatus.CONNECTED -> R.string.aod_connected

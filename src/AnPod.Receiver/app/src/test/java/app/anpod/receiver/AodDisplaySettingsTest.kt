@@ -34,9 +34,61 @@ class AodDisplaySettingsTest {
 
         val selected = AodDisplaySettings(115, 7, false, true, false, true,
             clockFont = AodDisplaySettings.CLOCK_FONT_SERIF,
-            clockWeightLevel = 2)
+            clockWeightLevel = 2,
+            displayLanguage = AodDisplayLanguage.EN)
         selected.save(preferences)
         assertEquals(selected, AodDisplaySettings.read(preferences))
+    }
+
+    @Test
+    fun displayLanguagePersistsResolvesAndFallsBack() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val preferences = context.getSharedPreferences("aod_language_test", Context.MODE_PRIVATE)
+        preferences.edit().clear().commit()
+
+        assertEquals(AodDisplayLanguage.SYSTEM, AodDisplaySettings().displayLanguage)
+        assertEquals(AodDisplayLanguage.SYSTEM, AodDisplaySettings.read(preferences).displayLanguage)
+
+        for (language in AodDisplayLanguage.values()) {
+            AodDisplaySettings(displayLanguage = language).save(preferences)
+            assertEquals(language.preferenceValue, preferences.getString("aod_display_language", null))
+            assertEquals(language, AodDisplaySettings.read(preferences).displayLanguage)
+        }
+
+        preferences.edit().putString("aod_display_language", "invalid-lang").commit()
+        assertEquals(AodDisplayLanguage.SYSTEM, AodDisplaySettings.read(preferences).displayLanguage)
+
+        preferences.edit().remove("aod_display_language").commit()
+        assertEquals(AodDisplayLanguage.SYSTEM, AodDisplaySettings.read(preferences).displayLanguage)
+
+        val systemSettings = AodDisplaySettings(displayLanguage = AodDisplayLanguage.SYSTEM)
+        assertEquals(AodDisplayLanguage.ZH, systemSettings.resolvedLanguage(java.util.Locale.SIMPLIFIED_CHINESE))
+        assertEquals(AodDisplayLanguage.ZH, systemSettings.resolvedLanguage(java.util.Locale.TRADITIONAL_CHINESE))
+        assertEquals(AodDisplayLanguage.EN, systemSettings.resolvedLanguage(java.util.Locale.US))
+        assertEquals(AodDisplayLanguage.EN, systemSettings.resolvedLanguage(java.util.Locale.JAPAN))
+
+        assertEquals(AodDisplayLanguage.ZH,
+            AodDisplaySettings(displayLanguage = AodDisplayLanguage.ZH).resolvedLanguage(java.util.Locale.US))
+        assertEquals(AodDisplayLanguage.EN,
+            AodDisplaySettings(displayLanguage = AodDisplayLanguage.EN).resolvedLanguage(java.util.Locale.SIMPLIFIED_CHINESE))
+
+        val zhResources = aodLocalizedResources(
+            context,
+            AodDisplaySettings(displayLanguage = AodDisplayLanguage.ZH),
+            java.util.Locale.US
+        )
+        assertEquals("未连接", zhResources.getString(R.string.aod_disconnected))
+        assertEquals("退出", zhResources.getString(R.string.aod_close))
+        assertEquals("速率 —", zhResources.getString(R.string.aod_metric_receive_rate_value, "—"))
+
+        val enResources = aodLocalizedResources(
+            context,
+            AodDisplaySettings(displayLanguage = AodDisplayLanguage.EN),
+            java.util.Locale.SIMPLIFIED_CHINESE
+        )
+        assertEquals("Not connected", enResources.getString(R.string.aod_disconnected))
+        assertEquals("Close", enResources.getString(R.string.aod_close))
+        assertEquals("Recv —", enResources.getString(R.string.aod_metric_receive_rate_value, "—"))
     }
 
     @Test

@@ -131,6 +131,10 @@
     <string name="aod_clock_weight">Clock weight</string>
     <string name="aod_waveform_weight">Waveform weight</string>
     <string name="aod_waveform_weight_value">%1$.2fx</string>
+    <string name="aod_display_language">Display language</string>
+    <string name="aod_display_language_system">Follow system</string>
+    <string name="aod_display_language_zh">中文</string>
+    <string name="aod_display_language_en">English</string>
     <string name="aod_detail_metrics">Detailed data</string>
     <string name="aod_metric_protocol">Protocol</string>
     <string name="aod_metric_receive_rate">Receive rate</string>

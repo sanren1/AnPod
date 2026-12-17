@@ -131,6 +131,10 @@
     <string name="aod_clock_weight">时钟粗细</string>
     <string name="aod_waveform_weight">波形粗细</string>
     <string name="aod_waveform_weight_value">%1$.2f×</string>
+    <string name="aod_display_language">显示语言</string>
+    <string name="aod_display_language_system">跟随系统</string>
+    <string name="aod_display_language_zh">中文</string>
+    <string name="aod_display_language_en">English</string>
     <string name="aod_detail_metrics">详细数据</string>
     <string name="aod_metric_protocol">协议</string>
     <string name="aod_metric_receive_rate">接收速率</string>

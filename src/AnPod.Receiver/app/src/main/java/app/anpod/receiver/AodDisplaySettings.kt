@@ -2,7 +2,25 @@ package app.anpod.receiver
 
 import android.content.SharedPreferences
 import androidx.compose.ui.unit.IntSize
+import java.util.Locale
 import kotlin.math.pow
+
+internal enum class AodDisplayLanguage(val preferenceValue: String) {
+    SYSTEM("system"),
+    ZH("zh"),
+    EN("en");
+
+    fun resolved(locale: Locale): AodDisplayLanguage = when (this) {
+        SYSTEM -> if (locale.language.equals("zh", ignoreCase = true)) ZH else EN
+        ZH -> ZH
+        EN -> EN
+    }
+
+    companion object {
+        fun fromPreference(value: String?): AodDisplayLanguage =
+            values().firstOrNull { it.preferenceValue == value } ?: SYSTEM
+    }
+}
 
 internal data class AodDisplaySettings(
     val clockScale: Int = DEFAULT_CLOCK_SCALE,
@@ -15,13 +33,16 @@ internal data class AodDisplaySettings(
     val showUnderruns: Boolean = false,
     val showOutputEngine: Boolean = false,
     val clockFont: Int = CLOCK_FONT_RUBIK,
-    val clockWeightLevel: Int = DEFAULT_CLOCK_WEIGHT_LEVEL
+    val clockWeightLevel: Int = DEFAULT_CLOCK_WEIGHT_LEVEL,
+    val displayLanguage: AodDisplayLanguage = AodDisplayLanguage.SYSTEM
 ) {
     val clockWeight: Int
         get() = CLOCK_WEIGHT_VALUES[clockWeightLevel - 1]
 
     val waveformStrokeScale: Float
         get() = WAVEFORM_SCALE_VALUES[waveformWeightLevel - 1]
+
+    fun resolvedLanguage(locale: Locale): AodDisplayLanguage = displayLanguage.resolved(locale)
 
     companion object {
         const val DEFAULT_CLOCK_SCALE = 100
@@ -40,6 +61,7 @@ internal data class AodDisplaySettings(
         private const val KEY_CLOCK_FONT = "aod_clock_font"
         private const val KEY_CLOCK_WEIGHT = "aod_clock_weight"
         private const val KEY_CLOCK_WEIGHT_LEVEL = "aod_clock_weight_level"
+        private const val KEY_DISPLAY_LANGUAGE = "aod_display_language"
 
         const val CLOCK_FONT_RUBIK = 0
         const val CLOCK_FONT_SANS_SERIF = 1
@@ -123,7 +145,10 @@ internal data class AodDisplaySettings(
                 showUnderruns = preferences.getBoolean(KEY_UNDERRUNS, false),
                 showOutputEngine = preferences.getBoolean(KEY_OUTPUT_ENGINE, false),
                 clockFont = font,
-                clockWeightLevel = level
+                clockWeightLevel = level,
+                displayLanguage = AodDisplayLanguage.fromPreference(
+                    preferences.getString(KEY_DISPLAY_LANGUAGE, AodDisplayLanguage.SYSTEM.preferenceValue)
+                )
             )
         }
     }
@@ -141,6 +166,7 @@ internal data class AodDisplaySettings(
             .putBoolean(KEY_OUTPUT_ENGINE, showOutputEngine)
             .putInt(KEY_CLOCK_FONT, clockFont)
             .putInt(KEY_CLOCK_WEIGHT_LEVEL, clockWeightLevel)
+            .putString(KEY_DISPLAY_LANGUAGE, displayLanguage.preferenceValue)
             .apply()
     }
 }

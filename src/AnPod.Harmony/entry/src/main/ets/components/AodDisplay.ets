@@ -1,4 +1,4 @@
-import { AodSettings } from '../model/AodSettings';
+import { AodSettings, aodStatusLabel, resolveAodLanguage } from '../model/AodSettings';
 import {
   aodScale, baseClockSize, ClockFace, clockFace, clockLayout, centeredCurve, driftOffset, EDGE_FADE_FRACTION, fitMetricsFont,
   gapBeforeSeparator, GLOW_STROKE_WIDTH, STROKE_WIDTH, waveStrokeScale
@@ -177,7 +177,8 @@ export struct AodDisplay {
     c.font = this.px(smallText) + 'px sans-serif';
     c.textBaseline = 'middle';
     c.textAlign = 'left';
-    const statusWidth = c.measureText(this.status).width;
+    const statusText = aodStatusLabel(this.status, resolveAodLanguage(this.settings.displayLanguage));
+    const statusWidth = c.measureText(statusText).width;
     const start = (w - (8 * k + 7 * k + statusWidth)) / 2 + dx;
     c.fillStyle = this.status === 'Receiving' ? '#22D3EE' : this.status === 'Connected' ? '#0891B2' :
       this.status === 'Reconnecting' ? '#F59E0B' : '#4B5563';
@@ -185,7 +186,7 @@ export struct AodDisplay {
     c.arc(start + 4 * k, footerTop + line / 2, 4 * k, 0, Math.PI * 2);
     c.fill();
     c.fillStyle = '#E6E6E6';
-    c.fillText(this.status, start + 15 * k, footerTop + line / 2);
+    c.fillText(statusText, start + 15 * k, footerTop + line / 2);
     c.fillStyle = '#B3B3B3';
     c.font = this.px(size) + 'px sans-serif';
     const y = footerTop + line + footerGap + line / 2;
@@ -297,7 +298,8 @@ export struct AodDisplay {
     .backgroundColor(this.previewWidth > 0 || this.compact ? Color.Transparent : Color.Black)
     .onAreaChange(() => { if (this.compact) this.drawWave(); else this.drawText(); })
     .accessibilityGroup(true)
-    .accessibilityText(this.clock + ' ' + this.status + ' ' + this.metrics.join(', '))
+    .accessibilityText(this.clock + ' ' + aodStatusLabel(this.status, resolveAodLanguage(this.settings.displayLanguage)) +
+      ' ' + this.metrics.join(', '))
     .accessibilityLevel(this.compact ? 'no-hide-descendants' : 'auto')
   }
 }

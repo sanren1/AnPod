@@ -1,7 +1,10 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { application } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
-import { AodSettings, OnceGate, limitMetrics, metricCount, migrateAodSettings } from '../../../main/ets/model/AodSettings';
+import {
+  aodCloseLabel, aodMetrics, AodSettings, aodStatusLabel, OnceGate, limitMetrics, metricCount, migrateAodSettings,
+  resolveAodLanguage
+} from '../../../main/ets/model/AodSettings';
 
 import { clockFace } from '../../../main/ets/model/AodGeometry';
 
@@ -149,6 +152,54 @@ export default function aodSettingsTest() {
       } finally {
         await preferences.deletePreferences(context, 'aod_legacy_test');
         await preferences.deletePreferences(context, 'aod_store_test');
+      }
+    });
+    it('display_language_persists_validates_and_localizes_aod_text', 0, async () => {
+      const context = await application.createModuleContext(application.getApplicationContext(), 'entry');
+      const name = 'aod_lang_test';
+      const store = preferences.getPreferencesSync(context, { name: name });
+      try {
+        store.clearSync();
+        expect(AodSettings.read(store).displayLanguage).assertEqual('system');
+        const settings = AodSettings.read(store);
+        settings.displayLanguage = 'zh';
+        settings.save(store);
+        await preferences.removePreferencesFromCache(context, name);
+        expect(AodSettings.read(preferences.getPreferencesSync(context, { name: name })).displayLanguage).assertEqual('zh');
+        store.putSync('aod_display_language', 'fr');
+        expect(AodSettings.read(store).displayLanguage).assertEqual('system');
+        expect(resolveAodLanguage('system', 'zh-Hans')).assertEqual('zh');
+        expect(resolveAodLanguage('system', 'en-US')).assertEqual('en');
+        expect(resolveAodLanguage('zh', 'en-US')).assertEqual('zh');
+        expect(resolveAodLanguage('en', 'zh-Hans')).assertEqual('en');
+        expect(aodStatusLabel('Receiving', 'zh')).assertEqual('正在接收');
+        expect(aodStatusLabel('Not connected', 'en')).assertEqual('Not connected');
+        expect(aodCloseLabel('zh')).assertEqual('退出');
+        expect(aodCloseLabel('en')).assertEqual('Close');
+        const zhCfg = new AodSettings();
+        zhCfg.displayLanguage = 'zh';
+        zhCfg.showAudioFormat = true;
+        zhCfg.showUnderruns = true;
+        zhCfg.showOutputEngine = true;
+        const zhItems = aodMetrics(zhCfg, undefined, '—');
+        expect(zhItems[0]).assertEqual('协议 —');
+        expect(zhItems[1]).assertEqual('接收 —');
+        expect(zhItems[2]).assertEqual('缓冲 —');
+        expect(zhItems[3]).assertEqual('丢包 —');
+        expect(zhItems[4]).assertEqual('格式 —');
+        expect(zhItems[5]).assertEqual('欠载 —');
+        expect(zhItems[6]).assertEqual('引擎 —');
+        zhCfg.displayLanguage = 'en';
+        const enItems = aodMetrics(zhCfg, undefined, '—');
+        expect(enItems[0]).assertEqual('Protocol —');
+        expect(enItems[1]).assertEqual('Recv —');
+        expect(enItems[2]).assertEqual('Buffer —');
+        expect(enItems[3]).assertEqual('Loss —');
+        expect(enItems[4]).assertEqual('Format —');
+        expect(enItems[5]).assertEqual('Underruns —');
+        expect(enItems[6]).assertEqual('Engine —');
+      } finally {
+        await preferences.deletePreferences(context, name);
       }
     });
   });

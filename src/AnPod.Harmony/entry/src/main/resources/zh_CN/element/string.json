@@ -228,6 +228,22 @@
       "value": "关闭"
     },
     {
+      "name": "aod_display_language",
+      "value": "显示语言"
+    },
+    {
+      "name": "aod_lang_system",
+      "value": "跟随系统"
+    },
+    {
+      "name": "aod_lang_zh",
+      "value": "中文"
+    },
+    {
+      "name": "aod_lang_en",
+      "value": "English"
+    },
+    {
       "name": "forget_title",
       "value": "忘记此电脑？"
     },

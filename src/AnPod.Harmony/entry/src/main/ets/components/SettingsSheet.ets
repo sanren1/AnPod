@@ -1,7 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { AodDisplay, AodWave } from './AodDisplay';
-import { AodSettings, aodMetrics, aodStore, loadAodSettings, MAX_METRICS, metricCount } from '../model/AodSettings';
+import {
+  AodDisplayLanguage, AodSettings, aodMetrics, aodStore, loadAodSettings, MAX_METRICS, metricCount
+} from '../model/AodSettings';
 import { CLOCK_WEIGHTS, WAVE_LEVEL_SCALES, WAVE_POINTS } from '../model/AodGeometry';
 import { SHEET_BACKGROUND } from '../model/SheetLayout';
 import anpod from 'libanpod_core.so';
@@ -11,6 +13,12 @@ const CARD_RADIUS = 20;
 const FONT_NAMES: ResourceStr[] = ['Rubik', $r('app.string.aod_sans'), $r('app.string.aod_serif'),
   $r('app.string.aod_mono'), $r('app.string.aod_font_system')];
 const FONT_VALUES: number[] = [0, 1, 2, 3, 4];
+const LANGUAGE_VALUES: AodDisplayLanguage[] = ['system', 'zh', 'en'];
+const LANGUAGE_NAMES: ResourceStr[] = [
+  $r('app.string.aod_lang_system'),
+  $r('app.string.aod_lang_zh'),
+  $r('app.string.aod_lang_en')
+];
 
 export enum SettingsPage { Root, Aod, Paired }
 @Component
@@ -154,6 +162,33 @@ export struct SettingsSheet {
     .backgroundColor($r('sys.color.comp_background_list_card'))
   }
 
+  // Segmented selector for AOD display language: Follow system / 中文 / English.
+  @Builder
+  languageSelector() {
+    Text($r('app.string.aod_display_language')).fontSize(14)
+      .fontColor($r('sys.color.ohos_id_color_text_secondary')).margin({ top: 4 })
+    Row({ space: 6 }) {
+      ForEach(LANGUAGE_VALUES, (lang: AodDisplayLanguage, index: number) => {
+        Button(LANGUAGE_NAMES[index])
+          .buttonStyle(this.settings.displayLanguage === lang ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.NORMAL)
+          .fontSize(14)
+          .height(40)
+          .layoutWeight(1)
+          .accessibilitySelected(this.settings.displayLanguage === lang)
+          .onClick(() => {
+            if (this.settings.displayLanguage !== lang) {
+              this.settings.displayLanguage = lang;
+              this.save();
+            }
+          })
+      }, (lang: AodDisplayLanguage) => lang)
+    }
+    .width('100%')
+    .padding(6)
+    .borderRadius(CARD_RADIUS)
+    .backgroundColor($r('sys.color.comp_background_list_card'))
+  }
+
   @Builder
   preview() {
     AodDisplay({ settings: this.settings, clock: '21:38', status: 'Not connected',
@@ -166,6 +201,7 @@ export struct SettingsSheet {
   controls() {
     Scroll() {
       Column({ space: this.wide ? 4 : 12 }) {
+        this.languageSelector()
         this.sliderRow($r('app.string.aod_clock_scale'), () => this.settings.clockScale, 80, 120, (v: number) => `${v}%`,
           (v: number) => { this.settings.clockScale = v; })
         if (!this.wide) this.fontList()

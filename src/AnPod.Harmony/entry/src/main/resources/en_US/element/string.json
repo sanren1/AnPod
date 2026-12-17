@@ -228,6 +228,22 @@
       "value": "Close"
     },
     {
+      "name": "aod_display_language",
+      "value": "Display language"
+    },
+    {
+      "name": "aod_lang_system",
+      "value": "Follow system"
+    },
+    {
+      "name": "aod_lang_zh",
+      "value": "中文"
+    },
+    {
+      "name": "aod_lang_en",
+      "value": "English"
+    },
+    {
       "name": "forget_title",
       "value": "Forget this PC?"
     },
