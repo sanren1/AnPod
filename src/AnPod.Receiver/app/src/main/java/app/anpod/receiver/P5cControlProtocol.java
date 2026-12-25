@@ -54,6 +54,8 @@ final class P5cControlProtocol {
     static final int CAP_SOURCE_FRAME_LOSS = 0x00004000;
     static final int CAP_SOURCE_LOSS_DETAILS = 0x00008000;
     static final int CAP_SOURCE_SEGMENT_START = 0x00010000;
+    static final int CAP_STREAM_LARGE_FRAMES = 0x00020000;
+    static final int CAP_UDP_XOR_FEC = 0x00040000;
     static final int IMPLEMENTED_CAPABILITIES = CAP_RECEIVER_UI | CAP_AUTHENTICATED_STATUS
             | CAP_TERMINAL_CAUSE;
     static final int AUTH_PENDING = 0;

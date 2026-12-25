@@ -30,13 +30,24 @@ final class AoaSessionContext implements AutoCloseable {
         this.transport = transport;
         playbackMode = formatV2.mode == 1 ? "lowlatency" : "balanced";
         boolean lowLatency = formatV2.mode == 1;
+        int initialMs;
+        if (transport == AodTelemetrySnapshot.Transport.USB_DIRECT) {
+            initialMs = lowLatency ? FloatPcmFrameQueue.USB_LOW_LATENCY_INITIAL_MS
+                    : FloatPcmFrameQueue.USB_BALANCED_INITIAL_MS;
+        } else if (transport == AodTelemetrySnapshot.Transport.USB_ADB) {
+            initialMs = lowLatency ? FloatPcmFrameQueue.USB_ADB_LOW_LATENCY_INITIAL_MS
+                    : FloatPcmFrameQueue.USB_ADB_BALANCED_INITIAL_MS;
+        } else {
+            initialMs = lowLatency ? FloatPcmFrameQueue.LOW_LATENCY_INITIAL_MS
+                    : FloatPcmFrameQueue.BALANCED_INITIAL_MS;
+        }
         if (formatV2.profile == 1) {
-            pcmQueue = new UdpPcmQueue(formatV2.sampleRate, formatV2.channels, playbackMode);
+            pcmQueue = new UdpPcmQueue(formatV2.sampleRate, formatV2.channels, playbackMode, initialMs);
             floatQueue = null;
         } else {
             pcmQueue = null;
             floatQueue = new FloatPcmFrameQueue(formatV2.sampleRate, lowLatency,
-                    UdpPacketDecoder.MAX_PLAINTEXT_BYTES / formatV2.frameBytes);
+                    UdpPacketDecoder.MAX_STREAM_PLAINTEXT_BYTES / formatV2.frameBytes, initialMs);
         }
         ingress = AnpdAudioIngress.record(sessionId, audioKey, formatV2, pcmQueue, floatQueue);
     }

@@ -1,5 +1,9 @@
 package app.anpod.receiver;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+
 /** JNI surface shared with the native SPSC/Oboe implementation. */
 final class OboeNativeBridge {
     static final int INFO_LENGTH = 15;
@@ -21,10 +25,19 @@ final class OboeNativeBridge {
     interface NativeCalls {
         long open(int sampleRate, int channels, int totalBudgetFrames, int requestedBridgeCapacityFrames, int[] info);
         int writeFloat(long handle, float[] interleaved, int offsetFrames, int frameCount);
+        default int writeFloatDirect(long handle, ByteBuffer directBuffer, int frameCount) {
+            FloatBuffer view = directBuffer.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer();
+            int available = view.remaining();
+            float[] copy = new float[available];
+            view.get(copy);
+            return writeFloat(handle, copy, 0, frameCount);
+        }
         int requestPause(long handle);
         int pauseAndFlush(long handle);
         int start(long handle, int[] info);
         int setVolume(long handle, float volume);
+        default int setDriftPpm(long handle, int ppm) { return 0; }
+        default int configureSingleStage(long handle, int startThresholdFrames, int targetFillFrames) { return 0; }
         int getMetrics(long handle, int[] metrics, long[] timestamp);
         int close(long handle);
         String lastErrorMessage();
@@ -51,6 +64,11 @@ final class OboeNativeBridge {
         return calls == null ? nativeWriteFloat(handle, samples, offset, frames)
                 : calls.writeFloat(handle, samples, offset, frames);
     }
+    static int writeFloatDirect(long handle, ByteBuffer directBuffer, int frames) {
+        NativeCalls calls = testCalls;
+        return calls == null ? nativeWriteFloatDirect(handle, directBuffer, frames)
+                : calls.writeFloatDirect(handle, directBuffer, frames);
+    }
     static int requestPause(long handle) {
         NativeCalls calls = testCalls;
         return calls == null ? nativeRequestPause(handle) : calls.requestPause(handle);
@@ -66,6 +84,15 @@ final class OboeNativeBridge {
     static int setVolume(long handle, float volume) {
         NativeCalls calls = testCalls;
         return calls == null ? nativeSetVolume(handle, volume) : calls.setVolume(handle, volume);
+    }
+    static int setDriftPpm(long handle, int ppm) {
+        NativeCalls calls = testCalls;
+        return calls == null ? nativeSetDriftPpm(handle, ppm) : calls.setDriftPpm(handle, ppm);
+    }
+    static int configureSingleStage(long handle, int startThresholdFrames, int targetFillFrames) {
+        NativeCalls calls = testCalls;
+        return calls == null ? nativeConfigureSingleStage(handle, startThresholdFrames, targetFillFrames)
+                : calls.configureSingleStage(handle, startThresholdFrames, targetFillFrames);
     }
     static int getMetrics(long handle, int[] metrics, long[] timestamp) {
         NativeCalls calls = testCalls;
@@ -84,10 +111,13 @@ final class OboeNativeBridge {
     static native long nativeOpen(int sampleRate, int channels, int totalBudgetFrames,
             int requestedBridgeCapacityFrames, int[] info);
     static native int nativeWriteFloat(long handle, float[] interleaved, int offsetFrames, int frameCount);
+    static native int nativeWriteFloatDirect(long handle, ByteBuffer directBuffer, int frameCount);
     static native int nativeRequestPause(long handle);
     static native int nativePauseAndFlush(long handle);
     static native int nativeStart(long handle, int[] info);
     static native int nativeSetVolume(long handle, float volume);
+    static native int nativeSetDriftPpm(long handle, int ppm);
+    static native int nativeConfigureSingleStage(long handle, int startThresholdFrames, int targetFillFrames);
     static native int nativeGetMetrics(long handle, int[] metrics, long[] timestamp);
     static native int nativeClose(long handle);
     static native String nativeGetLastErrorMessage();

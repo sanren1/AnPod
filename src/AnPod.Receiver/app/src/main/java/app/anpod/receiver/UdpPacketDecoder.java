@@ -15,71 +15,106 @@ final class UdpPacketDecoder {
     static final int TAG_BYTES = 16;
     static final int MAX_DATAGRAM_BYTES = 1200;
     static final int MAX_PLAINTEXT_BYTES = MAX_DATAGRAM_BYTES - HEADER_BYTES - TAG_BYTES;
+    static final int MAX_STREAM_PLAINTEXT_BYTES = 8192;
+    static final int MAX_STREAM_DATAGRAM_BYTES = MAX_STREAM_PLAINTEXT_BYTES + HEADER_BYTES + TAG_BYTES;
     static final int FORMAT = 1;
     static final int AUDIO = 2;
     static final int LOSS_LEDGER = 3;
+    static final int TYPE_FEC_XOR = 4;
+    static final int FEC_XOR_HEADER_BYTES = 13;
+    static final int MAX_FEC_PAYLOAD_BYTES = MAX_PLAINTEXT_BYTES - FEC_XOR_HEADER_BYTES;
     private static final int NONCE_DOMAIN = 0x414e5048; // ANPH
 
     private final long expectedSessionId;
     private final byte[] key;
     private final AudioFormatV2 formatV2;
+    private final byte[] encodedFormatV2;
+    private final int maxDatagramBytes;
+    private final int maxPlaintextBytes;
+    private final byte[] nonceBuffer = new byte[12];
+    private SecretKeySpec secretKeySpec;
+    private Cipher cipher;
+    private boolean destroyed;
     private boolean hasHighest;
     private long highestSequence;
     private long replayBits;
 
     UdpPacketDecoder(long expectedSessionId, byte[] key) {
-        this(expectedSessionId, key, null);
+        this(expectedSessionId, key, null, MAX_DATAGRAM_BYTES, MAX_PLAINTEXT_BYTES);
     }
 
-    private UdpPacketDecoder(long expectedSessionId, byte[] key, AudioFormatV2 formatV2) {
+    private UdpPacketDecoder(long expectedSessionId, byte[] key, AudioFormatV2 formatV2,
+            int maxDatagramBytes, int maxPlaintextBytes) {
         if (key == null || key.length != 32) throw new IllegalArgumentException("AES-256 requires a 32-byte key");
         this.expectedSessionId = expectedSessionId;
         this.key = key.clone();
+        this.secretKeySpec = new SecretKeySpec(this.key, "AES");
         this.formatV2 = formatV2;
+        this.encodedFormatV2 = formatV2 == null ? null : formatV2.encode();
+        this.maxDatagramBytes = maxDatagramBytes;
+        this.maxPlaintextBytes = maxPlaintextBytes;
+        nonceBuffer[0] = (byte) (NONCE_DOMAIN >>> 24);
+        nonceBuffer[1] = (byte) (NONCE_DOMAIN >>> 16);
+        nonceBuffer[2] = (byte) (NONCE_DOMAIN >>> 8);
+        nonceBuffer[3] = (byte) NONCE_DOMAIN;
     }
 
     static UdpPacketDecoder newV2(long expectedSessionId, byte[] key, AudioFormatV2 format) {
         if (format == null) throw new IllegalArgumentException("v2 format is required");
         format.encode();
-        return new UdpPacketDecoder(expectedSessionId, key, format);
+        return new UdpPacketDecoder(expectedSessionId, key, format, MAX_DATAGRAM_BYTES, MAX_PLAINTEXT_BYTES);
+    }
+
+    static UdpPacketDecoder newStreamV2(long expectedSessionId, byte[] key, AudioFormatV2 format) {
+        if (format == null) throw new IllegalArgumentException("v2 format is required");
+        format.encode();
+        return new UdpPacketDecoder(expectedSessionId, key, format,
+                MAX_STREAM_DATAGRAM_BYTES, MAX_STREAM_PLAINTEXT_BYTES);
     }
 
     synchronized Packet open(byte[] datagram, int length) throws ProtocolException {
-        if (datagram == null || length < HEADER_BYTES + TAG_BYTES || length > MAX_DATAGRAM_BYTES
+        if (datagram == null || length < HEADER_BYTES + TAG_BYTES || length > maxDatagramBytes
                 || length > datagram.length) throw new ProtocolException(ProtocolException.LENGTH);
         if (datagram[0] != 'A' || datagram[1] != 'N' || datagram[2] != 'P' || datagram[3] != 'D')
             throw new ProtocolException(ProtocolException.HEADER);
         int expectedVersion = formatV2 == null ? 1 : 2;
         if ((datagram[4] & 0xff) != expectedVersion) throw new ProtocolException(ProtocolException.VERSION);
         int type = datagram[5] & 0xff;
-        if (type != FORMAT && type != AUDIO && type != LOSS_LEDGER) throw new ProtocolException(ProtocolException.TYPE);
+        if (type != FORMAT && type != AUDIO && type != LOSS_LEDGER && type != TYPE_FEC_XOR)
+            throw new ProtocolException(ProtocolException.TYPE);
         if (datagram[6] != 0 || datagram[7] != 0) throw new ProtocolException(ProtocolException.FLAGS);
 
-        ByteBuffer fields = ByteBuffer.wrap(datagram, 8, 26).order(ByteOrder.BIG_ENDIAN);
-        long sessionId = fields.getLong();
-        long sequence = fields.getLong();
-        long sampleFrameIndex = fields.getLong();
-        int payloadLength = fields.getShort() & 0xffff;
-        if (payloadLength > MAX_PLAINTEXT_BYTES || length != HEADER_BYTES + payloadLength + TAG_BYTES)
+        long sessionId = readBigEndianLong(datagram, 8);
+        long sequence = readBigEndianLong(datagram, 16);
+        long sampleFrameIndex = readBigEndianLong(datagram, 24);
+        int payloadLength = ((datagram[32] & 0xff) << 8) | (datagram[33] & 0xff);
+        if (payloadLength > maxPlaintextBytes || length != HEADER_BYTES + payloadLength + TAG_BYTES)
             throw new ProtocolException(ProtocolException.LENGTH);
         if (sessionId != expectedSessionId) throw new ProtocolException(ProtocolException.IDENTITY);
+        if (destroyed || secretKeySpec == null) throw new ProtocolException(ProtocolException.AUTHENTICATION);
 
-        byte[] nonce = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
-                .putInt(NONCE_DOMAIN).putLong(sequence).array();
+        writeBigEndianLong(nonceBuffer, 4, sequence);
         byte[] plaintext;
         try {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
-            cipher.updateAAD(datagram, 0, HEADER_BYTES);
-            plaintext = cipher.doFinal(datagram, HEADER_BYTES, length - HEADER_BYTES);
+            Cipher gcm = this.cipher;
+            if (gcm == null) {
+                gcm = Cipher.getInstance("AES/GCM/NoPadding");
+                this.cipher = gcm;
+            }
+            gcm.init(Cipher.DECRYPT_MODE, secretKeySpec, new GCMParameterSpec(128, nonceBuffer));
+            gcm.updateAAD(datagram, 0, HEADER_BYTES);
+            plaintext = gcm.doFinal(datagram, HEADER_BYTES, length - HEADER_BYTES);
         } catch (AEADBadTagException error) {
             throw new ProtocolException(ProtocolException.AUTHENTICATION, error);
         } catch (Exception error) {
+            this.cipher = null;
             throw new ProtocolException(ProtocolException.AUTHENTICATION, error);
         }
         if (type == LOSS_LEDGER) {
             if (sampleFrameIndex != 0) throw new ProtocolException(ProtocolException.FORMAT);
             AnpdLossLedger.decode(plaintext);
+        } else if (type == TYPE_FEC_XOR) {
+            validateFecXor(plaintext);
         } else if (formatV2 != null) {
             validateV2(type, sampleFrameIndex, plaintext);
         }
@@ -104,10 +139,36 @@ final class UdpPacketDecoder {
     }
 
     synchronized void destroy() {
+        destroyed = true;
         Arrays.fill(key, (byte) 0);
+        Arrays.fill(nonceBuffer, (byte) 0);
+        secretKeySpec = null;
+        cipher = null;
         replayBits = 0;
         hasHighest = false;
         highestSequence = 0;
+    }
+
+    private static long readBigEndianLong(byte[] bytes, int offset) {
+        return ((long) (bytes[offset] & 0xff) << 56)
+                | ((long) (bytes[offset + 1] & 0xff) << 48)
+                | ((long) (bytes[offset + 2] & 0xff) << 40)
+                | ((long) (bytes[offset + 3] & 0xff) << 32)
+                | ((long) (bytes[offset + 4] & 0xff) << 24)
+                | ((long) (bytes[offset + 5] & 0xff) << 16)
+                | ((long) (bytes[offset + 6] & 0xff) << 8)
+                | (bytes[offset + 7] & 0xff);
+    }
+
+    private static void writeBigEndianLong(byte[] bytes, int offset, long value) {
+        bytes[offset] = (byte) (value >>> 56);
+        bytes[offset + 1] = (byte) (value >>> 48);
+        bytes[offset + 2] = (byte) (value >>> 40);
+        bytes[offset + 3] = (byte) (value >>> 32);
+        bytes[offset + 4] = (byte) (value >>> 24);
+        bytes[offset + 5] = (byte) (value >>> 16);
+        bytes[offset + 6] = (byte) (value >>> 8);
+        bytes[offset + 7] = (byte) value;
     }
 
     private boolean wouldAccept(long sequence) {
@@ -129,12 +190,26 @@ final class UdpPacketDecoder {
         return new Format((int) rate, channels);
     }
 
+    private void validateFecXor(byte[] payload) throws ProtocolException {
+        if (payload.length < FEC_XOR_HEADER_BYTES)
+            throw new ProtocolException(ProtocolException.FORMAT);
+        int packetFrames = ((payload[8] & 0xff) << 8) | (payload[9] & 0xff);
+        int groupSize = payload[10] & 0xff;
+        int xorLen = ((payload[11] & 0xff) << 8) | (payload[12] & 0xff);
+        if (packetFrames <= 0 || groupSize < 2 || groupSize > 8
+                || xorLen <= 0 || xorLen > MAX_FEC_PAYLOAD_BYTES
+                || payload.length != FEC_XOR_HEADER_BYTES + xorLen)
+            throw new ProtocolException(ProtocolException.FORMAT);
+        if (formatV2 != null && xorLen != packetFrames * formatV2.frameBytes)
+            throw new ProtocolException(ProtocolException.FORMAT);
+    }
+
     private void validateV2(int type, long frameIndex, byte[] payload) throws ProtocolException {
         if (type == LOSS_LEDGER) {
             if (frameIndex != 0) throw new ProtocolException(ProtocolException.FORMAT);
             AnpdLossLedger.decode(payload);
         } else if (type == FORMAT) {
-            if (frameIndex != 0 || !Arrays.equals(payload, formatV2.encode()))
+            if (frameIndex != 0 || !Arrays.equals(payload, encodedFormatV2))
                 throw new ProtocolException(ProtocolException.FORMAT);
         } else if (payload.length == 0 || payload.length % formatV2.frameBytes != 0) {
             throw new ProtocolException(ProtocolException.FORMAT);

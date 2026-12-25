@@ -38,7 +38,7 @@ final class P5cReceiverCoordinator implements AutoCloseable {
     static final int RESULT_FAILED = 2;
     static final int RESULT_USER_STOPPED = 3;
     private static final long HEARTBEAT_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(5);
-    private static final long HANDSHAKE_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(2);
+    private static final long HANDSHAKE_DEADLINE_NANOS = TimeUnit.SECONDS.toNanos(4);
     private static final int MAX_PREAUTH_CONNECTIONS = 2;
     private static final int MAX_PREAUTH_PER_SOURCE = 1;
 
@@ -466,6 +466,10 @@ final class P5cReceiverCoordinator implements AutoCloseable {
         try {
             while (!listener.isClosed()) {
                 Socket socket = listener.accept();
+                try {
+                    socket.setTcpNoDelay(true);
+                    socket.setKeepAlive(true);
+                } catch (SocketException ignored) { }
                 if (!admitPreAuth(socket)) {
                     try { socket.close(); } catch (IOException ignored) { }
                     continue;
@@ -689,6 +693,7 @@ final class P5cReceiverCoordinator implements AutoCloseable {
                 int responsePort = 0;
                 byte[] responseExtra = new byte[0];
                 boolean stopAfterAck = false;
+                boolean endSessionAfterAck = false;
                 boolean resetLossPeriodAfterAck = false;
                 try {
                     if (userStopRequested) {
@@ -740,7 +745,8 @@ final class P5cReceiverCoordinator implements AutoCloseable {
                                     | (playback.supportsSourceFrameLoss() && playback.supportsPlaybackProgressExtension()
                                              ? P5cControlProtocol.CAP_SOURCE_FRAME_LOSS
                                                      | P5cControlProtocol.CAP_SOURCE_LOSS_DETAILS
-                                                     | P5cControlProtocol.CAP_SOURCE_SEGMENT_START : 0);
+                                                     | P5cControlProtocol.CAP_SOURCE_SEGMENT_START : 0)
+                                    | P5cControlProtocol.CAP_UDP_XOR_FEC;
                             if ("incompatible".equals(capabilityTestMode)) audioMajor++;
                             if ("missing-capability".equals(capabilityTestMode))
                                 implemented &= ~P5cControlProtocol.CAP_AUTHENTICATED_STATUS;
@@ -874,6 +880,7 @@ final class P5cReceiverCoordinator implements AutoCloseable {
                             if (hostPort == 0) throw new IOException("invalid BIND port");
                             DatagramSocket candidateSocket = new DatagramSocket(null);
                             try {
+                                candidateSocket.setReceiveBufferSize(512 * 1024);
                                 candidateSocket.setReuseAddress(false);
                                 candidateSocket.bind(new InetSocketAddress(listener.getInetAddress(), 0));
                                 InetSocketAddress expectedPeer = new InetSocketAddress(socket.getInetAddress(), hostPort);
@@ -1044,7 +1051,7 @@ final class P5cReceiverCoordinator implements AutoCloseable {
                         state = STATE_AUTHENTICATED;
                         modeSelected = false;
                     }
-                    if (command.type == P5cControlProtocol.HEARTBEAT) shutdownRequested = true;
+                    if (command.type == P5cControlProtocol.HEARTBEAT) endSessionAfterAck = true;
                 }
 
                 byte[] ackPayload = P5cControlProtocol.ackPayload(command.type, command.sequence,
@@ -1066,7 +1073,7 @@ final class P5cReceiverCoordinator implements AutoCloseable {
                 lastAck = ack;
                 expectedCommandSequence++;
                 if (stopAfterAck) { shutdownRequested = true; return; }
-                if (shutdownRequested) return;
+                if (shutdownRequested || endSessionAfterAck) return;
                 if (command.type == P5cControlProtocol.STOP && result == RESULT_OK) return;
             }
                     } finally {

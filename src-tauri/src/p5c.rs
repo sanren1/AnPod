@@ -77,6 +77,8 @@ pub(crate) const CAP_BUFFER_METRICS: u32 = 0x0000_2000;
 pub(crate) const CAP_SOURCE_FRAME_LOSS: u32 = 0x0000_4000;
 pub(crate) const CAP_SOURCE_LOSS_DETAILS: u32 = 0x0000_8000;
 pub(crate) const CAP_SOURCE_SEGMENT_START: u32 = 0x0001_0000;
+pub(crate) const CAP_STREAM_LARGE_FRAMES: u32 = 0x0002_0000;
+pub(crate) const CAP_UDP_XOR_FEC: u32 = 0x0004_0000;
 const IMPLEMENTED_CAPABILITIES: u32 =
     CAP_RECEIVER_UI | CAP_AUTHENTICATED_STATUS | CAP_PLAYBACK_PROGRESS | CAP_TERMINAL_CAUSE;
 const REQUIRED_CAPABILITIES: u32 = CAP_AUTHENTICATED_STATUS;
@@ -174,6 +176,16 @@ impl SessionEndpoint {
             harmony: false,
             background_authorization_required: false,
         }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        self.harmony == other.harmony
+            && self.interface_index == other.interface_index
+            && self.local_address == other.local_address
+            && self.prefix_length == other.prefix_length
+            && self.peer == other.peer
+            && self.connection_intent == other.connection_intent
+            && self.background_authorization_required == other.background_authorization_required
     }
 
     fn validate(self) -> Result<(), String> {

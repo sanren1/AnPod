@@ -12,9 +12,12 @@ export const KEY_LOCAL_CONFIRMED = 'localConfirmed';
 export const KEY_ERROR = 'errorMessage';
 export const KEY_HOST = 'activeHost';     // hostIdHex of the wireless peer, '' when none
 
+export type AvPlaybackStatus = 'playing' | 'paused' | 'stopped';
+
 export interface SessionHooks {
   live: () => void;   // a session or wireless listener is active: hold the continuous task and AVSession
   ended: () => void;  // it ended: release them
+  playbackState?: (state: AvPlaybackStatus) => void;
 }
 
 // e.g. "48 kHz | Float32 | 2ch | Fast"; the latency part is left out while the system has not reported it.
@@ -167,6 +170,10 @@ export class ReceiverSession {
     anpod.stopSession(true);
   }
 
+  static resumePlayback(): boolean {
+    return anpod.resumePlayback();
+  }
+
   // Closing the app: the ACK goes out with the PC's next command (heartbeat every second), so wait for the
   // run's end a little longer than one heartbeat before the process may go away.
   static closeApp(): void {
@@ -189,8 +196,10 @@ export class ReceiverSession {
       if (e.state === 'listening' || e.state === 'searching') {
         set(KEY_FORMAT, '');
         hooks.live();
+        hooks.playbackState?.('paused');
       } else if (e.state === 'connected' || e.state === 'playing' || e.state === 'paused' || e.state === 'reconnecting') {
         hooks.live();
+        hooks.playbackState?.(e.state === 'playing' ? 'playing' : 'paused');
       }
       if (e.state !== 'pairing') {
         set(KEY_CODE, '');
@@ -198,6 +207,7 @@ export class ReceiverSession {
       }
       if (e.state === 'stopped' || e.state === 'failed') {
         set(KEY_FORMAT, '');
+        hooks.playbackState?.('stopped');
         hooks.ended();
       }
     } else if (e.kind === 'pairingCode' && e.code !== undefined) {

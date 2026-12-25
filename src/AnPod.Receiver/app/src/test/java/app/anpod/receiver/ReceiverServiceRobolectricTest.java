@@ -138,8 +138,10 @@ public final class ReceiverServiceRobolectricTest {
         int reportedRingConsumed = -1;
         int reportedStreamPending;
         final List<Integer> offsets = new ArrayList<>();
+        final List<Integer> directFrameCounts = new ArrayList<>();
         final List<Float> samples = new ArrayList<>();
         int acceptedAtStart = -1;
+        int lastDriftPpm;
 
         @Override public long open(int rate, int channelCount, int budget, int requestedRing, int[] info) {
             openCalls++;
@@ -164,6 +166,25 @@ public final class ReceiverServiceRobolectricTest {
                 samples.add(data[offsetFrames * channels + i]);
             acceptedFrames += accepted;
             return accepted;
+        }
+        @Override public int writeFloatDirect(long handle, java.nio.ByteBuffer directBuffer, int frameCount) {
+            directFrameCounts.add(frameCount);
+            if (zeroWrites > 0) {
+                zeroWrites--;
+                if (onZeroWrite != null) onZeroWrite.run();
+                return 0;
+            }
+            java.nio.FloatBuffer view = directBuffer.duplicate()
+                    .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+            int accepted = Math.min(2, frameCount);
+            for (int i = 0; i < accepted * channels; i++)
+                samples.add(view.get(i));
+            acceptedFrames += accepted;
+            return accepted;
+        }
+        @Override public int setDriftPpm(long handle, int ppm) {
+            lastDriftPpm = Math.max(-500, Math.min(500, ppm));
+            return 0;
         }
         @Override public int requestPause(long handle) {
             if (onPauseRequest != null) onPauseRequest.run();
@@ -937,14 +958,14 @@ public final class ReceiverServiceRobolectricTest {
             output = service.openOboeOutput(session, 48_000, 2, true, 240);
             assertTrue(output instanceof OboePlaybackOutput);
             assertEquals("oboeExperimental", session.actualOutputEngine);
-            assertEquals(240, output.ringCapacityFrames());
+            assertEquals(576, output.ringCapacityFrames());
             assertTrue(output.ringCapacityFrames() >= output.framesPerBurst());
 
             float lsb = 1f / 8_388_608f;
             float[] samples = {lsb, -lsb, 0.25f, -0.25f, 0.5f, -0.5f, 0.75f, -0.75f};
             assertTrue(service.writeV2Frames(session, output, samples, 4, 4, null,
                     session.focusState.writeGeneration(), 0L, false, true));
-            assertEquals(java.util.Arrays.asList(0, 2), nativeCalls.offsets);
+            assertEquals(java.util.Arrays.asList(4, 2), nativeCalls.directFrameCounts);
             assertEquals(lsb, nativeCalls.samples.get(0), 0f);
             assertEquals(-lsb, nativeCalls.samples.get(1), 0f);
             output.play();
@@ -1016,7 +1037,7 @@ public final class ReceiverServiceRobolectricTest {
                 assertEquals(20,
                         session.sourceFrameOutputMap.settledUnknownRanges()[0].frameCount);
                 assertEquals(0, session.sourceFrameOutputMap.settledTransportMissingFrames());
-                nativeCalls.offsets.clear();
+                nativeCalls.directFrameCounts.clear();
                 nativeCalls.samples.clear();
                 nativeCalls.acceptedFrames = 0;
             }
@@ -1208,7 +1229,7 @@ public final class ReceiverServiceRobolectricTest {
             float[] samples = {0.1f, -0.1f, 0.2f, -0.2f};
             assertFalse(service.writeV2Frames(session, output, samples, 2, 2, null, generation,
                     0L, false, true));
-            assertEquals(1, nativeCalls.offsets.size());
+            assertEquals(1, nativeCalls.directFrameCounts.size());
             assertEquals(0, nativeCalls.acceptedFrames);
 
             output.requestPause();
@@ -2157,6 +2178,138 @@ public final class ReceiverServiceRobolectricTest {
         PcmWaveformTap.Waveform waveform = binder.aodWaveform();
         for (float value : waveform.left) assertEquals(0f, value, 0.0001f);
         for (float value : waveform.right) assertEquals(0f, value, 0.0001f);
+    }
+
+    @Test
+    public void wirelessStandbyAcquiresAndReleasesMulticastLockAndNetworkCallback() throws Exception {
+        ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
+        NetworkFixture fixture = addSelectableNetwork();
+        PairingProtocol.BindingMaterial binding = PairingProtocol.BindingMaterial.generate();
+        String owner = java.util.UUID.randomUUID().toString();
+        long generation = 101;
+        try {
+            BindingStore store = new BindingStore(service.getFilesDir());
+            store.createOrConfirm(binding);
+            Shadows.shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+                    android.Manifest.permission.POST_NOTIFICATIONS);
+            assertTrue(service.uiOperation.begin(owner));
+            service.currentOperationGeneration = generation;
+            ((java.util.concurrent.atomic.AtomicLong) getInstanceField(service, "networkBootstrapGeneration")).set(generation);
+            service.backgroundStandbyEnabled = true;
+            Method beginHealth = ReceiverService.class.getDeclaredMethod("beginHealthOperation", String.class, long.class);
+            beginHealth.setAccessible(true);
+            beginHealth.invoke(service, owner, generation);
+
+            Method bootstrap = ReceiverService.class.getDeclaredMethod("startNetworkBootstrap",
+                    String.class, int.class, long.class, String.class, boolean.class, boolean.class);
+            bootstrap.setAccessible(true);
+            bootstrap.invoke(service, fixture.address.getHostAddress(), fixture.prefixLength,
+                    generation, owner, true, true);
+
+            android.net.wifi.WifiManager.MulticastLock lock =
+                    (android.net.wifi.WifiManager.MulticastLock) getInstanceField(service, "discoveryMulticastLock");
+            ConnectivityManager.NetworkCallback callback =
+                    (ConnectivityManager.NetworkCallback) getInstanceField(service, "activeNetworkCallback");
+            assertNotNull(lock);
+            assertTrue(lock.isHeld());
+            assertNotNull(callback);
+
+            assertTrue(service.stopFromUi(owner, generation));
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            assertNull(getInstanceField(service, "discoveryMulticastLock"));
+            assertFalse(lock.isHeld());
+            assertNull(getInstanceField(service, "activeNetworkCallback"));
+        } finally {
+            binding.close();
+            Shadows.shadowOf(service.getSystemService(ConnectivityManager.class)).removeNetwork(fixture.network);
+            service.onDestroy();
+        }
+    }
+
+    @Test
+    public void networkCallbackTriggersTerminationOnLostAndLinkPropertiesChanged() throws Exception {
+        ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
+        NetworkFixture fixture = addSelectableNetwork();
+        PairingProtocol.BindingMaterial binding = PairingProtocol.BindingMaterial.generate();
+        String owner = java.util.UUID.randomUUID().toString();
+        long generation = 102;
+        try {
+            BindingStore store = new BindingStore(service.getFilesDir());
+            store.createOrConfirm(binding);
+            assertTrue(service.uiOperation.begin(owner));
+            service.currentOperationGeneration = generation;
+            ((java.util.concurrent.atomic.AtomicLong) getInstanceField(service, "networkBootstrapGeneration")).set(generation);
+            Method beginHealth = ReceiverService.class.getDeclaredMethod("beginHealthOperation", String.class, long.class);
+            beginHealth.setAccessible(true);
+            beginHealth.invoke(service, owner, generation);
+
+            Method bootstrap = ReceiverService.class.getDeclaredMethod("startNetworkBootstrap",
+                    String.class, int.class, long.class, String.class, boolean.class, boolean.class);
+            bootstrap.setAccessible(true);
+            bootstrap.invoke(service, fixture.address.getHostAddress(), fixture.prefixLength,
+                    generation, owner, false, false);
+
+            ConnectivityManager.NetworkCallback callback =
+                    (ConnectivityManager.NetworkCallback) getInstanceField(service, "activeNetworkCallback");
+            assertNotNull(callback);
+
+            // Even while playback state is active, losing the address via onLinkPropertiesChanged terminates immediately.
+            ReceiverService.networkAudioState = "streaming";
+            LinkProperties changedProperties = new LinkProperties();
+            changedProperties.setInterfaceName(fixture.properties.getInterfaceName());
+            callback.onLinkPropertiesChanged(fixture.network, changedProperties);
+            Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+
+            assertNull(getInstanceField(service, "activeNetworkCallback"));
+            assertNull(getInstanceField(service, "discoveryMulticastLock"));
+            assertTrue(ReceiverUiOperation.STOPPING.equals(service.uiOperation.phase())
+                    || ReceiverUiOperation.FAILED.equals(service.uiOperation.phase()));
+        } finally {
+            binding.close();
+            Shadows.shadowOf(service.getSystemService(ConnectivityManager.class)).removeNetwork(fixture.network);
+            service.onDestroy();
+        }
+    }
+
+    @Test
+    public void wirelessControlHandlerThreadDecouplesControlFromMainThreadAndQuitsOnDestroy() throws Exception {
+        ReceiverService service = Robolectric.buildService(ReceiverService.class).create().get();
+        String owner = java.util.UUID.randomUUID().toString();
+        long generation = 103;
+        android.os.HandlerThread controlThread =
+                (android.os.HandlerThread) getInstanceField(service, "controlHandlerThread");
+        assertNotNull(controlThread);
+        assertTrue(controlThread.isAlive());
+        assertFalse(android.os.Looper.getMainLooper().equals(controlThread.getLooper()));
+
+        assertTrue(service.uiOperation.begin(owner));
+        assertTrue(service.uiOperation.running(owner));
+        service.currentOperationGeneration = generation;
+        ((java.util.concurrent.atomic.AtomicLong) getInstanceField(service, "networkBootstrapGeneration")).set(generation);
+
+        java.util.concurrent.atomic.AtomicReference<Thread> executedOn = new java.util.concurrent.atomic.AtomicReference<>();
+        Class<?> commandType = Class.forName("app.anpod.receiver.ReceiverService$MainOwnerCommand");
+        Object command = java.lang.reflect.Proxy.newProxyInstance(
+                commandType.getClassLoader(),
+                new Class<?>[] { commandType },
+                (proxy, method, args) -> {
+                    executedOn.set(Thread.currentThread());
+                    return null;
+                });
+        Method runOnControl = ReceiverService.class.getDeclaredMethod(
+                "runOnControlForOwner", String.class, long.class, commandType);
+        runOnControl.setAccessible(true);
+        // Invoking from test/main thread completes synchronously on controlHandlerThread without needing main Looper idle.
+        runOnControl.invoke(service, owner, generation, command);
+
+        assertEquals(controlThread, executedOn.get());
+        assertFalse(Thread.currentThread().equals(executedOn.get()));
+
+        service.onDestroy();
+        assertNull(getInstanceField(service, "controlHandlerThread"));
+        assertNull(getInstanceField(service, "controlHandler"));
+        controlThread.join(2_000L);
+        assertFalse(controlThread.isAlive());
     }
 
     private static UiSnapshot invokeSnapshot(ReceiverService service) {

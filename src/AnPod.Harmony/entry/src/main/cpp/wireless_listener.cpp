@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <thread>
@@ -48,30 +49,57 @@ int WirelessListener::accept(int timeoutMs) const {
         ::close(fd);
         return -1;
     }
+    int one = 1;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     return fd;
 }
 
-std::optional<Id16> wirelessHelloHost(int fd) {
+std::optional<Id16> wirelessHelloHost(int fd, const std::atomic<bool>* stopRequested) {
     uint8_t bytes[24];
     constexpr uint8_t header[] = {'A','N','P','5',2,1,0,96};
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    do {
+    while (true) {
+        if (stopRequested && stopRequested->load(std::memory_order_relaxed)) return {};
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        int64_t remainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        if (remainingMs <= 0) break;
+
         ssize_t n = ::recv(fd, bytes, sizeof bytes, MSG_PEEK | MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             ANPOD_WIRELESS_LOG("hello read failed", n < 0 ? errno : 0);
             return {};
         }
-        if (n > 0 && std::memcmp(bytes, header, std::min<size_t>(n, sizeof header))) {
-            ANPOD_WIRELESS_LOG("hello rejected", n);
+        if (n > 0) {
+            if (std::memcmp(bytes, header, std::min<size_t>(n, sizeof header))) {
+                ANPOD_WIRELESS_LOG("hello rejected", n);
+                return {};
+            }
+            if (n == sizeof bytes) {
+                Id16 id{};
+                std::copy_n(bytes + 8, id.size(), id.begin());
+                return id;
+            }
+            // Partial header already buffered (MSG_PEEK keeps POLLIN asserted); brief wait for remaining bytes.
+            int sleepMs = static_cast<int>(std::min<int64_t>(10, remainingMs));
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+
+        pollfd p{fd, POLLIN, 0};
+        int waitMs = static_cast<int>(std::min<int64_t>(100, remainingMs));
+        int ready = ::poll(&p, 1, waitMs);
+        if (ready < 0 && errno != EINTR) {
+            ANPOD_WIRELESS_LOG("hello poll failed", errno);
             return {};
         }
-        if (n == sizeof bytes) {
-            Id16 id{};
-            std::copy_n(bytes + 8, id.size(), id.begin());
-            return id;
+        if (ready > 0 && (p.revents & (POLLERR | POLLNVAL))) {
+            ANPOD_WIRELESS_LOG("hello poll error", p.revents);
+            return {};
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    } while (std::chrono::steady_clock::now() < deadline);
+    }
     ANPOD_WIRELESS_LOG("hello timed out", 0);
     return {};
 }

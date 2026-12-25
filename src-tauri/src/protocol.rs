@@ -8,6 +8,13 @@ pub const HEADER_LEN: usize = 34;
 pub const TAG_LEN: usize = 16;
 pub const MAX_DATAGRAM_LEN: usize = 1200;
 pub const MAX_PAYLOAD_LEN: usize = MAX_DATAGRAM_LEN - HEADER_LEN - TAG_LEN;
+pub const MAX_STREAM_PAYLOAD_LEN: usize = 8192;
+pub const MAX_STREAM_DATAGRAM_LEN: usize = MAX_STREAM_PAYLOAD_LEN + HEADER_LEN + TAG_LEN;
+pub const FEC_XOR_HEADER_LEN: usize = 13;
+pub const FEC_XOR_DEFAULT_GROUP_SIZE: u8 = 4;
+pub const FEC_XOR_MIN_GROUP_SIZE: u8 = 2;
+pub const FEC_XOR_MAX_GROUP_SIZE: u8 = 8;
+pub const MAX_FEC_AUDIO_PAYLOAD_LEN: usize = MAX_PAYLOAD_LEN - FEC_XOR_HEADER_LEN;
 pub const HOST_TO_RECEIVER: u32 = 0x414e_5048; // ANPH
 pub const RECEIVER_TO_HOST: u32 = 0x414e_5052; // ANPR
 
@@ -17,6 +24,7 @@ pub enum PacketType {
     Format = 1,
     Audio = 2,
     LossLedger = 3,
+    FecXor = 4,
 }
 
 impl TryFrom<u8> for PacketType {
@@ -27,8 +35,70 @@ impl TryFrom<u8> for PacketType {
             1 => Ok(Self::Format),
             2 => Ok(Self::Audio),
             3 => Ok(Self::LossLedger),
+            4 => Ok(Self::FecXor),
             _ => Err(ProtocolError::UnsupportedType),
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FecXorPacket {
+    pub base_frame_index: u64,
+    pub packet_frames: u16,
+    pub group_size: u8,
+    pub payload_len: u16,
+    pub xor_payload: Vec<u8>,
+}
+
+impl FecXorPacket {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        let mut out = Vec::with_capacity(FEC_XOR_HEADER_LEN + self.xor_payload.len());
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+        if self.packet_frames == 0
+            || !(FEC_XOR_MIN_GROUP_SIZE..=FEC_XOR_MAX_GROUP_SIZE).contains(&self.group_size)
+            || self.payload_len == 0
+            || self.payload_len as usize > MAX_FEC_AUDIO_PAYLOAD_LEN
+            || self.xor_payload.len() != self.payload_len as usize
+        {
+            return Err(ProtocolError::InvalidFormat);
+        }
+        out.clear();
+        out.reserve(FEC_XOR_HEADER_LEN + self.xor_payload.len());
+        out.extend_from_slice(&self.base_frame_index.to_be_bytes());
+        out.extend_from_slice(&self.packet_frames.to_be_bytes());
+        out.push(self.group_size);
+        out.extend_from_slice(&self.payload_len.to_be_bytes());
+        out.extend_from_slice(&self.xor_payload);
+        Ok(())
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, ProtocolError> {
+        if payload.len() < FEC_XOR_HEADER_LEN {
+            return Err(ProtocolError::InvalidFormat);
+        }
+        let base_frame_index = u64::from_be_bytes(payload[0..8].try_into().unwrap());
+        let packet_frames = u16::from_be_bytes([payload[8], payload[9]]);
+        let group_size = payload[10];
+        let payload_len = u16::from_be_bytes([payload[11], payload[12]]);
+        if packet_frames == 0
+            || !(FEC_XOR_MIN_GROUP_SIZE..=FEC_XOR_MAX_GROUP_SIZE).contains(&group_size)
+            || payload_len == 0
+            || payload_len as usize > MAX_FEC_AUDIO_PAYLOAD_LEN
+            || payload.len() != FEC_XOR_HEADER_LEN + payload_len as usize
+        {
+            return Err(ProtocolError::InvalidFormat);
+        }
+        Ok(Self {
+            base_frame_index,
+            packet_frames,
+            group_size,
+            payload_len,
+            xor_payload: payload[FEC_XOR_HEADER_LEN..].to_vec(),
+        })
     }
 }
 
@@ -311,6 +381,15 @@ impl AudioFormatV2 {
                 Ok(())
             }
             PacketType::LossLedger if index == 0 => LossLedger::decode(payload).map(|_| ()),
+            PacketType::FecXor => {
+                let fec = FecXorPacket::decode(payload)?;
+                if index != fec.base_frame_index
+                    || !(fec.payload_len as usize).is_multiple_of(self.frame_bytes as usize)
+                {
+                    return Err(ProtocolError::InvalidFormat);
+                }
+                Ok(())
+            }
             _ => Err(ProtocolError::InvalidFormat),
         }
     }
@@ -413,6 +492,26 @@ impl PacketEncoder {
         self.encode_at_into(sequence, packet_type, sample_frame_index, payload, out)
     }
 
+    pub fn encode_next_stream_into(
+        &mut self,
+        packet_type: PacketType,
+        sample_frame_index: u64,
+        payload: &[u8],
+        max_payload_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        let sequence = self.next_sequence.ok_or(ProtocolError::SequenceExhausted)?;
+        self.next_sequence = sequence.checked_add(1);
+        self.encode_at_into_with_limit(
+            sequence,
+            packet_type,
+            sample_frame_index,
+            payload,
+            max_payload_len,
+            out,
+        )
+    }
+
     pub(crate) fn encode_at(
         &self,
         sequence: u64,
@@ -439,7 +538,34 @@ impl PacketEncoder {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), ProtocolError> {
-        if payload.len() > MAX_PAYLOAD_LEN || payload.len() > u16::MAX as usize {
+        self.encode_at_into_with_limit(
+            sequence,
+            packet_type,
+            sample_frame_index,
+            payload,
+            MAX_PAYLOAD_LEN,
+            out,
+        )
+    }
+
+    fn encode_at_into_with_limit(
+        &self,
+        sequence: u64,
+        packet_type: PacketType,
+        sample_frame_index: u64,
+        payload: &[u8],
+        max_payload_len: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ProtocolError> {
+        let effective_limit = if matches!(packet_type, PacketType::Audio) {
+            max_payload_len.min(MAX_STREAM_PAYLOAD_LEN)
+        } else {
+            max_payload_len.min(MAX_PAYLOAD_LEN)
+        };
+        if max_payload_len > MAX_STREAM_PAYLOAD_LEN
+            || payload.len() > effective_limit
+            || payload.len() > u16::MAX as usize
+        {
             return Err(ProtocolError::Oversize);
         }
         if packet_type == PacketType::LossLedger {
@@ -447,6 +573,11 @@ impl PacketEncoder {
                 return Err(ProtocolError::InvalidFormat);
             }
             LossLedger::decode(payload)?;
+        } else if packet_type == PacketType::FecXor && self.format_v2.is_none() {
+            let fec = FecXorPacket::decode(payload)?;
+            if sample_frame_index != fec.base_frame_index {
+                return Err(ProtocolError::InvalidFormat);
+            }
         } else if let Some(format) = self.format_v2 {
             format.validate_packet(packet_type, sample_frame_index, payload)?;
         }
@@ -471,7 +602,7 @@ impl PacketEncoder {
             .map_err(|_| ProtocolError::Authentication)?;
         out.extend_from_slice(tag.as_slice());
         debug_assert_eq!(out.len(), total_len);
-        debug_assert!(out.len() <= MAX_DATAGRAM_LEN);
+        debug_assert!(out.len() <= effective_limit + HEADER_LEN + TAG_LEN);
         Ok(())
     }
 }
@@ -514,8 +645,24 @@ impl PacketDecoder {
     }
 
     pub fn open(&self, datagram: &[u8]) -> Result<DecodedPacket, ProtocolError> {
-        let (header, header_bytes, encrypted) =
-            parse_header_version(datagram, if self.format_v2.is_some() { 2 } else { 1 })?;
+        self.open_with_max_payload(datagram, MAX_PAYLOAD_LEN)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_stream(&self, datagram: &[u8]) -> Result<DecodedPacket, ProtocolError> {
+        self.open_with_max_payload(datagram, MAX_STREAM_PAYLOAD_LEN)
+    }
+
+    fn open_with_max_payload(
+        &self,
+        datagram: &[u8],
+        max_payload_len: usize,
+    ) -> Result<DecodedPacket, ProtocolError> {
+        let (header, header_bytes, encrypted) = parse_header_version_with_limit(
+            datagram,
+            if self.format_v2.is_some() { 2 } else { 1 },
+            max_payload_len,
+        )?;
         if header.session_id != self.session_id {
             return Err(ProtocolError::WrongSession);
         }
@@ -539,6 +686,11 @@ impl PacketDecoder {
                 return Err(ProtocolError::InvalidFormat);
             }
             LossLedger::decode(&payload)?;
+        } else if header.packet_type == PacketType::FecXor && self.format_v2.is_none() {
+            let fec = FecXorPacket::decode(&payload)?;
+            if header.sample_frame_index != fec.base_frame_index {
+                return Err(ProtocolError::InvalidFormat);
+            }
         } else if let Some(format) = self.format_v2 {
             format.validate_packet(header.packet_type, header.sample_frame_index, &payload)?;
         }
@@ -592,11 +744,13 @@ fn parse_header(datagram: &[u8]) -> Result<(Header, &[u8], &[u8]), ProtocolError
     parse_header_version(datagram, 1)
 }
 
-fn parse_header_version(
+fn parse_header_version_with_limit(
     datagram: &[u8],
     version: u8,
+    max_payload_len: usize,
 ) -> Result<(Header, &[u8], &[u8]), ProtocolError> {
-    if datagram.len() > MAX_DATAGRAM_LEN {
+    let max_datagram_len = max_payload_len + HEADER_LEN + TAG_LEN;
+    if datagram.len() > max_datagram_len {
         return Err(ProtocolError::Oversize);
     }
     if datagram.len() < HEADER_LEN + TAG_LEN {
@@ -619,7 +773,12 @@ fn parse_header_version(
         sample_frame_index: u64::from_be_bytes(datagram[24..32].try_into().expect("fixed header")),
         payload_len: u16::from_be_bytes([datagram[32], datagram[33]]),
     };
-    if header.payload_len as usize > MAX_PAYLOAD_LEN {
+    let effective_limit = if matches!(packet_type, PacketType::Audio) {
+        max_payload_len
+    } else {
+        max_payload_len.min(MAX_PAYLOAD_LEN)
+    };
+    if header.payload_len as usize > effective_limit {
         return Err(ProtocolError::Oversize);
     }
     let expected = HEADER_LEN + header.payload_len as usize + TAG_LEN;
@@ -627,6 +786,13 @@ fn parse_header_version(
         return Err(ProtocolError::BadLength);
     }
     Ok((header, &datagram[..HEADER_LEN], &datagram[HEADER_LEN..]))
+}
+
+fn parse_header_version(
+    datagram: &[u8],
+    version: u8,
+) -> Result<(Header, &[u8], &[u8]), ProtocolError> {
+    parse_header_version_with_limit(datagram, version, MAX_PAYLOAD_LEN)
 }
 
 fn nonce(direction: u32, sequence: u64) -> [u8; 12] {

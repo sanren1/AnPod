@@ -20,21 +20,24 @@ bool validHandshake(std::span<const uint8_t> b) {
     return b.size() == expected && declared == expected;
 }
 
+static_assert(kAnpuMaxBodyBytes == kMaxStreamDatagramBytes, "ANPU body limit must match max wired stream datagram");
+static_assert(kAnpuHeaderBytes + kAnpuMaxBodyBytes >= 8250, "ANPU record limit must be at least 8250 bytes");
+
 bool validControl(std::span<const uint8_t> b) {
-    if (b.size() < p5c::kHeaderBytes + p5c::kTagBytes || b[0] != 'A' || b[1] != 'N' || b[2] != 'P' || b[3] != 'C' ||
-        b[4] != 1 || b[6] != 0 || b[7] != 0)
+    if (b.size() < p5c::kHeaderBytes + p5c::kTagBytes || b.size() > p5c::kMaxFrameBytes || b[0] != 'A' ||
+        b[1] != 'N' || b[2] != 'P' || b[3] != 'C' || b[4] != 1 || b[6] != 0 || b[7] != 0)
         return false;
     size_t payload = (static_cast<size_t>(b[28]) << 8) | b[29];
     return b.size() == p5c::kHeaderBytes + payload + p5c::kTagBytes;
 }
 
 bool validAudio(std::span<const uint8_t> b) {
-    if (b.size() < kAnpdHeaderBytes + kAnpdTagBytes || b.size() > kAnpdMaxDatagramBytes || b[0] != 'A' ||
+    if (b.size() < kAnpdHeaderBytes + kAnpdTagBytes || b.size() > kMaxStreamDatagramBytes || b[0] != 'A' ||
         b[1] != 'N' || b[2] != 'P' || b[3] != 'D' || b[4] != 2 ||
         (b[5] != kAnpdFormat && b[5] != kAnpdAudio && b[5] != kAnpdLossLedger) || b[6] != 0 || b[7] != 0)
         return false;
     size_t payload = (static_cast<size_t>(b[32]) << 8) | b[33];
-    return payload <= kAnpdMaxPlaintextBytes && b.size() == kAnpdHeaderBytes + payload + kAnpdTagBytes &&
+    return payload <= kMaxStreamPayloadBytes && b.size() == kAnpdHeaderBytes + payload + kAnpdTagBytes &&
            !(b[5] == kAnpdFormat && payload != 16);
 }
 

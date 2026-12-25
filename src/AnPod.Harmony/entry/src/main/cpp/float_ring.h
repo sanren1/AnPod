@@ -81,6 +81,20 @@ public:
         return pending <= capacityFrames_ ? pending : 0;
     }
 
+    uint32_t dropFrames(uint32_t maxFrames) noexcept {
+        if (maxFrames == 0 || capacityFrames_ == 0) return 0;
+        const uint32_t read = readCursor_.load(std::memory_order_relaxed);
+        const uint32_t write = writeCursor_.load(std::memory_order_acquire);
+        const uint32_t pending = write - read;
+        const uint32_t available = pending <= capacityFrames_ ? pending : 0;
+        const uint32_t toDrop = maxFrames < available ? maxFrames : available;
+        if (toDrop > 0) {
+            readIndex_ = advanceIndex(readIndex_, toDrop);
+            readCursor_.store(read + toDrop, std::memory_order_release);
+        }
+        return toDrop;
+    }
+
     uint32_t capacityFrames() const noexcept { return capacityFrames_; }
     uint32_t channels() const noexcept { return channels_; }
 

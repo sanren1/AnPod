@@ -54,6 +54,7 @@ struct Run {
     ByteStream* stream = nullptr;         // set while the worker or session owns an open stream
     TabletBootstrap* bootstrap = nullptr;  // set while the bootstrap runs
     StreamSession* session = nullptr;      // set while the session runs
+    OhAudioOutput* sink = nullptr;         // set while the session runs (for local resume after unplug)
     std::atomic<bool> stopRequested{false};
     bool userStop = false;
     bool sessionEnded = false;
@@ -187,10 +188,20 @@ SessionCallbacks sessionCallbacks(const std::shared_ptr<Run>& run, OhAudioOutput
 
 void runWired(std::shared_ptr<Run> run, uint16_t port, Id16 hostId, Token16 token) {
     emitState(run, "connecting");
-    std::unique_ptr<SocketStream> stream = SocketStream::connectLoopback(port);
+    std::unique_ptr<SocketStream> stream;
+    constexpr int kConnectAttempts = 5;
+    for (int attempt = 0; attempt < kConnectAttempts && !run->stopRequested; ++attempt) {
+        stream = SocketStream::connectLoopback(port);
+        if (stream) break;
+        if (attempt + 1 < kConnectAttempts) {
+            for (int waited = 0; waited < 150 && !run->stopRequested; waited += 30) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        }
+    }
     std::string error;
     if (!stream) {
-        error = "cannot reach the PC on the hdc forward";
+        if (!run->stopRequested) error = "cannot reach the PC on the hdc forward";
     } else {
         std::string code;
         BootstrapUi ui;
@@ -223,6 +234,7 @@ void runWired(std::shared_ptr<Run> run, uint16_t port, Id16 hostId, Token16 toke
             run->bootstrap = nullptr;
             userStop = run->userStop;
         }
+        run->ended.notify_all();
         if (auto* failed = std::get_if<BootstrapFailed>(&outcome)) {
             if (!userStop) error = failed->message;
         } else if (auto* proceed = std::get_if<BootstrapProceed>(&outcome)) {
@@ -233,8 +245,10 @@ void runWired(std::shared_ptr<Run> run, uint16_t port, Id16 hostId, Token16 toke
             std::unique_lock<std::mutex> lock(run->mutex);
             run->stream = nullptr;
             run->session = session.get();
+            run->sink = &sink;
             if (run->stopRequested) session->stop(run->userStop);
             run->ended.wait(lock, [&] { return run->sessionEnded; });
+            run->sink = nullptr;
             run->session = nullptr;
             error = run->userStop ? "" : run->endMessage;  // a local Disconnect is a stop, not a failure
             lock.unlock();
@@ -252,6 +266,8 @@ void runWired(std::shared_ptr<Run> run, uint16_t port, Id16 hostId, Token16 toke
 
 // Serialize the lifetime of the fixed discovery port during mode changes.
 std::mutex wirelessOwner;
+std::mutex activeDiscoveryMutex;
+WirelessDiscovery* activeDiscovery = nullptr;
 
 std::string toHex(const Id16& id);
 
@@ -276,7 +292,7 @@ std::string serveWireless(const std::shared_ptr<Run>& run, std::optional<Id16> s
         }
         int fd = accept(150);
         if (fd < 0) continue;
-        auto host = wirelessHelloHost(fd);
+        auto host = wirelessHelloHost(fd, &run->stopRequested);
         std::optional<BindingMaterial> binding;
         if (!host || (selected && *host != *selected) || run->stopRequested) {
             close(fd);
@@ -304,8 +320,10 @@ std::string serveWireless(const std::shared_ptr<Run>& run, std::optional<Id16> s
         run->interrupted = false;
         auto session = StreamSession::startWireless(fd, std::move(*binding), intent, sink, std::move(callbacks));
         run->session = session.get();
+        run->sink = &sink;
         if (run->stopRequested) session->stop(run->userStop);
         run->ended.wait(lock, [&] { return run->sessionEnded; });
+        run->sink = nullptr;
         run->session = nullptr;
         auto error = run->endMessage;
         lock.unlock();
@@ -339,15 +357,27 @@ std::string listenWireless(const std::shared_ptr<Run>& run, const std::optional<
     auto listener = WirelessListener::open();
     WirelessDiscovery discovery;
     if (!listener || !discovery.start(listener->port())) return "wireless discovery unavailable";
+    struct ActiveDiscoveryGuard {
+        explicit ActiveDiscoveryGuard(WirelessDiscovery* d) {
+            std::lock_guard lock(activeDiscoveryMutex);
+            activeDiscovery = d;
+        }
+        ~ActiveDiscoveryGuard() {
+            std::lock_guard lock(activeDiscoveryMutex);
+            activeDiscovery = nullptr;
+        }
+    } discoveryGuard(&discovery);
     std::optional<Nonce16> intent;
     if (selected) {
         secureRandom(intent.emplace());
         if (!discovery.request(*selected, *intent)) return "wireless discovery send failed";
     }
     emitState(run, selected ? "searching" : "listening");
-    return serveWireless(
+    auto result = serveWireless(
         run, selected, intent, [&](int timeoutMs) { return listener->accept(timeoutMs); },
         [&] { return discovery.running(); });
+    discovery.cancelRequest();
+    return result;
 }
 
 void runWireless(std::shared_ptr<Run> run, std::optional<Id16> selected) {
@@ -420,8 +450,15 @@ void stopRun(const std::shared_ptr<Run>& run, bool userInitiated, int waitMs = 0
     run->stopRequested = true;
     run->userStop = run->userStop || userInitiated;
     // A user stop stays one when the run is then replaced: the PC still gets USER_STOPPED with its next command.
-    if (run->session) run->session->stop(run->userStop);
-    else if (run->stream) run->stream->close();
+    if (run->session) {
+        run->session->stop(run->userStop);
+    } else if (run->bootstrap) {
+        run->bootstrap->answerPairing(false);
+        run->ended.wait_for(lock, std::chrono::milliseconds(150), [&] { return !run->bootstrap || run->finished; });
+        if (run->bootstrap && run->stream) run->stream->close();
+    } else if (run->stream) {
+        run->stream->close();
+    }
     if (waitMs > 0) run->ended.wait_for(lock, std::chrono::milliseconds(waitMs), [&] { return run->finished; });
 }
 
@@ -571,6 +608,24 @@ napi_value StopSession(napi_env env, napi_callback_info info) {
     return undefinedValue(env);
 }
 
+napi_value ResumePlayback(napi_env env, napi_callback_info) {
+    std::shared_ptr<Run> run;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        run = gRun;
+    }
+    bool resumed = false;
+    if (run) {
+        std::lock_guard<std::mutex> lock(run->mutex);
+        if (run->sink && !run->sessionEnded && !run->stopRequested) {
+            resumed = run->sink->resume();
+        }
+    }
+    napi_value out;
+    napi_get_boolean(env, resumed, &out);
+    return out;
+}
+
 napi_value ListBindings(napi_env env, napi_callback_info) {
     auto ids = BindingStore::list();
     if (!ids) {
@@ -587,6 +642,10 @@ napi_value ForgetBinding(napi_env env, napi_callback_info info) {
     std::string hex;
     Id16 id;
     bool removed = !argv.empty() && stringArg(env, argv[0], hex) && parseHex(hex, id) && BindingStore::remove(id);
+    if (removed) {
+        std::lock_guard lock(activeDiscoveryMutex);
+        if (activeDiscovery) activeDiscovery->removeBinding(id);
+    }
     napi_value out;
     napi_get_boolean(env, removed, &out);
     return out;
@@ -779,6 +838,7 @@ napi_value Init(napi_env env, napi_value exports) {
         {"startHdcSession", nullptr, StartHdcSession, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"answerPairing", nullptr, AnswerPairing, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopSession", nullptr, StopSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"resumePlayback", nullptr, ResumePlayback, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"listBindings", nullptr, ListBindings, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"forgetBinding", nullptr, ForgetBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"selfTest", nullptr, SelfTest, nullptr, nullptr, nullptr, napi_default, nullptr},

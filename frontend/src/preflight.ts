@@ -1,5 +1,5 @@
 import { invokeApp, isHarmony } from "./appRuntime";
-import type { ConnectionTarget, Device, Preflight } from "./appTypes";
+import type { ConnectionTarget, Device, Preflight, Settings } from "./appTypes";
 import { strings } from "./strings";
 
 export const adbTarget = (device: Device): ConnectionTarget => ({
@@ -9,6 +9,9 @@ export const adbTarget = (device: Device): ConnectionTarget => ({
 });
 
 export const preflight = (target: ConnectionTarget) => invokeApp<Preflight>("preflight_connection", { target });
+
+export const harmonyStandardBlocked = (device: Device | undefined, audioQuality: Settings["audioQuality"]) =>
+  isHarmony(device) && audioQuality === "standard";
 
 export const preflightMessage = ({ status, detail }: Preflight) =>
   status === "ready" ? "" : [strings.preflight[status], detail].filter(Boolean).join(" ");

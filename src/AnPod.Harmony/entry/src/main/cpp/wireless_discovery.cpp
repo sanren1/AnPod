@@ -147,7 +147,8 @@ bool WirelessDiscovery::start(uint16_t controlPort) {
     }
     int enabled = 1;
     auto address = endpoint(INADDR_ANY, kPort);
-    if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled)) < 0 ||
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) < 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &enabled, sizeof(enabled)) < 0 ||
         setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enabled, sizeof(enabled)) < 0 ||
         bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
         ANPOD_WIRELESS_LOG("discovery bind failed", errno);
@@ -156,38 +157,87 @@ bool WirelessDiscovery::start(uint16_t controlPort) {
     }
     socket_ = fd;
     port_ = controlPort;
-    bindings_ = std::move(bindings);
+    size_t bindingCount = bindings.size();
+    {
+        std::lock_guard lock(bindingsMutex_);
+        bindings_ = std::move(bindings);
+    }
     running_ = true;
     worker_ = std::thread(&WirelessDiscovery::serve, this);
-    ANPOD_WIRELESS_LOG("discovery started, bindings", bindings_.size());
+    ANPOD_WIRELESS_LOG("discovery started, bindings", bindingCount);
     return true;
 }
 
+void WirelessDiscovery::sendIntentProbeLocked() {
+    std::array<uint8_t, 24> probe{'A', 'N', 'P', 'D', 2, 3};
+    std::copy(intent_.begin(), intent_.end(), probe.begin() + 8);
+    for (auto lan : networks()) {
+        if (sendPacket(socket_, probe, endpoint(lan.address | ~lan.mask, kPort))) {
+            if (std::find(searchAddresses_.begin(), searchAddresses_.end(), lan.address) == searchAddresses_.end()) {
+                searchAddresses_.push_back(lan.address);
+            }
+        } else {
+            ANPOD_WIRELESS_LOG("intent probe send failed", errno);
+        }
+    }
+}
+
 bool WirelessDiscovery::request(const Id16& selectedHost, const Nonce16& intent) {
-    if (!running_ || intent == Nonce16{} || std::none_of(bindings_.begin(), bindings_.end(),
-        [&](const auto& binding) { return binding.hostId() == selectedHost; })) return false;
-    std::array<uint8_t, 24> probe{'A','N','P','D',2,3};
-    std::copy(intent.begin(), intent.end(), probe.begin() + 8);
+    if (!running_ || intent == Nonce16{}) return false;
+    {
+        std::lock_guard lock(bindingsMutex_);
+        if (std::none_of(bindings_.begin(), bindings_.end(),
+                         [&](const auto& binding) { return binding.hostId() == selectedHost; })) {
+            return false;
+        }
+    }
     std::lock_guard lock(intentMutex_);
     expires_ = {};
+    nextProbeRetry_ = {};
     offered_.clear();
     searchAddresses_.clear();
-    for (auto lan : networks()) {
-        if (sendPacket(socket_, probe, endpoint(lan.address | ~lan.mask, kPort))) searchAddresses_.push_back(lan.address);
-        else ANPOD_WIRELESS_LOG("intent probe send failed", errno);
-    }
+    intent_ = intent;
+    sendIntentProbeLocked();
     ANPOD_WIRELESS_LOG("intent probe sent, networks", searchAddresses_.size());
     if (!searchAddresses_.empty()) {
-        intent_ = intent;
-        expires_ = Clock::now() + std::chrono::seconds(10);
+        auto now = Clock::now();
+        expires_ = now + std::chrono::seconds(10);
+        nextProbeRetry_ = now + std::chrono::milliseconds(1200);
+    } else {
+        intent_ = {};
     }
     return !searchAddresses_.empty();
+}
+
+void WirelessDiscovery::cancelRequest() {
+    std::lock_guard lock(intentMutex_);
+    expires_ = {};
+    nextProbeRetry_ = {};
+    intent_ = {};
+    offered_.clear();
+    searchAddresses_.clear();
+}
+
+void WirelessDiscovery::removeBinding(const Id16& hostId) {
+    std::lock_guard lock(bindingsMutex_);
+    bindings_.erase(std::remove_if(bindings_.begin(), bindings_.end(),
+                                   [&](const BindingMaterial& b) { return b.hostId() == hostId; }),
+                    bindings_.end());
 }
 
 void WirelessDiscovery::serve() {
     pollfd input{socket_, POLLIN, 0};
     auto nextAuth = Clock::time_point{};
     while (running_) {
+        {
+            std::lock_guard lock(intentMutex_);
+            auto now = Clock::now();
+            if (expires_ != Clock::time_point{} && offered_.empty() && now < expires_ &&
+                nextProbeRetry_ != Clock::time_point{} && now >= nextProbeRetry_) {
+                sendIntentProbeLocked();
+                nextProbeRetry_ = now + std::chrono::milliseconds(1200);
+            }
+        }
         int ready = poll(&input, 1, 100);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || (input.revents & (POLLNVAL | POLLERR | POLLHUP))) {
@@ -223,6 +273,7 @@ void WirelessDiscovery::serve() {
             continue;
         }
         if (size == 50 && Clock::now() >= nextAuth) {
+            std::lock_guard lock(bindingsMutex_);
             for (const auto& binding : bindings_) {
                 auto response = authenticatedCandidate(binding, packet, port_);
                 if (!response) continue;
@@ -250,8 +301,17 @@ void WirelessDiscovery::stop() {
     if (worker_.joinable()) worker_.join();
     if (socket_ >= 0) close(socket_);
     socket_ = -1;
-    bindings_.clear();
-    expires_ = {};
-    offered_.clear();
+    {
+        std::lock_guard lock(bindingsMutex_);
+        bindings_.clear();
+    }
+    {
+        std::lock_guard lock(intentMutex_);
+        expires_ = {};
+        nextProbeRetry_ = {};
+        intent_ = {};
+        offered_.clear();
+        searchAddresses_.clear();
+    }
 }
 }  // namespace anpod

@@ -835,10 +835,7 @@ pub(crate) fn normalize_settings(mut settings: AppSettings) -> AppSettings {
         _ => "Usb".into(),
     };
     settings.wired_mode = normalize_wired_mode(&settings.wired_mode).into();
-    settings.playback_mode = match settings.playback_mode.to_ascii_lowercase().as_str() {
-        "lowlatency" | "low_latency" => "LowLatency".into(),
-        _ => "Balanced".into(),
-    };
+    settings.playback_mode = "LowLatency".into();
     settings.appearance_theme = match settings.appearance_theme.to_ascii_lowercase().as_str() {
         "light" => "Light".into(),
         "dark" => "Dark".into(),
@@ -894,12 +891,8 @@ pub(crate) fn session_connection_transport(transport: &str) -> Option<&'static s
         _ => None,
     }
 }
-pub(crate) fn normalize_playback(value: &str) -> &'static str {
-    if value.eq_ignore_ascii_case("lowLatency") {
-        "LowLatency"
-    } else {
-        "Balanced"
-    }
+pub(crate) fn normalize_playback(_value: &str) -> &'static str {
+    "LowLatency"
 }
 pub(crate) fn normalize_theme(value: &str) -> &'static str {
     match value.to_ascii_lowercase().as_str() {

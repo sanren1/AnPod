@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Activity, AudioLines, ChevronDown, CircleHelp, LoaderCircle, Settings2, Smartphone, Usb, Wifi, X } from "lucide-react";
 import { strings } from "./strings";
 import type { Device, Snapshot, OperationResult, Panel, ConfirmRequest } from "./appTypes";
-import { isDesktop, invokeApp, formatNegotiatedAudio, byTransport, hasActiveSession, canSetAudioQuality, bindingLabel, rememberBindingModels, harmonyBindingReferences, actualConnectionLabel, readableStatus, needsReceiverUpdate, windowsRateMismatchHz, harmonyMessage, errorDetail, CAP_AOA_SESSION_RESTART, isHarmony, wiredModeChoice, effectiveWiredMode, pickerOpensUsbDirect } from "./appRuntime";
+import { isDesktop, invokeApp, formatNegotiatedAudio, byTransport, hasActiveSession, canSetAudioQuality, bindingLabel, rememberBindingModels, harmonyBindingReferences, actualConnectionLabel, readableStatus, needsReceiverUpdate, windowsRateMismatchHz, harmonyMessage, errorDetail, isHarmony, wiredModeChoice, effectiveWiredMode, pickerOpensUsbDirect } from "./appRuntime";
 import { DeviceDialog } from "./components/DeviceDialog";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { HarmonyPairingDialog } from "./components/HarmonyPairingDialog";
@@ -13,7 +13,7 @@ import { useNotice } from "./hooks/useNotice";
 import type { Preflight } from "./appTypes";
 import { usePcUpdate } from "./hooks/usePcUpdate";
 import { useReceiverVersions } from "./hooks/useReceiverVersions";
-import { adbTarget, preflight, preflightMessage } from "./preflight";
+import { adbTarget, harmonyStandardBlocked, preflight, preflightMessage } from "./preflight";
 import { useMainAction } from "./hooks/useMainAction";
 import { useNetworkWizard } from "./hooks/useNetworkWizard";
 import { useReceiverInstall } from "./hooks/useReceiverInstall";
@@ -148,7 +148,6 @@ function App() {
   const devices = useMemo(() => snapshot ? byTransport(snapshot) : [], [snapshot]);
   const selected = devices.find(device => device.serial === localSelected) ?? (devices.length === 1 ? devices[0] : undefined);
   const active = hasActiveSession(snapshot);
-  const aoaSession = active && snapshot?.sessionTransport === "aoa";
   const lanSession = active && snapshot?.sessionConnectionTransport === "wireless";
   const targetBinding = snapshot?.sessionReceiverBinding ?? snapshot?.wirelessConnectionOffers.automaticBinding
     ?? (!selected?.connectable && references.length === 1 ? references[0] : null);
@@ -169,11 +168,10 @@ function App() {
   const receiverUpdateNeeded = snapshot?.state === "error" && needsReceiverUpdate(`${snapshot.message} ${snapshot.statusDetail}`)
     || snapshot?.state === "managementOnly" && snapshot.sessionCapabilities?.audioCompatible === false;
   const controlsDisabled = working || cancelPending || snapshot?.busy === true || cleanupPending || receiverOperationBusy || pcUpdate.phase === "installing";
-  const aoaPlaybackRestartUnavailable = aoaSession && !controlsDisabled && snapshot.sessionCapabilities !== null
-    && (snapshot.sessionCapabilities.capabilityBits & CAP_AOA_SESSION_RESTART) === 0;
   const activeDevice = snapshot?.sessionTransport === "aoa" ? undefined
     : snapshot?.devices.find(device => device.serial === snapshot.sessionSerial);
   const cardDevice = active ? activeDevice : cleanupPending ? undefined : selected;
+  const harmonyAudioTarget = isHarmony(cardDevice) || (snapshot?.connectionTransport === "wireless" && harmonyTarget);
   const wiredChoice = wiredModeChoice(snapshot?.settings.wiredMode ?? "adb", cardDevice);
   const wiredMode = effectiveWiredMode(snapshot?.settings.wiredMode ?? "adb", cardDevice);
   const usbDirectPicker = !!snapshot && pickerOpensUsbDirect(snapshot, wiredMode);
@@ -234,7 +232,7 @@ function App() {
       aoaConfigurationClosing.current = false;
     }
   };
-  const { beginStart, finishStart, cancelPendingConnection, cancellableConnectionStart, connectOnly, openDirect, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput } = useMainAction({ active, apply, cancelNetworkStart, cancelOperationLockRef, cleanupPending, dismissNotice, mainListenerGenerationRef, mainListenerPending, networkStartPending, notify, offerListenerChoice, openAoaDialog, openNetworkDialog, pairedPhoneCount, chooseFirst: devices.length > 1 && !selected, checks, panelRef, preferredWirelessBinding, refreshBindings, setReceiverManagerSerial, receiverOperationBusy, selected, setBackgroundStartMode, setCancelPending, setMainListenerPending, setPanel, setWorking, snapshot, startBackgroundConnection, startMainScreenWaiting, stopOfferListener, wiredMode, wirelessUdpMode, working });
+  const { beginStart, finishStart, cancelPendingConnection, cancellableConnectionStart, connectOnly, openDirect, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput, setupStageLabel } = useMainAction({ active, apply, cancelNetworkStart, cancelOperationLockRef, cleanupPending, dismissNotice, mainListenerGenerationRef, mainListenerPending, networkStartPending, notify, offerListenerChoice, openAoaDialog, openNetworkDialog, pairedPhoneCount, chooseFirst: devices.length > 1 && !selected, checks, panelRef, preferredWirelessBinding, refreshBindings, setReceiverManagerSerial, receiverOperationBusy, selected, setBackgroundStartMode, setCancelPending, setMainListenerPending, setPanel, setWorking, snapshot, startBackgroundConnection, startMainScreenWaiting, stopOfferListener, wiredMode, wirelessUdpMode, working });
   const startAoa = async (targetId: string, bindingReference: string) => {
     const configurationId = aoaConfigurationActive.current;
     if (!snapshot || active || configurationId === null) return;
@@ -269,49 +267,17 @@ function App() {
     finally { setWorking(false); }
   };
 
-  const setOption = async (kind: "transport" | "playback", value: string) => {
+  const setOption = async (kind: "transport", value: string) => {
     if (!snapshot) return;
     if (working || snapshot.busy || cleanupPending || receiverOperationBusy) return;
-    if (kind === "transport") {
-      mainListenerGenerationRef.current++;
-      if (mainListenerPending || snapshot.wirelessConnectionOffers.active) {
-        setMainListenerPending(false);
-        void stopOfferListener();
-      } else offerListenerGeneration.current++;
-    }
-    if (kind === "playback" && active && !snapshot.canChangePlaybackMode) return;
-    const current = kind === "transport" ? snapshot.connectionTransport
-      : snapshot.settings.playbackMode === "LowLatency" ? "lowLatency" : "balanced";
-    if (value === current) return;
-    if (active && kind === "playback" && (lanSession || snapshot.canChangePlaybackMode)) {
-      setWorking(true);
-      try {
-        apply(await invokeApp<Snapshot>("apply_audio_settings", {
-          audioQuality: snapshot.settings.audioQuality,
-          playbackMode: value === "lowLatency" ? "LowLatency" : "Balanced",
-          bindingReference: audioTarget,
-        }));
-      }
-      catch (error) {
-        let message = String(error);
-        try { apply(await invokeApp<Snapshot>("get_snapshot")); }
-        catch (refreshError) { message += strings.app.refreshFailureSuffix(String(refreshError)); }
-        notify(message);
-      }
-      finally { setWorking(false); }
-      return;
-    }
+    mainListenerGenerationRef.current++;
+    if (mainListenerPending || snapshot.wirelessConnectionOffers.active) {
+      setMainListenerPending(false);
+      void stopOfferListener();
+    } else offerListenerGeneration.current++;
+    if (value === snapshot.connectionTransport) return;
     if (active) {
       setConfirm({ kind, value });
-      return;
-    }
-    if (kind === "playback") {
-      setWorking(true);
-      void invokeApp<Snapshot>("apply_audio_settings", {
-        audioQuality: snapshot.settings.audioQuality,
-        playbackMode: value === "lowLatency" ? "LowLatency" : "Balanced",
-        bindingReference: audioTarget,
-      }).then(apply).catch(error => notify(String(error))).finally(() => setWorking(false));
       return;
     }
     setWorking(true);
@@ -319,10 +285,8 @@ function App() {
       let next = await invokeApp<Snapshot>("update_setting", { key: kind, value });
       apply(next);
       let refreshFailure = "";
-      if (kind === "transport") {
-        try { next = await invokeApp<Snapshot>("refresh_devices"); apply(next); }
-        catch (error) { refreshFailure = String(error); }
-      }
+      try { next = await invokeApp<Snapshot>("refresh_devices"); apply(next); }
+      catch (error) { refreshFailure = String(error); }
       if (refreshFailure) announce(strings.app.settingsSavedRefreshFailed, refreshFailure); else dismissNotice();
     } catch (error) { notify(String(error)); }
     finally { setWorking(false); }
@@ -340,7 +304,7 @@ function App() {
     if (!snapshot || snapshot.settings[key] === value) return;
     if (key === "audioQuality") {
       try {
-        apply(await invokeApp<Snapshot>("apply_audio_settings", { audioQuality: value, playbackMode: snapshot.settings.playbackMode, bindingReference: audioTarget }));
+        apply(await invokeApp<Snapshot>("apply_audio_settings", { audioQuality: value, playbackMode: "LowLatency", bindingReference: audioTarget }));
       } catch (error) {
         try { apply(await invokeApp<Snapshot>("get_snapshot")); }
         catch (refreshError) { notify(`${String(error)}${strings.app.refreshFailureSuffix(String(refreshError))}`); throw error; }
@@ -401,15 +365,12 @@ function App() {
       } else if (confirm.kind === "device") {
         const device = devices.find(item => item.serial === confirm.value);
         if (!device || !snapshot) return;
+        if (harmonyStandardBlocked(device, snapshot.settings.audioQuality)) return notify(strings.app.harmonyStandardUnsupported);
         const check = await preflight(adbTarget(device));
         if (check.status !== "ready") return notify(preflightMessage(check));
         const result = await invokeApp<OperationResult>("switch_device", { serial: confirm.value });
         apply(result.snapshot);
         if (!result.success) notify(result.message);
-      } else if (confirm.kind === "playback") {
-        if (!snapshot) throw new Error(strings.app.desktopOnly);
-        const playbackMode = confirm.value === "lowLatency" ? "LowLatency" : "Balanced";
-        apply(await invokeApp<Snapshot>("apply_audio_settings", { audioQuality: snapshot.settings.audioQuality, playbackMode, bindingReference: audioTarget }));
       } else {
         const next = await invokeApp<Snapshot>("reconfigure_session", { kind: confirm.kind, value: confirm.value });
         apply(next);
@@ -426,7 +387,7 @@ function App() {
       }
       else {
         let message = String(error);
-        if (confirm.kind === "transport" || confirm.kind === "playback" || confirm.kind === "wiredMode" || confirm.kind === "aoa") {
+        if (confirm.kind === "transport" || confirm.kind === "wiredMode" || confirm.kind === "aoa") {
           try { apply(await invokeApp<Snapshot>("get_snapshot")); }
           catch (refreshError) { message += strings.app.refreshFailureSuffix(String(refreshError)); }
         }
@@ -507,7 +468,8 @@ function App() {
 
   const empty = devices.length === 0;
   const cancellingConnection = cancellableConnectionStart.current || snapshot.state === "connecting" || snapshot.state === "reconnecting";
-  const statusTitle = networkStartPending && !cleanupPending ? strings.app.connecting
+  const statusTitle = setupStageLabel ? setupStageLabel
+    : networkStartPending && !cleanupPending ? strings.app.connecting
     : needsFirstSetup && snapshot.state === "ready" ? strings.app.setupNeeded
     : readableStatus(snapshot, cleanupPending);
   const statusDetail = snapshot.state === "streaming"
@@ -573,6 +535,8 @@ function App() {
           title={`${strings.app.reconnectLast} · ${last.displayName} · ${lastRoute}`}>
           {strings.app.reconnectLast}<span>{last.displayName}</span>· {lastRoute}
         </button>}
+      </section>
+
       <section className="connection-section" aria-label={strings.app.connectionMode}>
         <div className="section-title"><h2>{strings.app.connectionMode}</h2></div>
         <FluidSegmentedControl
@@ -597,22 +561,6 @@ function App() {
         </div>}
       </section>
 
-      </section>
-
-      <section className="mode-section home-choice-section" aria-labelledby="home-playback-mode-title">
-          <h2 id="home-playback-mode-title">{strings.app.playbackMode}</h2>
-          <FluidSegmentedControl
-            className="mode-switch"
-            label={strings.app.playbackMode}
-            value={snapshot.settings.playbackMode}
-            options={[
-              { value: "Balanced", label: strings.app.balanced, disabled: controlsDisabled || (active ? !snapshot.canChangePlaybackMode : !snapshot.canChangeModes) },
-              { value: "LowLatency", label: strings.app.lowLatency, disabled: controlsDisabled || (active ? !snapshot.canChangePlaybackMode : !snapshot.canChangeModes) },
-            ]}
-            onValueChange={value => void setOption("playback", value === "Balanced" ? "balanced" : "lowLatency")}
-          />
-          {aoaPlaybackRestartUnavailable && <p className="dialog-footnote">{strings.app.aoaPlaybackModeUpdate}</p>}
-      </section>
       <section className="mode-section home-choice-section home-quality-section" aria-labelledby="home-audio-quality-title">
         <h2 id="home-audio-quality-title">{strings.app.audioQualityTitle}</h2>
         <FluidSegmentedControl
@@ -622,7 +570,7 @@ function App() {
           options={(["standard", "hifi", "hires"] as const).map(quality => ({
             value: quality,
             label: strings.app.audioQualityShortLabels[quality],
-            disabled: controlsDisabled || (snapshot.connectionTransport === "wireless" && harmonyTarget && quality === "standard") || !canSetAudioQuality(snapshot),
+            disabled: controlsDisabled || (harmonyAudioTarget && quality === "standard") || !canSetAudioQuality(snapshot),
           }))}
           onValueChange={quality => {
             if (quality === snapshot.settings.audioQuality) return;
@@ -630,6 +578,8 @@ function App() {
             void saveSetting("audioQuality", quality).catch(() => {}).finally(() => setWorking(false));
           }}
         />
+        {harmonyAudioTarget && snapshot.settings.audioQuality === "standard" && <p className="connection-hint">{strings.app.harmonyStandardUnsupported}</p>}
+        {snapshot.settings.audioQuality === "hires" && snapshot.windowsMixFormat?.sampleRate != null && snapshot.windowsMixFormat.sampleRate !== 96000 && <p className="connection-hint">{strings.app.hiresMixFormatHint(snapshot.windowsMixFormat.sampleRate)}</p>}
         {!controlsDisabled && !canSetAudioQuality(snapshot) && <p className="connection-hint">{strings.app.changeAfterDisconnect}</p>}
       </section>
     </main>
@@ -644,7 +594,7 @@ function App() {
       {audioFormat && <button className="text-button playback-format" type="button" title={audioFormat} aria-label={`${strings.app.actualTransportFormat} · ${audioFormat}`} onClick={() => setPanel("audio")}>
         <span>{audioFormat}</span><ChevronDown size={14} aria-hidden="true" />
       </button>}
-      <button className="primary-button main-action" type="button" disabled={mainActionDisabled} onClick={runMainAction}>
+      <button className={`primary-button main-action${mainActionCanStop || cancellingConnection ? " is-stop" : ""}`} type="button" disabled={mainActionDisabled} onClick={runMainAction}>
         {mainActionBusy && <LoaderCircle className="spin" size={16} aria-hidden="true" />}
         {mainActionLabel}
       </button>
@@ -662,7 +612,7 @@ function App() {
     {panel === "device" && <DeviceDialog harmonyBindings={snapshot.connectionTransport === "wireless" ? harmonyBindingReferences(bindingProfiles ?? {}) : []} onHarmony={ref => openNetworkDialog(true, { localAddress: "", bindingReference: ref }, true)} devices={deviceChoices} selected={localSelected} activeSerial={snapshot.sessionTransport === "aoa" ? null : snapshot.sessionSerial} activeBinding={lanSession ? snapshot.sessionReceiverBinding : null} busy={working || snapshot.busy} onSelect={chooseDevice} onRefresh={refresh} onConnectOnly={() => void connectOnly()} onClose={() => setPanel(null)} />}
     <Suspense fallback={<div className="dialog-loading" role="status" aria-live="polite"><span className="dialog-loading-pill"><LoaderCircle className="spin" size={16} aria-hidden="true" /><span>{strings.app.loading}</span></span></div>}>
     {(panel === "settings" || panel === "audio") && <SettingsDialog initialTab={panel === "audio" ? "audio" : "general"} snapshot={snapshot} busy={controlsDisabled} updateState={pcUpdate} onCheckUpdate={() => void checkPcUpdate()} onDownloadUpdate={() => void downloadPcUpdate()} onInstallUpdate={() => void installPcUpdate(controlsDisabled || active)} onOpenUpdateDownload={() => void openPcUpdateDownload()} onOpenUpdateRelease={() => void openPcUpdateRelease()} onLoadUpdateStatus={() => void loadPcUpdateStatus()} onOpenReceiverManager={() => { setNetworkDialogError(""); setReceiverOperationResult(null); setPanel("receiver"); }} onSave={saveSetting} onClose={() => setPanel(null)} />}
-    {(panel === "network" || panel === "receiver" || panel === "setup") && <NetworkReceiverDialog key={`${panel}:${backgroundStartMode}`} snapshot={snapshot} backgroundStartMode={backgroundStartMode && panel === "network"} backgroundChoicePrefill={backgroundChoicePrefill} networkRecoveryMode={networkRecoveryMode} onConnect={startBackgroundConnection} preferredBindingReference={lastOfferListenerChoice.current?.bindingReference ?? snapshot.wirelessConnectionOffers.automaticBinding ?? ""} setupWizard={panel === "setup"} receiverManagerOnly={panel === "receiver"} initialReceiverSerial={receiverManagerSerial} requiredChoices={networkChoiceNeedsConfirmation} usbDevices={snapshot.devices.filter(device => device.transport === "usb" && device.connectable && !isHarmony(device))} usbSeenDevices={snapshot.devices.filter(device => device.transport === "usb" && !isHarmony(device))} disabled={working || cancelPending || snapshot.busy} receiverOperationBusy={receiverOperationBusy} receiverOperationResult={receiverOperationResult} receiverOperationProgress={receiverOperationProgress} audioSessionActive={active} bindingProfiles={bindingProfiles ?? {}} offers={snapshot.wirelessConnectionOffers} error={networkDialogError} onError={setNetworkDialogError} onStart={startNetwork} onSetOfferListener={setOfferListener} onAcceptOffer={acceptOffer} onReceiverSerialChange={serial => { if (serial !== receiverManagerSerial) setReceiverOperationResult(null); setReceiverManagerSerial(serial); }} onRefreshDevices={refresh} onReceiverOperation={requestReceiverUsbOperation} onAddDevice={() => { setBackgroundStartMode(false); setPanel("setup"); }} onRestoreOfferListener={() => void stopOfferListener()} onOpenReceiverManager={() => { setBackgroundStartMode(false); setNetworkDialogError(""); setReceiverOperationResult(null); setPanel("receiver"); }} onClose={() => { if (networkStartPendingRef.current) void cancelNetworkStart(); if (panel === "network") retainOfferListenerOnClose.current = true; setBackgroundStartMode(false); if (!receiverOperationBusy) { setReceiverOperationResult(null); setReceiverOperationProgress(null); } setPanel(null); }} />}
+    {(panel === "network" || panel === "receiver" || panel === "setup") && <NetworkReceiverDialog key={`${panel}:${backgroundStartMode}`} snapshot={snapshot} backgroundStartMode={backgroundStartMode && panel === "network"} backgroundChoicePrefill={backgroundChoicePrefill} networkRecoveryMode={networkRecoveryMode} onConnect={startBackgroundConnection} preferredBindingReference={lastOfferListenerChoice.current?.bindingReference ?? snapshot.wirelessConnectionOffers.automaticBinding ?? ""} setupWizard={panel === "setup"} receiverManagerOnly={panel === "receiver"} initialReceiverSerial={receiverManagerSerial} requiredChoices={networkChoiceNeedsConfirmation} usbDevices={snapshot.devices.filter(device => device.transport === "usb" && device.connectable && !isHarmony(device))} usbSeenDevices={snapshot.devices.filter(device => device.transport === "usb" && !isHarmony(device))} disabled={working || cancelPending || snapshot.busy} receiverOperationBusy={receiverOperationBusy} receiverOperationResult={receiverOperationResult} receiverOperationProgress={receiverOperationProgress} audioSessionActive={active} bindingProfiles={bindingProfiles ?? {}} offers={snapshot.wirelessConnectionOffers} error={networkDialogError} onError={setNetworkDialogError} onStart={startNetwork} onSetOfferListener={setOfferListener} onAcceptOffer={acceptOffer} onReceiverSerialChange={serial => { if (serial !== receiverManagerSerial) setReceiverOperationResult(null); setReceiverManagerSerial(serial); }} onRefreshDevices={refresh} onReceiverOperation={requestReceiverUsbOperation} onAddDevice={() => { setBackgroundStartMode(false); setPanel("setup"); }} onPaired={bindingRef => { refreshBindings(); if (snapshot.connectionTransport === "wireless") openNetworkDialog(false, { localAddress: "", bindingReference: bindingRef }, false); else setPanel(null); }} onRestoreOfferListener={() => void stopOfferListener()} onOpenReceiverManager={() => { setBackgroundStartMode(false); setNetworkDialogError(""); setReceiverOperationResult(null); setPanel("receiver"); }} onClose={() => { if (networkStartPendingRef.current) void cancelNetworkStart(); if (panel === "network") retainOfferListenerOnClose.current = true; setBackgroundStartMode(false); if (!receiverOperationBusy) { setReceiverOperationResult(null); setReceiverOperationProgress(null); } setPanel(null); }} />}
     {panel === "help" && <HelpDialog transport={snapshot.connectionTransport} onClose={() => setPanel(null)} returnFocusTarget={() => helpButtonRef.current} />}
     {panel === "diagnostics" && <DiagnosticsDialog snapshot={snapshot} onRecheck={recheckPlayback} onClose={() => setPanel(null)} returnFocusTarget={() => diagnosticsButtonRef.current} />}
     {panel === "aoa" && <AoaDialog disabled={false} lastUsbDirectTargetId={snapshot.settings.lastUsbDirectTargetId} lastUsbDirectBindingReference={snapshot.settings.lastUsbDirectBindingReference} onStart={startAoa} onCancelStart={cancelAoaStart} onClose={() => void closeAoaDialog()} />}
@@ -673,9 +623,10 @@ function App() {
       // Every interrupting switch uses one confirmation: a single consequence line and one primary
       // action, instead of a separate dialog per kind.
       const installing = confirm.kind === "receiverUsb";
+      const disconnectOnly = confirm.kind === "wiredMode" || confirm.kind === "aoa";
       return <ConfirmDialog
         title={installing ? strings.app.confirmInstallTitle : strings.app.confirmInterruptTitle}
-        body={installing ? strings.app.confirmInstallBody : strings.app.confirmInterruptBody}
+        body={installing ? strings.app.confirmInstallBody : disconnectOnly ? strings.app.confirmDisconnectOnlyBody : strings.app.confirmInterruptBody}
         confirmLabel={confirm.kind === "network" && networkStartPending ? strings.app.connectCancel : strings.app.confirmInterruptAction}
         busy={working && !networkStartPending} onCancel={() => { if (networkStartPending) void cancelNetworkStart(); if (confirm.kind === "receiverUsb") { setPanel(pendingReceiverOperation?.returnPanel ?? "receiver"); receiverOperationLock.current = false; receiverConfirmationStarted.current = false; } setConfirm(null); setPendingNetworkStart(null); setPendingReceiverOperation(null); }} onConfirm={() => networkStartPending ? void cancelNetworkStart() : void applyConfirmed()} />;
     })()}

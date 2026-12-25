@@ -1112,3 +1112,122 @@ fn expired_pending_profile3_frames_are_counted_after_fake_write_stall() {
     owner.stop().unwrap();
     peer.join().unwrap();
 }
+
+#[test]
+fn delayed_progress_ack_does_not_block_audio_streaming() {
+    let format = AudioFormatV2::for_profile(1, 0).unwrap();
+    let material = test_binding_material();
+    let server_material = material.duplicate_for_session();
+    let (to_server_tx, to_server_rx) = mpsc::channel();
+    let (to_host_tx, to_host_rx) = mpsc::channel();
+    let (audio_seen_tx, audio_seen_rx) = mpsc::sync_channel(1);
+    let (release_ack_tx, release_ack_rx) = mpsc::sync_channel(1);
+
+    let peer = std::thread::spawn(move || {
+        let hello = read_record(&to_server_rx, RecordType::Handshake);
+        let (await_finish, challenge) =
+            ReceiverHandshakeV2::accept_hello(server_material.derive_aoa_transport(), &hello.body)
+                .unwrap();
+        let session_id = u64::from_be_bytes(hello.body[72..80].try_into().unwrap());
+        send_record(&to_host_tx, RecordType::Handshake, challenge);
+        let finish = read_record(&to_server_rx, RecordType::Handshake);
+        let (ready, authenticated) = await_finish.accept_finish(&finish.body).unwrap();
+        send_record(&to_host_tx, RecordType::Handshake, ready);
+        let keys = authenticated.into_keys();
+
+        let caps = read_record(&to_server_rx, RecordType::Control);
+        send_capabilities_with_bits(
+            &to_host_tx,
+            &keys,
+            session_id,
+            &caps,
+            CAP_AUTHENTICATED_STATUS | CAP_AUDIO_V2 | CAP_PLAYBACK_PROGRESS | CAP_PROGRESS_EXT,
+        );
+        for (sequence, command, state) in [
+            (1, BIND, ReceiverState::TransportConnected),
+            (2, SELECT_MODE, ReceiverState::TransportConnected),
+            (3, START, ReceiverState::ReceiverRunning),
+        ] {
+            let request = read_record(&to_server_rx, RecordType::Control);
+            assert_eq!(request.body[5], command);
+            send_ack(&to_host_tx, &keys, session_id, sequence, &request, state, 0);
+        }
+
+        let mut decoder = PacketDecoder::new_v2(
+            &keys.host_to_receiver_audio,
+            session_id,
+            HOST_TO_RECEIVER,
+            format,
+        )
+        .unwrap();
+        let format_record = read_record(&to_server_rx, RecordType::Audio);
+        let format_packet = decoder.open(&format_record.body).unwrap();
+        assert_eq!(format_packet.header.packet_type, PacketType::Format);
+        decoder.commit(0);
+
+        let progress_req = read_record(&to_server_rx, RecordType::Control);
+        assert_eq!(progress_req.body[5], PLAYBACK_PROGRESS_QUERY);
+
+        // Deliberately withhold the progress ACK until an audio packet arrives.
+        let audio_record = read_record(&to_server_rx, RecordType::Audio);
+        let audio_packet = decoder.open(&audio_record.body).unwrap();
+        assert_eq!(audio_packet.header.packet_type, PacketType::Audio);
+        assert_eq!(audio_packet.header.sample_frame_index, 17);
+        decoder.commit(audio_packet.header.sequence);
+        let _ = audio_seen_tx.send(());
+
+        release_ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        send_progress_extension_ack(&to_host_tx, &keys, session_id, 4, &progress_req, format);
+
+        let stop = read_record(&to_server_rx, RecordType::Control);
+        assert_eq!(stop.body[5], STOP);
+        send_ack(
+            &to_host_tx,
+            &keys,
+            session_id,
+            5,
+            &stop,
+            ReceiverState::Stopped,
+            0,
+        );
+    });
+
+    let queue = SessionAudioQueue::Pcm16(Arc::new(PcmQueue::for_session(
+        PcmFormat {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        false,
+    )));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let owner = AoaOwner::connect_io(
+        FakeReader {
+            rx: to_host_rx,
+            cancelled: cancelled.clone(),
+        },
+        FakeWriter { tx: to_server_tx },
+        FakeCancel(cancelled),
+        material,
+        format,
+        queue.clone(),
+    )
+    .unwrap();
+
+    let samples = [1234i16, -1234];
+    if let SessionAudioQueue::Pcm16(q) = &queue {
+        retry_until_accepted(|| q.push_raw(samples.as_ptr(), 1, 48_000, 2, 17));
+    }
+    // Must receive audio even though PLAYBACK_PROGRESS_QUERY ACK has NOT been sent yet.
+    audio_seen_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("in-flight progress ACK blocked audio transmission");
+
+    release_ack_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while owner.snapshot().playback_progress.is_none() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(owner.snapshot().playback_progress.is_some());
+    owner.stop().unwrap();
+    peer.join().unwrap();
+}

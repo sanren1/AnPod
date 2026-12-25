@@ -5,10 +5,17 @@ import { AodDisplay, AodWave } from '../components/AodDisplay';
 import { displaySync } from '@kit.ArkGraphics2D';
 import { BAR_SURFACE, CARD_SURFACE } from '../model/Material';
 import { floatingSheet, isWideWindow, SHEET_BACKGROUND } from '../model/SheetLayout';
-import anpod from 'libanpod_core.so';
+import anpod, { AodSnapshot } from 'libanpod_core.so';
 import { KEY_CODE, KEY_ERROR, KEY_FORMAT, KEY_HOST, KEY_LOCAL_CONFIRMED, KEY_PC_CONFIRMED, KEY_STATE, ReceiverSession } from '../model/ReceiverSession';
 
 const CARD_RADIUS = 24;
+
+function formatPairingCode(code: string): string {
+  if (code.length === 6) {
+    return `${code.slice(0, 3)} ${code.slice(3)}`;
+  }
+  return code;
+}
 
 @CustomDialog
 struct PairingDialog {
@@ -19,29 +26,67 @@ struct PairingDialog {
 
   build() {
     Column({ space: 16 }) {
-      Text($r('app.string.pairing_title'))
-        .fontSize(18)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('sys.color.ohos_id_color_text_primary'))
-      Text(this.code)
-        .fontSize(44)
-        .fontWeight(FontWeight.Bold)
-        .letterSpacing(8)
-        .fontFamily('monospace')
-        .fontColor($r('sys.color.ohos_id_color_text_primary'))
-      Text($r('app.string.pairing_wait_pc'))
-        .fontSize(14)
-        .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-        .visibility(this.localConfirmed && !this.pcConfirmed ? Visibility.Visible : Visibility.Hidden)
+      Column({ space: 6 }) {
+        Stack() {
+          Circle().width(44).height(44).fill($r('app.color.metric_chip_bg'))
+          SymbolGlyph($r('sys.symbol.link'))
+            .fontSize(22)
+            .fontColor([$r('app.color.status_connecting')])
+        }
+        Text($r('app.string.pairing_title'))
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('sys.color.ohos_id_color_text_primary'))
+        Text($r('app.string.pairing_subtitle'))
+          .fontSize(13)
+          .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+          .textAlign(TextAlign.Center)
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Center)
+
+      Column() {
+        Text(formatPairingCode(this.code))
+          .fontSize(38)
+          .fontWeight(FontWeight.Bold)
+          .letterSpacing(6)
+          .fontFamily('monospace')
+          .fontColor($r('sys.color.ohos_id_color_text_primary'))
+      }
+      .width('100%')
+      .padding({ top: 16, bottom: 16, left: 12, right: 12 })
+      .borderRadius(18)
+      .backgroundColor($r('app.color.metric_chip_bg'))
+      .alignItems(HorizontalAlign.Center)
+
+      Row({ space: 8 }) {
+        if (this.localConfirmed && !this.pcConfirmed) {
+          LoadingProgress().width(16).height(16).color($r('app.color.status_connecting'))
+          Text($r('app.string.pairing_wait_pc'))
+            .fontSize(13)
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+        } else if (this.pcConfirmed && !this.localConfirmed) {
+          Circle().width(8).height(8).fill($r('app.color.status_ok'))
+          Text($r('app.string.pairing_pc_ready'))
+            .fontSize(13)
+            .fontColor($r('app.color.status_ok'))
+        } else {
+          Text(' ').fontSize(13)
+        }
+      }
+      .height(20)
+      .justifyContent(FlexAlign.Center)
+      .width('100%')
+
       Row({ space: 12 }) {
         Button($r('app.string.cancel'))
           .buttonStyle(ButtonStyleMode.NORMAL)
-          .height(48)
+          .height(46)
           .layoutWeight(1)
           .onClick(() => ReceiverSession.answerPairing(false))
         Button($r('app.string.confirm'))
           .buttonStyle(ButtonStyleMode.EMPHASIZED)
-          .height(48)
+          .height(46)
           .layoutWeight(1)
           .enabled(!this.localConfirmed)
           .onClick(() => ReceiverSession.answerPairing(true))
@@ -49,6 +94,8 @@ struct PairingDialog {
       .width('100%')
     }
     .padding(24)
+    .borderRadius(28)
+    .backgroundColor(SHEET_BACKGROUND)
   }
 }
 
@@ -68,9 +115,9 @@ struct CenteredSettings {
       SettingsSheet({ page: $page, wide: true, maxHeight: this.windowHeight * 0.9,
         openAod: this.openAod, close: this.close, hostState: this.hostState })
     }
-    .width(Math.min(720, this.windowWidth * 0.7))
+    .width(Math.min(720, this.windowWidth * 0.72))
     .constraintSize({
-      minHeight: this.page === SettingsPage.Aod ? this.windowHeight * 0.9 : 0,
+      minHeight: this.page === SettingsPage.Aod ? this.windowHeight * 0.88 : 0,
       maxHeight: this.windowHeight * 0.9
     })
     .borderRadius(28)
@@ -94,8 +141,13 @@ struct Index {
   @StorageLink('receiverWindowHeight') windowHeight: number = 0;
   @State sampledAtNanos: number = 0;
   @State waveSettings: AodSettings = new AodSettings();
+  @State liveBufferText: string = '—';
+  @State liveRateText: string = '—';
+  @State liveLossText: string = '—';
+  @State liveUnderrunText: string = '—';
   private readonly wave: AodWave = new AodWave();
   private frames?: displaySync.DisplaySync;
+  private lastMetricsAtMs: number = 0;
   @StorageProp('safeTop') safeTop: number = 0;
   @StorageProp('safeBottom') safeBottom: number = 0;
   @StorageProp('safeLeft') safeLeft: number = 0;
@@ -109,6 +161,8 @@ struct Index {
   private dialogOpen: boolean = false;
   private dialog: CustomDialogController = new CustomDialogController({
     builder: PairingDialog(),
+    customStyle: true,
+    alignment: DialogAlignment.Center,
     autoCancel: false,
     // Back and outside taps do not dismiss it: the user answers with a button.
     onWillDismiss: () => {}
@@ -164,7 +218,9 @@ struct Index {
 
   private settingsBack(reason: DismissReason): boolean {
     if (reason === DismissReason.PRESS_BACK && this.settingsPage !== SettingsPage.Root) {
-      this.settingsPage = SettingsPage.Root;
+      this.getUIContext().animateTo({ duration: 220, curve: Curve.FastOutSlowIn }, () => {
+        this.settingsPage = SettingsPage.Root;
+      });
       return true;
     }
     return false;
@@ -196,8 +252,41 @@ struct Index {
     this.wave.silent = true;
   }
 
+  private resetLiveMetrics(): void {
+    this.liveBufferText = '—';
+    this.liveRateText = '—';
+    this.liveLossText = '—';
+    this.liveUnderrunText = '—';
+    this.lastMetricsAtMs = 0;
+  }
+
+  private updateLiveMetricsFromSnapshot(snapshot: AodSnapshot, force: boolean = false): void {
+    const now = Date.now();
+    if (!force && now - this.lastMetricsAtMs < 250) return;
+    this.lastMetricsAtMs = now;
+    this.liveBufferText = snapshot.bufferMs === undefined ? '—' : `${snapshot.bufferMs.toFixed(0)} ms`;
+    const bps = snapshot.bitsPerSecond;
+    this.liveRateText = bps === undefined ? '—' :
+      bps >= 1000000 ? `${(bps / 1000000).toFixed(2)} Mbps` : `${(bps / 1000).toFixed(0)} kbps`;
+    this.liveLossText = snapshot.lossPercent === undefined ? '—' : `${snapshot.lossPercent.toFixed(1)}%`;
+    this.liveUnderrunText = snapshot.underruns === undefined ? '—' : `${snapshot.underruns}`;
+  }
+
+  private refreshLiveMetrics(force: boolean = false): void {
+    try {
+      this.updateLiveMetricsFromSnapshot(anpod.getAodSnapshot(), force);
+    } catch (_e) {
+      this.resetLiveMetrics();
+    }
+  }
+
   sessionChanged(): void {
     this.maybeEnterAod();
+    if (!this.playbackAvailable()) {
+      this.resetLiveMetrics();
+    } else if (this.pageVisible && this.foreground) {
+      this.refreshLiveMetrics(true);
+    }
     if (!this.pageVisible || !this.foreground || this.coreState !== 'playing') {
       this.stopWave();
     } else if (this.frames === undefined) {
@@ -209,6 +298,7 @@ struct Index {
         this.wave.left = snapshot.left;
         this.wave.right = snapshot.right;
         this.sampledAtNanos = snapshot.sampledAtNanos;
+        this.updateLiveMetricsFromSnapshot(snapshot, false);
       });
       frames.start();
       this.frames = frames;
@@ -259,8 +349,33 @@ struct Index {
     return this.coreState !== 'listening' && this.coreState !== 'idle' && this.coreState !== 'stopped' && this.coreState !== 'failed';
   }
 
+  private isBusyState(): boolean {
+    return this.coreState === 'searching' || this.coreState === 'connecting' ||
+      this.coreState === 'pairing' || this.coreState === 'reconnecting';
+  }
+
   private playbackAvailable(): boolean {
     return this.coreState === 'connected' || this.coreState === 'playing' || this.coreState === 'paused';
+  }
+
+  private requestTransportSwitch(wireless: boolean): void {
+    if (!wireless && this.transport === 'wired') return;
+    if (wireless && this.transport === 'wireless' && this.coreState !== 'stopped' && this.coreState !== 'failed') return;
+    if (this.playbackAvailable()) {
+      this.getUIContext().showAlertDialog({
+        title: $r('app.string.switch_mode_title'),
+        message: $r('app.string.switch_mode_message'),
+        autoCancel: true,
+        primaryButton: { value: $r('app.string.cancel'), action: () => {} },
+        secondaryButton: {
+          value: $r('app.string.switch_mode_confirm'),
+          fontColor: $r('app.color.status_error'),
+          action: () => ReceiverSession.selectMode(wireless)
+        }
+      });
+      return;
+    }
+    ReceiverSession.selectMode(wireless);
   }
 
   statusText(): Resource {
@@ -340,68 +455,180 @@ struct Index {
   }
 
   statusColor(): Resource {
-    if (this.coreState === 'playing') {
+    if (this.coreState === 'playing' || this.coreState === 'connected') {
       return $r('app.color.status_ok');
     }
-    return this.coreState === 'failed' ? $r('app.color.status_error') : $r('app.color.status_idle');
+    if (this.coreState === 'paused' || this.coreState === 'reconnecting') {
+      return $r('app.color.status_warn');
+    }
+    if (this.coreState === 'failed') {
+      return $r('app.color.status_error');
+    }
+    if (this.isBusyState()) {
+      return $r('app.color.status_connecting');
+    }
+    return $r('app.color.status_idle');
+  }
+
+  @Builder
+  transportSegment(label: Resource, icon: Resource, selected: boolean, onTap: () => void) {
+    Row({ space: 6 }) {
+      SymbolGlyph(icon)
+        .fontSize(16)
+        .fontColor([selected ? $r('sys.color.ohos_id_color_text_primary') : $r('sys.color.ohos_id_color_text_secondary')])
+      Text(label)
+        .fontSize(15)
+        .fontWeight(selected ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(selected ? $r('sys.color.ohos_id_color_text_primary') : $r('sys.color.ohos_id_color_text_secondary'))
+    }
+    .height(40)
+    .layoutWeight(1)
+    .justifyContent(FlexAlign.Center)
+    .borderRadius(12)
+    .backgroundColor(selected ? $r('app.color.segment_active') : Color.Transparent)
+    .shadow(selected ? { radius: 8, color: '#14000000', offsetX: 0, offsetY: 2 } : undefined)
+    .animation({ duration: 180, curve: Curve.EaseOut })
+    .accessibilityGroup(true)
+    .accessibilitySelected(selected)
+    .onClick(onTap)
+  }
+
+  @Builder
+  metricTile(label: Resource, value: () => string) {
+    Column({ space: 4 }) {
+      Text(label)
+        .fontSize(12)
+        .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+        .maxLines(1)
+      Text(value())
+        .fontSize(15)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('sys.color.ohos_id_color_text_primary'))
+        .maxLines(1)
+        .minFontSize(12)
+        .maxFontSize(15)
+    }
+    .layoutWeight(1)
+    .padding({ top: 10, bottom: 10, left: 8, right: 8 })
+    .borderRadius(14)
+    .backgroundColor($r('app.color.metric_chip_bg'))
+    .alignItems(HorizontalAlign.Center)
   }
 
   @Builder
   statusCard() {
-    Column({ space: 12 }) {
-      Text($r('app.string.connection_card')).fontSize(16).fontWeight(FontWeight.Medium)
-      Row({ space: 8 }) {
-        Button($r('app.string.tab_wired'))
-          .buttonStyle(this.transport === 'wired' ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.NORMAL)
-          .height(48).layoutWeight(1)
-          .onClick(() => { if (this.transport !== 'wired') ReceiverSession.selectMode(false); })
-        Button($r('app.string.tab_wireless'))
-          .buttonStyle(this.transport === 'wireless' ? ButtonStyleMode.EMPHASIZED : ButtonStyleMode.NORMAL)
-          .height(48).layoutWeight(1)
-          .onClick(() => { if (this.transport !== 'wireless' || this.coreState === 'stopped' ||
-            this.coreState === 'failed') ReceiverSession.selectMode(true); })
-      }.width('100%')
-      Row({ space: 12 }) {
-        Circle().width(12).height(12).fill(this.statusColor())
-        Text(this.statusText())
-          .fontSize(20)
+    Column({ space: 16 }) {
+      Row() {
+        Text($r('app.string.connection_card'))
+          .fontSize(16)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.ohos_id_color_text_primary'))
-          .maxLines(1)
-          .minFontSize(16)
-          .maxFontSize(20)
-          .layoutWeight(1)
+        Blank()
+        Row({ space: 6 }) {
+          if (this.isBusyState()) {
+            LoadingProgress().width(12).height(12).color(this.statusColor())
+          } else {
+            Circle().width(8).height(8).fill(this.statusColor())
+          }
+          Text(this.transport === 'wired' ? $r('app.string.tab_wired') : $r('app.string.tab_wireless'))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+        }
+        .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        .borderRadius(999)
+        .backgroundColor($r('app.color.metric_chip_bg'))
       }
       .width('100%')
 
-      if (this.live()) {
-        Row({ space: 8 }) {
-          Text(this.activeHost === '' ? $r('app.string.connected_pc') : $r('app.string.pc_label', this.activeHost.slice(0, 4)))
-            .fontSize(14).fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          Text('·').fontSize(14).fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          Text(this.transport === 'wired' ? $r('app.string.tab_wired') : $r('app.string.tab_wireless'))
-            .fontSize(14).fontColor($r('sys.color.ohos_id_color_text_secondary'))
+      Row({ space: 4 }) {
+        this.transportSegment($r('app.string.tab_wired'), $r('sys.symbol.link'),
+          this.transport === 'wired', () => this.requestTransportSwitch(false))
+        this.transportSegment($r('app.string.tab_wireless'), $r('sys.symbol.wifi'),
+          this.transport === 'wireless', () => this.requestTransportSwitch(true))
+      }
+      .width('100%')
+      .padding(4)
+      .borderRadius(16)
+      .backgroundColor($r('app.color.segment_bg'))
+
+      Column({ space: 6 }) {
+        Row({ space: 10 }) {
+          if (this.isBusyState()) {
+            LoadingProgress().width(18).height(18).color(this.statusColor())
+          } else {
+            Circle().width(10).height(10).fill(this.statusColor())
+          }
+          Text(this.statusText())
+            .fontSize(20)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_primary'))
+            .maxLines(1)
+            .minFontSize(16)
+            .maxFontSize(20)
+            .layoutWeight(1)
         }
-        if (!this.playbackAvailable()) {
-          Button($r('app.string.disconnect')).buttonStyle(ButtonStyleMode.NORMAL).height(48)
-            .onClick(() => ReceiverSession.disconnect())
+        .width('100%')
+
+        if (this.live()) {
+          Row({ space: 6 }) {
+            Text(this.activeHost === '' ? $r('app.string.connected_pc') : $r('app.string.pc_label', this.activeHost.slice(0, 4)))
+              .fontSize(13)
+              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            Text('·').fontSize(13).fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            Text(this.transport === 'wired' ? $r('app.string.tab_wired') : $r('app.string.tab_wireless'))
+              .fontSize(13)
+              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+          }
+          .padding({ left: 20 })
         }
       }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+
+      if (this.live() && !this.playbackAvailable()) {
+        Button($r('app.string.disconnect'))
+          .buttonStyle(ButtonStyleMode.NORMAL)
+          .height(44)
+          .width('100%')
+          .onClick(() => ReceiverSession.disconnect())
+      }
+
+      if (!this.live() && this.transport === 'wireless' && (this.coreState === 'stopped' || this.coreState === 'failed') &&
+        this.hosts.length > 0 && !this.bindingError) {
+        Button($r('app.string.wireless_relisten'))
+          .buttonStyle(ButtonStyleMode.EMPHASIZED)
+          .height(44)
+          .width('100%')
+          .onClick(() => ReceiverSession.wireless(''))
+      }
+
       if (this.coreState === 'failed' && this.errorMessage !== '') {
-        Text(this.errorText())
-          .fontSize(14)
-          .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          .maxLines(3)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 10 }) {
+          SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+            .fontSize(18)
+            .fontColor([$r('app.color.status_error')])
+          Text(this.errorText())
+            .fontSize(13)
+            .fontColor($r('app.color.status_error'))
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+        .borderRadius(14)
+        .backgroundColor($r('app.color.error_surface'))
       }
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding(16)
+    .padding(20)
     .borderRadius(CARD_RADIUS)
     .systemMaterial(CARD_SURFACE.material)
     .backgroundColor(CARD_SURFACE.fill)
     .backgroundBlurStyle(CARD_SURFACE.blur)
+    .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
   }
 
   @Builder
@@ -409,76 +636,236 @@ struct Index {
     if (this.playbackAvailable()) {
       this.playbackCard()
     } else {
-      Column({ space: 12 }) {
+      Column({ space: 14 }) {
         if (this.transport === 'wireless') {
-          if (this.bindingError) {
-            Text($r('app.string.store_unavailable'))
-              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          } else if (this.hosts.length === 0) {
-            Text($r('app.string.pair_usb_hint')).fontSize(14)
-              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-          } else {
-            Text($r('app.string.paired_pcs')).fontSize(16).fontWeight(FontWeight.Medium)
-            // A live session is ended with Disconnect first, so a tap never drops it silently.
-            ForEach(this.hosts, (id: string) => {
-              Button() {
-                Row() {
-                  Text($r('app.string.pc_label', id.slice(0, 4)))
-                    .fontSize(16)
-                    .fontColor($r('sys.color.ohos_id_color_text_primary'))
-                  Blank()
-                  Text(this.hostState(id))
-                    .fontSize(14)
-                    .fontColor($r('sys.color.ohos_id_color_text_secondary'))
-                }
-                .width('100%')
-                .padding({ left: 16, right: 16 })
-              }
-              .buttonStyle(ButtonStyleMode.NORMAL)
-              .width('100%')
-              .height(56)
-              .enabled(!this.live())
-              .onClick(() => { if (!this.live()) ReceiverSession.wireless(id); })
-            }, (id: string) => id)
+          Row() {
+            Text($r('app.string.paired_pcs'))
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+            Blank()
+            if (!this.bindingError && this.hosts.length > 0) {
+              Text($r('app.string.paired_count', this.hosts.length))
+                .fontSize(12)
+                .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(999)
+                .backgroundColor($r('app.color.metric_chip_bg'))
+            }
           }
-        } else if (!this.live()) {
-          Text($r('app.string.connect_from_pc_hint')).fontSize(14)
-            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+          .width('100%')
+
+          if (this.bindingError) {
+            Row({ space: 10 }) {
+              SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+                .fontSize(18)
+                .fontColor([$r('app.color.status_error')])
+              Text($r('app.string.store_unavailable'))
+                .fontSize(14)
+                .fontColor($r('app.color.status_error'))
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(14)
+            .backgroundColor($r('app.color.error_surface'))
+          } else if (this.hosts.length === 0) {
+            Column({ space: 8 }) {
+              Stack() {
+                Circle().width(48).height(48).fill($r('app.color.metric_chip_bg'))
+                SymbolGlyph($r('sys.symbol.wifi'))
+                  .fontSize(22)
+                  .fontColor([$r('sys.color.ohos_id_color_text_secondary')])
+              }
+              Text($r('app.string.no_paired_pcs'))
+                .fontSize(15)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              Text($r('app.string.pair_usb_hint'))
+                .fontSize(13)
+                .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+                .textAlign(TextAlign.Center)
+            }
+            .width('100%')
+            .padding({ top: 16, bottom: 12 })
+            .alignItems(HorizontalAlign.Center)
+          } else {
+            // A live session is ended with Disconnect first, so a tap never drops it silently.
+            Column() {
+              ForEach(this.hosts, (id: string, index: number) => {
+                Column() {
+                  if (index > 0) {
+                    Divider()
+                      .strokeWidth(0.5)
+                      .color($r('sys.color.ohos_id_color_list_separator'))
+                      .margin({ left: 16, right: 16 })
+                  }
+                  Row({ space: 12 }) {
+                    Stack() {
+                      Circle().width(36).height(36).fill($r('app.color.metric_chip_bg'))
+                      SymbolGlyph($r('sys.symbol.wifi'))
+                        .fontSize(16)
+                        .fontColor([id === this.activeHost ? $r('app.color.status_connecting') : $r('sys.color.ohos_id_color_text_primary')])
+                    }
+                    Column({ space: 2 }) {
+                      Text($r('app.string.pc_label', id.slice(0, 4)))
+                        .fontSize(15)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor($r('sys.color.ohos_id_color_text_primary'))
+                      Text(!this.live() ? $r('app.string.tap_to_connect') : this.hostState(id))
+                        .fontSize(12)
+                        .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+                    if (!this.live()) {
+                      SymbolGlyph($r('sys.symbol.chevron_forward'))
+                        .fontSize(16)
+                        .fontColor([$r('sys.color.ohos_id_color_text_secondary')])
+                    } else if (id === this.activeHost) {
+                      LoadingProgress().width(16).height(16).color($r('app.color.status_connecting'))
+                    }
+                  }
+                  .width('100%')
+                  .height(60)
+                  .padding({ left: 14, right: 14 })
+                  .opacity(this.live() && id !== this.activeHost ? 0.45 : 1)
+                  .onClick(() => { if (!this.live()) ReceiverSession.wireless(id); })
+                }
+              }, (id: string) => id)
+            }
+            .width('100%')
+            .borderRadius(16)
+            .backgroundColor($r('app.color.metric_chip_bg'))
+          }
+        } else {
+          Column({ space: 10 }) {
+            Stack() {
+              Circle().width(48).height(48).fill($r('app.color.metric_chip_bg'))
+              if (this.isBusyState()) {
+                LoadingProgress().width(24).height(24).color($r('app.color.status_connecting'))
+              } else {
+                SymbolGlyph($r('sys.symbol.link'))
+                  .fontSize(22)
+                  .fontColor([$r('sys.color.ohos_id_color_text_secondary')])
+              }
+            }
+            Text(this.live() ? this.statusText() : $r('app.string.wired_ready_title'))
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+            Text($r('app.string.connect_from_pc_hint'))
+              .fontSize(13)
+              .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+              .textAlign(TextAlign.Center)
+          }
+          .width('100%')
+          .padding({ top: 18, bottom: 14 })
+          .alignItems(HorizontalAlign.Center)
         }
       }
-      .width('100%').alignItems(HorizontalAlign.Start).padding(16)
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .padding(20)
+      .borderRadius(CARD_RADIUS)
+      .systemMaterial(CARD_SURFACE.material)
+      .backgroundColor(CARD_SURFACE.fill)
+      .backgroundBlurStyle(CARD_SURFACE.blur)
+      .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
     }
   }
 
   @Builder
   playbackCard() {
-    Column({ space: 12 }) {
-      Text($r('app.string.playback_card')).fontSize(16).fontWeight(FontWeight.Medium)
-      if (this.formatText !== '') {
-        Text(this.formatText)
-          .fontSize(14)
+    Column({ space: 14 }) {
+      Row({ space: 8 }) {
+        Text($r('app.string.playback_card'))
+          .fontSize(16)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.ohos_id_color_text_primary'))
-          .maxLines(1)
-          .minFontSize(14)
-          .maxFontSize(14)
-          .width('100%')
+        Blank()
+        if (this.formatText !== '') {
+          Text(this.formatText)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            .maxLines(1)
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+            .borderRadius(999)
+            .backgroundColor($r('app.color.metric_chip_bg'))
+        }
       }
+      .width('100%')
+
       if (this.coreState === 'playing') {
         AodDisplay({ settings: this.waveSettings, compact: true, wave: this.wave, sampledAtNanos: this.sampledAtNanos })
-          .width('100%').height(60).borderRadius(12).backgroundColor('#202224')
+          .width('100%')
+          .height(84)
+          .borderRadius(16)
+          .clip(true)
+          .backgroundColor($r('app.color.wave_surface'))
       }
-      Button($r('app.string.disconnect')).buttonStyle(ButtonStyleMode.NORMAL).height(48).width('100%')
-        .onClick(() => ReceiverSession.disconnect())
-      Button($r('app.string.aod_open')).height(48).width('100%').onClick(() => this.openAod())
+
+      Row({ space: 8 }) {
+        this.metricTile($r('app.string.metric_buffer'), () => this.liveBufferText)
+        this.metricTile($r('app.string.metric_rate'), () => this.liveRateText)
+        this.metricTile($r('app.string.metric_loss'), () => this.liveLossText)
+        this.metricTile($r('app.string.metric_underruns'), () => this.liveUnderrunText)
+      }
+      .width('100%')
+
+      if (this.coreState === 'paused') {
+        Button() {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.play_fill'))
+              .fontSize(16)
+              .fontColor([Color.White])
+            Text($r('app.string.resume_playback'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }
+        .buttonStyle(ButtonStyleMode.EMPHASIZED)
+        .height(46)
+        .width('100%')
+        .onClick(() => ReceiverSession.resumePlayback())
+      }
+
+      Row({ space: 10 }) {
+        Button() {
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.clock'))
+              .fontSize(16)
+              .fontColor([Color.White])
+            Text($r('app.string.aod_open'))
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Color.White)
+          }
+        }
+        .buttonStyle(ButtonStyleMode.EMPHASIZED)
+        .height(46)
+        .layoutWeight(1)
+        .onClick(() => this.openAod())
+
+        Button($r('app.string.disconnect'))
+          .buttonStyle(ButtonStyleMode.NORMAL)
+          .fontColor($r('app.color.status_error'))
+          .height(46)
+          .layoutWeight(1)
+          .onClick(() => ReceiverSession.disconnect())
+      }
+      .width('100%')
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
-    .padding(16)
+    .padding(20)
     .borderRadius(CARD_RADIUS)
     .systemMaterial(CARD_SURFACE.material)
     .backgroundColor(CARD_SURFACE.fill)
     .backgroundBlurStyle(CARD_SURFACE.blur)
+    .transition(TransitionEffect.OPACITY.animation({ duration: 220, curve: Curve.EaseOut }))
   }
 
   @Builder
@@ -492,12 +879,12 @@ struct Index {
   settingsButton() {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph($r('sys.symbol.gearshape'))
-        .fontSize(24)
+        .fontSize(22)
         .fontColor([$r('sys.color.ohos_id_color_text_primary')])
     }
-    .width(48)
-    .height(48)
-    .backgroundColor(Color.Transparent)
+    .width(44)
+    .height(44)
+    .backgroundColor($r('app.color.metric_chip_bg'))
     .accessibilityText($r('app.string.settings'))
     .onClick(() => this.showSettings())
     .bindSheet($$this.settingsOpen, this.settings(),
@@ -518,23 +905,29 @@ struct Index {
             .backgroundColor(BAR_SURFACE.fill)
             .backgroundBlurStyle(BAR_SURFACE.blur)
           Column() {
-            Row() {
-              Text('AnPod')
-                .fontSize(26)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('sys.color.ohos_id_color_text_primary'))
+            Row({ space: 10 }) {
+              Column({ space: 1 }) {
+                Text('AnPod')
+                  .fontSize(24)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor($r('sys.color.ohos_id_color_text_primary'))
+                Text($r('app.string.app_subtitle'))
+                  .fontSize(12)
+                  .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+              }
+              .alignItems(HorizontalAlign.Start)
               Blank()
               this.settingsButton()
             }
             .width('100%')
-            .height(56)
+            .height(60)
             .constraintSize({ maxWidth: isWideWindow(this.windowWidth) ? 1040 : 560 })
           }
           .width('100%')
           .padding({ left: 24 + this.safeLeft, right: 24 + this.safeRight })
         }
         .width('100%')
-        .height(56 + this.safeTop)
+        .height(60 + this.safeTop)
 
         Scroll() {
           Column() {
@@ -544,7 +937,7 @@ struct Index {
                 Column() { this.activityCard() }.layoutWeight(3)
               }.width('100%').alignItems(VerticalAlign.Top)
             } else {
-              Column({ space: 12 }) {
+              Column({ space: 14 }) {
                 this.statusCard()
                 this.activityCard()
               }.width('100%')
@@ -552,8 +945,8 @@ struct Index {
           }
           .width('100%')
           .constraintSize({ maxWidth: isWideWindow(this.windowWidth) ? 1040 : 560 })
-          .padding({ top: 24, bottom: 16 })
-        }.width('100%').layoutWeight(1).align(Alignment.Top)
+          .padding({ top: 20, bottom: 20 })
+        }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
           .padding({ left: 24 + this.safeLeft, right: 24 + this.safeRight })
       }
       .width('100%')

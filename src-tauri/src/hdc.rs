@@ -165,13 +165,20 @@ pub(crate) fn hdc_server_port(env_value: Option<&str>) -> Option<u16> {
     }
 }
 
-fn hdc_server_listening() -> bool {
+async fn hdc_server_listening() -> bool {
     let env = std::env::var("OHOS_HDC_SERVER_PORT").ok();
     let Some(port) = hdc_server_port(env.as_deref()) else {
         return true;
     };
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
 }
 
 /// `None` means "no HarmonyOS result"; the caller keeps the Android list as is.
@@ -181,7 +188,7 @@ pub(crate) async fn scan_hdc(
     cancel: Option<&CancellationToken>,
 ) -> Option<Vec<Device>> {
     // hdc auto-starts its server; remember when it was us so exit can stop it.
-    if !server_started.load(Ordering::Relaxed) && !hdc_server_listening() {
+    if !server_started.load(Ordering::Relaxed) && !hdc_server_listening().await {
         server_started.store(true, Ordering::Relaxed);
     }
     let result = hdc_run(

@@ -262,13 +262,13 @@ Bytes handshakeBody40() {
     return b;
 }
 
-// Smallest valid ANPD audio datagram body for the ANPU audio check: header + 1150 payload + tag = 1200.
-Bytes audioBody1200() {
-    Bytes b(1200, 0);
+// Max valid ANPD audio datagram body for the ANPU audio check: header + 8192 payload + tag = 8242.
+Bytes audioBodyMax() {
+    Bytes b(kMaxStreamDatagramBytes, 0);
     const uint8_t head[8] = {'A', 'N', 'P', 'D', 2, 2, 0, 0};
     std::memcpy(b.data(), head, 8);
-    b[32] = 1150 >> 8;
-    b[33] = 1150 & 0xff;
+    b[32] = static_cast<uint8_t>(kMaxStreamPayloadBytes >> 8);
+    b[33] = static_cast<uint8_t>(kMaxStreamPayloadBytes & 0xff);
     return b;
 }
 
@@ -290,10 +290,10 @@ bool anpuRejectsBadMagicVersionAndOversize() {
         return false;
 
     Bytes control = fromHex(kStartFrame);
-    Bytes audio = audioBody1200();
+    Bytes audio = audioBodyMax();
     Bytes controlRecord = encodeAnpu(AnpuType::Control, control);
-    Bytes audioRecord = encodeAnpu(AnpuType::Audio, audio);  // body 1200 is the largest accepted
-    if (controlRecord.size() != 8 + control.size() || audioRecord.size() != 1208 ||
+    Bytes audioRecord = encodeAnpu(AnpuType::Audio, audio);  // body 8242 (record 8250) is the largest accepted
+    if (controlRecord.size() != 8 + control.size() || audioRecord.size() != 8 + kMaxStreamDatagramBytes ||
         !readsBack(controlRecord, AnpuType::Control, control) || !readsBack(audioRecord, AnpuType::Audio, audio))
         return false;
 
@@ -308,22 +308,25 @@ bool anpuRejectsBadMagicVersionAndOversize() {
     Bytes zeroLength = record;
     zeroLength[7] = 0;
     zeroLength.resize(8);
-    Bytes oversize = {'A', 'N', 'P', 'U', 1, 3, 1200 >> 8, 1200 & 0xff};
-    oversize[6] = 1201 >> 8;
-    oversize[7] = 1201 & 0xff;
-    oversize.resize(8 + 1201, 0);
+    constexpr size_t kOverAudio = kMaxStreamDatagramBytes + 1;
+    Bytes oversize = {'A', 'N', 'P', 'U', 1, 3, static_cast<uint8_t>(kOverAudio >> 8),
+                      static_cast<uint8_t>(kOverAudio & 0xff)};
+    oversize.resize(8 + kOverAudio, 0);
+    Bytes oversizeControl = {'A', 'N', 'P', 'U', 1, 2, 1201 >> 8, 1201 & 0xff};
+    oversizeControl.resize(8 + 1201, 0);
     Bytes truncated(record.begin(), record.end() - 1);
     Bytes wrongBody = record;  // handshake body whose declared P5-A length disagrees
     wrongBody[8 + 7] = 41;
     Bytes shortHeader(record.begin(), record.begin() + 5);
     for (const Bytes* bad : {&badMagic, &badVersion, &unknownType0, &unknownType4, &zeroLength, &oversize,
-                             &truncated, &wrongBody, &shortHeader}) {
+                             &oversizeControl, &truncated, &wrongBody, &shortHeader}) {
         SpanReader r(*bad);
         if (readAnpu(r)) return false;
     }
-    Bytes tooBig(1201, 0);
-    return encodeAnpu(AnpuType::Audio, tooBig).empty() && encodeAnpu(AnpuType::Handshake, {}).empty() &&
-           encodeAnpu(AnpuType::Handshake, control).empty();
+    Bytes tooBig(kOverAudio, 0);
+    Bytes tooBigControl(1201, 0);
+    return encodeAnpu(AnpuType::Audio, tooBig).empty() && encodeAnpu(AnpuType::Control, tooBigControl).empty() &&
+           encodeAnpu(AnpuType::Handshake, {}).empty() && encodeAnpu(AnpuType::Handshake, control).empty();
 }
 
 bool anhbRoundtripAllKinds() {
@@ -476,7 +479,8 @@ bool p5cControlMatchesJavaVectors() {
 
     // Constants and small payloads (P5cControlProtocol.java / AoaReceiverCoordinatorTest.java).
     if (p5c::kCapabilitiesInfo != 9 || p5c::kPlaybackProgressQuery != 16 || p5c::kAck != 127 ||
-        p5c::kResultUserStopped != 3 || p5c::kCapSourceSegmentStart != 0x10000 || p5c::kCapSourceLossDetails != 0x8000)
+        p5c::kResultUserStopped != 3 || p5c::kCapSourceSegmentStart != 0x10000 || p5c::kCapSourceLossDetails != 0x8000 ||
+        p5c::kCapStreamLargeFrames != 0x00020000u || p5c::kCapUdpXorFec != 0x00040000u)
         return false;
     if (!eqHex(p5c::ackPayload(p5c::kStart, 3, 0, 2, 0), "03000000000000000300020000") ||
         !eqHex(p5c::capabilitiesQueryPayload(3, 1, 0x7c80), "0003010000007c80"))
@@ -584,11 +588,11 @@ bool anpdRejectsReplayAndWrongKey() {
     if (!ingress) return false;
     Bytes format = fromHex(kJavaFormatPacket);
     Bytes audio = fromHex(kJavaFloatPacket);
-    // Audio before the format descriptor is refused and not committed.
-    if (ingress->accept(audio) != AnpdIngress::Result::FormatRejected) return false;
-    if (ingress->accept(format) != AnpdIngress::Result::Format || ingress->accept(format) != AnpdIngress::Result::Replay)
-        return false;
+    // Audio before the UDP format descriptor is accepted because P5-A already locked the format.
     if (ingress->accept(audio) != AnpdIngress::Result::Audio || ingress->accept(audio) != AnpdIngress::Result::Replay)
+        return false;
+    // A late/reordered format descriptor (seq 0) is still validated and accepted once within the replay window.
+    if (ingress->accept(format) != AnpdIngress::Result::Format || ingress->accept(format) != AnpdIngress::Result::Replay)
         return false;
     // Out-of-order inside the 64-packet window is accepted once.
     Bytes pcm(16, 0);
@@ -607,8 +611,8 @@ bool anpdRejectsReplayAndWrongKey() {
     tamperedBody[40] ^= 1;
     Bytes tamperedTag = audio;
     tamperedTag.back() ^= 1;
-    Bytes tamperedSeq = audio;  // sequence is in the AAD and the nonce
-    tamperedSeq[23] ^= 1;
+    Bytes tamperedSeq = audio;  // sequence is in the AAD and the nonce (seq 1 -> 3, not replayed)
+    tamperedSeq[23] ^= 2;
     Bytes wrongSession = seal(kSid + 1, key, 6, kAnpdAudio, 0, pcm);
     Bytes badVersion = audio;
     badVersion[4] = 1;
@@ -689,6 +693,144 @@ bool lossLedgerAppliesInOrder() {
            !LossLedger::decode(Bytes(35, 0)) && ingress->lossLedger().intervals().size() == 2;
 }
 
+Bytes buildFecXorPayload(uint64_t baseFrameIndex, uint16_t packetFrames, uint8_t groupSize,
+                        const std::vector<Bytes>& packets) {
+    const uint16_t payloadLen = static_cast<uint16_t>(packets.empty() ? 0 : packets[0].size());
+    Bytes out;
+    out.reserve(kAnpdFecHeaderBytes + payloadLen);
+    for (int i = 7; i >= 0; i--) out.push_back(static_cast<uint8_t>(baseFrameIndex >> (i * 8)));
+    out.push_back(static_cast<uint8_t>(packetFrames >> 8));
+    out.push_back(static_cast<uint8_t>(packetFrames));
+    out.push_back(groupSize);
+    out.push_back(static_cast<uint8_t>(payloadLen >> 8));
+    out.push_back(static_cast<uint8_t>(payloadLen));
+    size_t start = out.size();
+    out.resize(start + payloadLen, 0);
+    for (const Bytes& p : packets) {
+        for (size_t i = 0; i < payloadLen; ++i) out[start + i] ^= p[i];
+    }
+    return out;
+}
+
+Bytes floatPacketBytes(uint32_t seed, size_t frames, size_t channels) {
+    Bytes out(frames * channels * sizeof(uint32_t));
+    for (size_t i = 0; i < frames * channels; ++i) {
+        float v = static_cast<float>(static_cast<int32_t>(seed * 100 + i) - 200) / 1024.0f;
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof bits);
+        out[i * 4] = static_cast<uint8_t>(bits);
+        out[i * 4 + 1] = static_cast<uint8_t>(bits >> 8);
+        out[i * 4 + 2] = static_cast<uint8_t>(bits >> 16);
+        out[i * 4 + 3] = static_cast<uint8_t>(bits >> 24);
+    }
+    return out;
+}
+
+bool anpdLargeFramesWiredOnly() {
+    const Key32 key = filled<32>(0x0b);
+    Bytes largePlain = floatPacketBytes(7, kMaxStreamPayloadBytes / 8, 2);
+    if (largePlain.size() != kMaxStreamPayloadBytes) return false;
+    Bytes largePkt = seal(kSid, key, 1, kAnpdAudio, 0, largePlain);
+    Bytes midOversize = seal(kSid, key, 2, kAnpdAudio, 0, Bytes(kAnpdMaxPlaintextBytes + 1, 0));
+    Bytes tooLarge = seal(kSid, key, 3, kAnpdAudio, 0, Bytes(kMaxStreamPayloadBytes + 1, 0));
+    if (largePkt.size() != kMaxStreamDatagramBytes || kMaxStreamDatagramBytes != 8242) return false;
+
+    Capture wirelessCap;
+    auto wireless = makeIngress(wirelessCap, key);
+    if (!wireless || wireless->accept(midOversize) != AnpdIngress::Result::HeaderRejected ||
+        wireless->accept(largePkt) != AnpdIngress::Result::HeaderRejected)
+        return false;
+
+    Capture wiredCap;
+    auto wired = makeIngress(wiredCap, key);
+    if (!wired) return false;
+    wired->setMaxPayloadBytes(kMaxStreamPayloadBytes);
+    if (wired->accept(largePkt) != AnpdIngress::Result::Audio ||
+        wired->accept(tooLarge) != AnpdIngress::Result::HeaderRejected)
+        return false;
+    if (wiredCap.frames != kMaxStreamPayloadBytes / 8 || wiredCap.bits.size() != kMaxStreamPayloadBytes / 4)
+        return false;
+    for (size_t i = 0; i < wiredCap.bits.size(); ++i) {
+        uint32_t want = static_cast<uint32_t>(largePlain[i * 4]) |
+                        (static_cast<uint32_t>(largePlain[i * 4 + 1]) << 8) |
+                        (static_cast<uint32_t>(largePlain[i * 4 + 2]) << 16) |
+                        (static_cast<uint32_t>(largePlain[i * 4 + 3]) << 24);
+        if (wiredCap.bits[i] != want) return false;
+    }
+    return true;
+}
+
+bool anpdXorFecRecoversSingleLostPacket() {
+    const Key32 key = filled<32>(0x0b);
+    struct Delivered {
+        std::vector<uint64_t> frameIndices;
+        std::vector<uint32_t> bits;
+    } got;
+    auto ingress = AnpdIngress::create(kSid, key, *AudioFormatV2::forProfile(5, 1),
+                                       [&](uint64_t idx, std::span<const float> samples, uint32_t) {
+                                           got.frameIndices.push_back(idx);
+                                           for (float f : samples) {
+                                               uint32_t b;
+                                               std::memcpy(&b, &f, sizeof b);
+                                               got.bits.push_back(b);
+                                           }
+                                           return true;
+                                       });
+    if (!ingress) return false;
+    constexpr uint16_t kPktFrames = 4;
+    constexpr uint8_t kGroupSize = 4;
+    uint64_t seq = 1;
+
+    // Case 1: FEC arrives after surviving packets (packet 1 / frame 4 lost).
+    std::vector<Bytes> g1;
+    for (uint32_t i = 0; i < kGroupSize; ++i) g1.push_back(floatPacketBytes(10 + i, kPktFrames, 2));
+    if (ingress->accept(seal(kSid, key, seq++, kAnpdAudio, 0, g1[0])) != AnpdIngress::Result::Audio ||
+        ingress->accept(seal(kSid, key, seq++, kAnpdAudio, 8, g1[2])) != AnpdIngress::Result::Audio ||
+        ingress->accept(seal(kSid, key, seq++, kAnpdAudio, 12, g1[3])) != AnpdIngress::Result::Audio)
+        return false;
+    Bytes fec1 = seal(kSid, key, seq++, kAnpdFecXor, 0, buildFecXorPayload(0, kPktFrames, kGroupSize, g1));
+    if (ingress->accept(fec1) != AnpdIngress::Result::Fec ||
+        ingress->accept(fec1) != AnpdIngress::Result::Replay)
+        return false;
+
+    // Case 2: FEC arrives before the last surviving packet (packet 2 / frame 24 lost).
+    std::vector<Bytes> g2;
+    for (uint32_t i = 0; i < kGroupSize; ++i) g2.push_back(floatPacketBytes(20 + i, kPktFrames, 2));
+    const uint64_t fec2Seq = seq + 1;
+    Bytes fec2 = seal(kSid, key, fec2Seq, kAnpdFecXor, 16, buildFecXorPayload(16, kPktFrames, kGroupSize, g2));
+    if (ingress->accept(seal(kSid, key, seq, kAnpdAudio, 16, g2[0])) != AnpdIngress::Result::Audio ||
+        ingress->accept(fec2) != AnpdIngress::Result::Fec)
+        return false;
+    seq += 2;
+    if (ingress->accept(seal(kSid, key, seq++, kAnpdAudio, 20, g2[1])) != AnpdIngress::Result::Audio ||
+        ingress->accept(seal(kSid, key, seq++, kAnpdAudio, 28, g2[3])) != AnpdIngress::Result::Audio)
+        return false;
+
+    const std::vector<uint64_t> wantFrames = {0, 4, 8, 12, 16, 20, 24, 28};
+    if (got.frameIndices != wantFrames || ingress->authenticatedAudioFrames() != 32) return false;
+    std::vector<Bytes> allPackets;
+    allPackets.insert(allPackets.end(), g1.begin(), g1.end());
+    allPackets.insert(allPackets.end(), g2.begin(), g2.end());
+    size_t cursor = 0;
+    for (const Bytes& pkt : allPackets) {
+        for (size_t i = 0; i < pkt.size(); i += 4) {
+            uint32_t want = static_cast<uint32_t>(pkt[i]) | (static_cast<uint32_t>(pkt[i + 1]) << 8) |
+                            (static_cast<uint32_t>(pkt[i + 2]) << 16) | (static_cast<uint32_t>(pkt[i + 3]) << 24);
+            if (cursor >= got.bits.size() || got.bits[cursor++] != want) return false;
+        }
+    }
+
+    // Case 3: Malformed FEC packets rejected (bad groupSize, oversize payloadLen, mismatched packetFrames).
+    Bytes badGroupLow = buildFecXorPayload(32, kPktFrames, 1, {g1[0]});
+    Bytes badGroupHigh = buildFecXorPayload(32, kPktFrames, 9, {g1[0]});
+    Bytes badPacketFrames = buildFecXorPayload(32, kPktFrames + 1, kGroupSize, g1);
+    Bytes badLen = buildFecXorPayload(32, kPktFrames, 2, {Bytes(kAnpdFecMaxPayloadBytes + 1, 0)});
+    return ingress->accept(seal(kSid, key, seq++, kAnpdFecXor, 0, badGroupLow)) == AnpdIngress::Result::FormatRejected &&
+           ingress->accept(seal(kSid, key, seq++, kAnpdFecXor, 0, badGroupHigh)) == AnpdIngress::Result::FormatRejected &&
+           ingress->accept(seal(kSid, key, seq++, kAnpdFecXor, 0, badPacketFrames)) == AnpdIngress::Result::FormatRejected &&
+           ingress->accept(seal(kSid, key, seq++, kAnpdFecXor, 0, badLen)) == AnpdIngress::Result::HeaderRejected;
+}
+
 bool floatRingWrapsWithoutLoss() {
     SpscFloatRing ring;
     if (ring.initialize(0, 2) || ring.initialize(8, 0) || !ring.initialize(8, 2)) return false;
@@ -752,6 +894,8 @@ std::vector<std::string> runSelfTests() {
         {"anpd_float32_bits_exact", anpdFloat32BitsExact},
         {"anpd_rejects_replay_and_wrong_key", anpdRejectsReplayAndWrongKey},
         {"anpd_loss_ledger_applies_in_order", lossLedgerAppliesInOrder},
+        {"anpd_large_frames_wired_only", anpdLargeFramesWiredOnly},
+        {"anpd_xor_fec_recovers_single_lost_packet", anpdXorFecRecoversSingleLostPacket},
         {"float_ring_wraps_without_loss", floatRingWrapsWithoutLoss},
     };
     std::vector<std::string> failures;

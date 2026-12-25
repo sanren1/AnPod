@@ -95,7 +95,7 @@ export type BackgroundTrustStatus = {
 export type OperationResult = { success: boolean; message: string; snapshot: Snapshot };
 
 export type Panel = "device" | "settings" | "audio" | "network" | "receiver" | "setup" | "aoa" | "help" | "diagnostics";
-export type ConfirmRequest = { kind: "transport" | "playback" | "wiredMode" | "device" | "network" | "receiverUsb" | "aoa"; value: string };
+export type ConfirmRequest = { kind: "transport" | "wiredMode" | "device" | "network" | "receiverUsb" | "aoa"; value: string };
 
 export type ConnectionTarget = {
   platform: string;

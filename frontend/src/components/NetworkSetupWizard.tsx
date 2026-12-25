@@ -1,18 +1,16 @@
 import type { Ref } from "react";
 import { strings } from "../strings";
-import type { Device, PrivateIpv4Interface, ReceiverIpv4Interface, ReceiverStatus, ReceiverUsbOperationResult, ReceiverPackageCandidate } from "../appTypes";
+import type { Device, ReceiverStatus, ReceiverUsbOperationResult, ReceiverPackageCandidate } from "../appTypes";
 import { needsReceiverUpdate, receiverErrorMessage } from "../appRuntime";
 import { ErrorDetails } from "./Modal";
 
-type Step = 1 | 2 | 3;
+type Step = 1 | 2;
 
 export function NetworkSetupWizard({
   step, stepRef, setStep, busy, serial, setSerial, onReceiverSerialChange, usbDevices, unauthorizedUsb, onRefreshDevices,
   receiverAction, receiverError, receiverStatus, receiverNeedsUpgrade, receiverOperationResult, updateCandidate,
-  candidateLoading, updateCandidateError, canRequestUsbInstall, audioSessionActive, checkReceiver, serialRef: _serialRef,
-  error, alertRef, interfaces, localAddress, setLocalAddress, receiverAddress, setReceiverAddress, receiverInterfaces,
-  compatibleReceiverInterfaces, hasValidBootstrapPairs, singleBootstrapPair, localError, loadNetworkInfo, canStart,
-  onInstallOrUpgrade, onUsbPair, onClearErrors,
+  candidateLoading, updateCandidateError, canRequestUsbInstall, audioSessionActive, checkReceiver,
+  error, localError, alertRef, onInstallOrUpgrade, onUsbPair, onClearErrors,
 }: {
   step: Step; stepRef: Ref<HTMLDivElement>; setStep: (step: Step) => void; busy: boolean; serial: string;
   setSerial: (serial: string) => void; onReceiverSerialChange: (serial: string) => void; usbDevices: Device[];
@@ -20,11 +18,8 @@ export function NetworkSetupWizard({
   receiverStatus: ReceiverStatus | null; receiverNeedsUpgrade: boolean; receiverOperationResult: ReceiverUsbOperationResult | null;
   updateCandidate: ReceiverPackageCandidate | null; candidateLoading: boolean; updateCandidateError: string;
   canRequestUsbInstall: boolean; audioSessionActive: boolean; checkReceiver: (serial: string) => Promise<ReceiverStatus | null>;
-  serialRef: { current: string }; error: string; alertRef: Ref<HTMLParagraphElement>; interfaces: PrivateIpv4Interface[];
-  localAddress: string; setLocalAddress: (address: string) => void; receiverAddress: string;
-  setReceiverAddress: (address: string) => void; receiverInterfaces: ReceiverIpv4Interface[];
-  compatibleReceiverInterfaces: ReceiverIpv4Interface[]; hasValidBootstrapPairs: boolean; singleBootstrapPair: boolean; localError: string;
-  loadNetworkInfo: () => Promise<void>; canStart: boolean; onInstallOrUpgrade: (kind: "install" | "upgrade") => void;
+  error: string; localError: string; alertRef: Ref<HTMLParagraphElement>;
+  onInstallOrUpgrade: (kind: "install" | "upgrade") => void;
   onUsbPair: (serial: string) => Promise<void>;
   onClearErrors: () => void;
 }) {
@@ -72,33 +67,10 @@ export function NetworkSetupWizard({
         </div>
         {receiverError && <ErrorDetails summary={needsReceiverUpdate(receiverError) ? receiverErrorMessage(receiverError) : strings.app.operationNotCompleted} details={receiverError} summaryRef={alertRef} />}
         {error && <ErrorDetails summary={needsReceiverUpdate(error) ? receiverErrorMessage(error) : strings.app.operationNotCompleted} details={error} summaryRef={alertRef} />}
+        {!error && localError && <p ref={alertRef} className="inline-error network-error" role="alert" tabIndex={-1}>{receiverErrorMessage(localError)}</p>}
         {canRequestUsbInstall && <p className="network-note">{strings.network.verifiedPackageInstallNote}</p>}
       </section> : <p className="network-recovery" role="status">{strings.network.goBackChooseUsb}</p>}
-      <div className="setup-wizard-actions"><button className="dialog-secondary" type="button" disabled={busy} onClick={() => setUpStep(1)}>{strings.network.back}</button><button className="primary-button" type="button" disabled={busy || receiverStatus?.installed !== true || !!receiverError || !!error} onClick={() => void onUsbPair(serial)}>{strings.network.bindAndConnect}</button></div>
-    </div>}
-    {step === 3 && <div ref={stepRef} className="setup-wizard-step">
-      {/* The dialog already selects the only matching pair; show the lists only when there is a choice. */}
-      {singleBootstrapPair && localAddress && receiverAddress ? <p className="network-note">{strings.network.computerInterface}: {localAddress} · {strings.network.phoneCurrentIpv4}: {receiverAddress}</p> : <>
-      <p>{strings.network.chooseMatchingInterfaces}</p>
-      <label className="network-field">{strings.network.computerInterface}
-        <select required value={localAddress} disabled={busy} onChange={event => { setLocalAddress(event.target.value); onClearErrors(); }}>
-          <option value="">{strings.network.chooseIpv4Interface}</option>
-          {interfaces.map(value => <option key={`${value.index}-${value.address}`} value={value.address}>{value.name} · {value.address}/{value.prefixLength}</option>)}
-        </select>
-      </label>
-      <label className="network-field">{strings.network.phoneCurrentIpv4}
-        <select required value={receiverAddress} disabled={busy || receiverStatus?.installed !== true || !localAddress} onChange={event => { setReceiverAddress(event.target.value); onClearErrors(); }}>
-          <option value="">{strings.network.choosePhoneInterface}</option>
-          {compatibleReceiverInterfaces.map(value => <option key={`${value.interfaceIndex}-${value.address}`} value={value.address}>{value.interfaceName} · {value.address}/{value.prefixLength}</option>)}
-        </select>
-      </label>
-      </>}
-      {interfaces.length > 0 && receiverInterfaces.length > 0 && !hasValidBootstrapPairs && <div className="network-recovery" role="status"><span>{strings.network.noSameSubnet}</span></div>}
-      {(interfaces.length === 0 || receiverInterfaces.length === 0) && <p className="network-note">{strings.network.requiresComputerAndPhoneIp}</p>}
-      <button type="button" className="text-button network-refresh" disabled={busy || !serial} onClick={() => { void Promise.all([loadNetworkInfo(), checkReceiver(serial)]); }}>{strings.network.recheckNetworkInterfaces}</button>
-      {error ? <ErrorDetails id="network-flow-error" className="network-error" summary={needsReceiverUpdate(error) ? receiverErrorMessage(error) : strings.app.connectionNotCompleted} details={error} summaryRef={alertRef} />
-        : localError && <p id="network-flow-error" ref={alertRef} className="inline-error network-error" role="alert" tabIndex={-1}>{receiverErrorMessage(localError)}</p>}
-      <div className="setup-wizard-actions"><button className="dialog-secondary" type="button" disabled={busy} onClick={() => setUpStep(2)}>{strings.network.back}</button><button className="primary-button" type="submit" disabled={busy || !canStart}>{strings.network.bindAndConnect}</button></div>
+      <div className="setup-wizard-actions"><button className="dialog-secondary" type="button" disabled={busy} onClick={() => setUpStep(1)}>{strings.network.back}</button><button className="primary-button" type="button" disabled={busy || receiverStatus?.installed !== true || !!receiverError || !!error} onClick={() => void onUsbPair(serial)}>{strings.network.completePairing}</button></div>
     </div>}
   </section>;
 }

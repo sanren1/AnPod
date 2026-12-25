@@ -323,7 +323,22 @@ fn run_host_offer_listener(
                     on_change();
                 }
             }
-            Err(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                crate::applog::warn(
+                    "discovery",
+                    "host_offer_listener.recv_failed",
+                    format_args!("{error}"),
+                );
+                break;
+            }
         }
     }
     let mut current = snapshot
@@ -581,6 +596,47 @@ pub(crate) fn discover_on_interface(
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Vec<Candidate>, String> {
+    discover_on_interface_inner(
+        interface,
+        targets,
+        cached,
+        bindings,
+        timeout,
+        cancellation,
+        false,
+    )
+}
+
+/// Single-binding recovery lookup: stops as soon as an authenticated reply for the
+/// requested binding arrives instead of waiting out the full discovery window.
+pub(crate) fn discover_binding_on_interface(
+    interface: &Ipv4Interface,
+    targets: &[Ipv4Addr],
+    cached: Option<Ipv4Addr>,
+    binding: &DiscoveryBinding,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Candidate>, String> {
+    discover_on_interface_inner(
+        interface,
+        targets,
+        cached,
+        std::slice::from_ref(binding),
+        timeout,
+        cancellation,
+        true,
+    )
+}
+
+fn discover_on_interface_inner(
+    interface: &Ipv4Interface,
+    targets: &[Ipv4Addr],
+    cached: Option<Ipv4Addr>,
+    bindings: &[DiscoveryBinding],
+    timeout: Duration,
+    cancellation: &CancellationToken,
+    stop_on_single_binding_match: bool,
+) -> Result<Vec<Candidate>, String> {
     let local_valid = interface.address.is_loopback()
         || (interface.address.is_private() && !interface.address.is_link_local());
     if !local_valid || interface.prefix_length == 0 || interface.prefix_length > 32 {
@@ -624,6 +680,7 @@ pub(crate) fn discover_on_interface(
     let schedule = probe_schedule(interface, targets, cached);
     let started = Instant::now();
     let mut next_step = 0;
+    let mut any_send_ok = false;
 
     let deadline = Instant::now() + timeout;
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -634,13 +691,13 @@ pub(crate) fn discover_on_interface(
         }
         while next_step < schedule.len() && started.elapsed() >= schedule[next_step].at {
             let target = SocketAddr::from((schedule[next_step].target, DISCOVERY_PORT));
-            socket.send_to(&probe, target).map_err(|_| {
-                "Unable to send a discovery probe on the selected interface.".to_string()
-            })?;
+            if socket.send_to(&probe, target).is_ok() {
+                any_send_ok = true;
+            }
             for frame in &auth_probes {
-                socket.send_to(frame, target).map_err(|_| {
-                    "Unable to send a discovery probe on the selected interface.".to_string()
-                })?;
+                if socket.send_to(frame, target).is_ok() {
+                    any_send_ok = true;
+                }
             }
             next_step += 1;
         }
@@ -664,6 +721,7 @@ pub(crate) fn discover_on_interface(
                     },
                 };
                 let endpoint = SocketAddr::new((*source.ip()).into(), port);
+                let matched_binding = binding_reference.is_some();
                 match candidates.iter_mut().find(|item| item.endpoint == endpoint) {
                     // An authenticated reply upgrades a candidate first seen unverified.
                     Some(existing) if existing.binding_reference.is_none() => {
@@ -680,6 +738,9 @@ pub(crate) fn discover_on_interface(
                         }
                     }
                 }
+                if stop_on_single_binding_match && bindings.len() == 1 && matched_binding {
+                    break;
+                }
             }
             Err(error) if is_poll_timeout(&error) => {}
             Err(_) if cancellation.is_cancelled() => {
@@ -692,6 +753,9 @@ pub(crate) fn discover_on_interface(
         }
     }
     if candidates.is_empty() {
+        if !any_send_ok && !schedule.is_empty() {
+            return Err("Unable to send a discovery probe on the selected interface.".into());
+        }
         return Err("所选网卡未搜索到 AnPod Receiver；设备可能离线、不在同一局域网，或尚未启动无线接收服务。".into());
     }
     Ok(candidates)

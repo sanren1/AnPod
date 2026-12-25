@@ -59,6 +59,7 @@ struct NativeFns {
     start: unsafe extern "C" fn() -> i32,
     set_pcm_callback: Option<unsafe extern "C" fn(Option<PcmCallback>, *mut c_void) -> i32>,
     get_pcm_format: Option<unsafe extern "C" fn(*mut u32, *mut u16) -> i32>,
+    get_active_period_frames: Option<unsafe extern "C" fn(*mut u32) -> i32>,
     v2: Option<NativeV2Fns>,
     v2_incomplete: bool,
     set_stream: unsafe extern "C" fn(i32),
@@ -226,6 +227,10 @@ impl NativeFns {
             .get::<unsafe extern "C" fn(*mut u32, *mut u16) -> i32>(b"AudioCapture_GetPcmFormat\0")
             .ok()
             .map(|symbol| *symbol);
+        let get_active_period_frames = library
+            .get::<unsafe extern "C" fn(*mut u32) -> i32>(b"AudioCapture_GetActivePeriodFrames\0")
+            .ok()
+            .map(|symbol| *symbol);
         let get_capabilities_v2 = library
             .get::<unsafe extern "C" fn(*mut CapabilitiesV2) -> i32>(
                 b"AudioCapture_GetCapabilitiesV2\0",
@@ -272,6 +277,7 @@ impl NativeFns {
             start: sym!("AudioCapture_Start", unsafe extern "C" fn() -> i32),
             set_pcm_callback,
             get_pcm_format,
+            get_active_period_frames,
             v2,
             v2_incomplete,
             set_stream: sym!(
@@ -335,6 +341,23 @@ impl NativeFns {
             sample_rate,
             channels,
         })
+    }
+
+    fn log_active_period(&self, mode: &str, sample_rate: u32) {
+        let Some(get_period) = self.get_active_period_frames else {
+            return;
+        };
+        let mut frames = 0u32;
+        if unsafe { get_period(&mut frames) } != 0 && frames > 0 && sample_rate > 0 {
+            let period_ms = (frames as f64 * 1000.0) / sample_rate as f64;
+            crate::applog::info(
+                "audio",
+                "wasapi.active_period",
+                format_args!(
+                    "mode={mode} sample_rate={sample_rate} period_frames={frames} period_ms={period_ms:.2}"
+                ),
+            );
+        }
     }
 
     fn require_v2(&self) -> Result<&NativeV2Fns, String> {
@@ -492,6 +515,7 @@ impl AudioActor {
                                         if unsafe { (native.start)() } == 0 {
                                             return Err(native.describe_error("无法开始 PCM sink 采集"));
                                         }
+                                        native.log_active_period("pcm16", format.sample_rate);
                                         Ok(())
                                     })
                                     .inspect_err(|_| {
@@ -542,6 +566,7 @@ impl AudioActor {
                                             if unsafe { (native.start)() } == 0 {
                                                 return Err(native.describe_error("无法开始 Float32 PCM 采集"));
                                             }
+                                            native.log_active_period("float32", format.capture_sample_rate);
                                             Ok(format)
                                         })
                                         .inspect_err(|_| {

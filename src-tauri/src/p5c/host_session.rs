@@ -73,6 +73,7 @@ impl HostSession {
         let udp_socket = UdpSocket::bind((endpoint.local_address, 0)).map_err(|_| {
             "Unable to bind the P5-C audio socket to the selected interface.".to_string()
         })?;
+        crate::network::configure_audio_udp_socket(&udp_socket);
         let mut tcp = connect_cancellable(endpoint.local_address, endpoint.peer, &cancellation)
             .map_err(|error| if error.kind() == std::io::ErrorKind::AddrNotAvailable {
                 "The selected network interface is no longer available.".to_string()
@@ -174,6 +175,7 @@ impl HostSession {
         let udp_socket = UdpSocket::bind((endpoint.local_address, 0)).map_err(|_| {
             "Unable to bind the P5-C audio socket to the selected interface.".to_string()
         })?;
+        crate::network::configure_audio_udp_socket(&udp_socket);
         let mut tcp = connect_cancellable(endpoint.local_address, endpoint.peer, &cancellation)
             .map_err(|_| {
                 "Receiver endpoint is unavailable on the selected interface.".to_string()
@@ -255,12 +257,33 @@ impl HostSession {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn authenticate_for_profile(
         endpoint: SessionEndpoint,
         binding: &BindingMaterial,
         parameters: AudioParameters,
         profile: HostAudioProfile,
         initial_float_queue: &mut Option<Arc<FloatPcmQueue>>,
+        cancellation: CancellationToken,
+    ) -> Result<Self, String> {
+        Self::authenticate_for_profile_with_v2_hint(
+            endpoint,
+            binding,
+            parameters,
+            profile,
+            initial_float_queue,
+            false,
+            cancellation,
+        )
+    }
+
+    pub(super) fn authenticate_for_profile_with_v2_hint(
+        endpoint: SessionEndpoint,
+        binding: &BindingMaterial,
+        parameters: AudioParameters,
+        profile: HostAudioProfile,
+        initial_float_queue: &mut Option<Arc<FloatPcmQueue>>,
+        v2_confirmed: bool,
         cancellation: CancellationToken,
     ) -> Result<Self, String> {
         let HostAudioProfile::AudioV2(format) = profile else {
@@ -285,6 +308,32 @@ impl HostSession {
                 "Requested authenticated audio profile does not match the session parameters."
                     .into(),
             );
+        }
+
+        if !endpoint.harmony && v2_confirmed {
+            let queue = initial_float_queue
+                .take()
+                .unwrap_or_else(|| Arc::new(FloatPcmQueue::new(format.mode == 1)));
+            match Self::authenticate_v2_on_network(
+                endpoint,
+                binding.duplicate_for_session(),
+                format,
+                queue.clone(),
+                cancellation.clone(),
+            ) {
+                Ok(session) => return Ok(session),
+                Err(error)
+                    if cancellation.is_cancelled()
+                        || error.contains("unavailable on the selected interface") =>
+                {
+                    *initial_float_queue = Some(queue);
+                    return Err(error);
+                }
+                Err(_) => {
+                    // V2 handshake failed on a reachable peer; fall back to the capability probe.
+                    *initial_float_queue = Some(queue);
+                }
+            }
         }
 
         if !endpoint.harmony {
@@ -886,6 +935,10 @@ impl HostSession {
                 info.capability_bits & (CAP_SOURCE_FRAME_LOSS | CAP_SOURCE_SEGMENT_START)
                     == (CAP_SOURCE_FRAME_LOSS | CAP_SOURCE_SEGMENT_START)
             });
+            let send_xor_fec = self
+                .capabilities
+                .as_ref()
+                .is_some_and(|info| info.capability_bits & CAP_UDP_XOR_FEC != 0);
             if let (Some(queue), Some(format)) = (&self.float_queue, self.format_v2) {
                 self.float_sender = Some(FloatUdpSender::spawn_authenticated(
                     remote,
@@ -895,6 +948,7 @@ impl HostSession {
                     format,
                     self.pcm_payload_bytes_sent.clone(),
                     send_loss_ledger,
+                    send_xor_fec,
                 )?);
             } else {
                 self.sender = Some(UdpSender::spawn_authenticated(
@@ -905,6 +959,7 @@ impl HostSession {
                     self.parameters,
                     self.pcm_payload_bytes_sent.clone(),
                     send_loss_ledger,
+                    send_xor_fec,
                 )?);
             }
             Ok(())

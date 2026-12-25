@@ -786,7 +786,7 @@ fn diagnostics_export_keeps_metrics_but_drops_identifiers() {
     }
     assert!(json.contains("\"schemaVersion\":2"));
     assert!(json.contains("\"state\":\"connected\""));
-    assert!(json.contains("\"playbackMode\":\"Balanced\""));
+    assert!(json.contains("\"playbackMode\":\"LowLatency\""));
     assert!(json.contains("\"audioBitrateBps\":1536000"));
     assert!(json.contains("\"loss10sFrames\":10"));
     assert!(json.contains("\"eligible60sFrames\":200"));
@@ -1075,7 +1075,7 @@ fn settings_keep_schema_one_names_and_defaults() {
         value["lastUsbDirectBindingReference"],
         serde_json::Value::Null
     );
-    assert_eq!(value["playbackMode"], "Balanced");
+    assert_eq!(value["playbackMode"], "LowLatency");
     // Legacy settings.json fields (wirelessProtocol / audioBackend) are silently ignored.
     let settings = normalize_settings(
         serde_json::from_value(serde_json::json!({

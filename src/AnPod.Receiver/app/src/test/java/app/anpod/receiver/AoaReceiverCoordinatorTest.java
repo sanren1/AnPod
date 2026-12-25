@@ -226,6 +226,8 @@ public class AoaReceiverCoordinatorTest {
                         P5cControlProtocol.getUnsignedInt(caps.payload, 12) & P5cControlProtocol.CAP_SOURCE_FRAME_LOSS);
                 assertEquals(P5cControlProtocol.CAP_BUFFER_METRICS,
                         P5cControlProtocol.getUnsignedInt(caps.payload, 12) & P5cControlProtocol.CAP_BUFFER_METRICS);
+                assertEquals(P5cControlProtocol.CAP_STREAM_LARGE_FRAMES,
+                        P5cControlProtocol.getUnsignedInt(caps.payload, 12) & P5cControlProtocol.CAP_STREAM_LARGE_FRAMES);
                 assertEquals(transport.isAdbStream() ? P5cControlProtocol.CAP_AUDIO_ADB_STREAM : 0,
                         P5cControlProtocol.getUnsignedInt(caps.payload, 12) & P5cControlProtocol.CAP_AUDIO_ADB_STREAM);
                 assertEquals(transport.isAdbStream() ? 0 : P5cControlProtocol.CAP_AOA_SESSION_RESTART,

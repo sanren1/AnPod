@@ -238,9 +238,27 @@ final class P5cDiscovery implements AutoCloseable {
                     invalidateInterface();
                 }
             } catch (IOException error) {
-                if (!socket.isClosed()) close();
+                if (socket.isClosed() || responseSocket.isClosed()) break;
+                if (!interfaceIsAssigned()) {
+                    invalidateInterface();
+                    break;
+                }
+                logTransientIo(error);
+                try {
+                    Thread.sleep(100L);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
             }
         }
+    }
+
+    private static void logTransientIo(IOException error) {
+        try {
+            java.util.logging.Logger.getLogger("AnPodDiscovery")
+                    .warning("Transient discovery I/O error: " + error.getMessage());
+        } catch (Throwable ignored) { }
     }
 
     private void acceptCandidate(byte[] packet, int offset, InetAddress source) throws IOException {

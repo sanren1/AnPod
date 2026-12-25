@@ -1,6 +1,7 @@
 use crate::protocol::{
     AudioFormatV2, LossInterval, LossLedger, PacketEncoder, PacketType, PcmFormat,
-    HOST_TO_RECEIVER, MAX_DATAGRAM_LEN, MAX_PAYLOAD_LEN,
+    FEC_XOR_DEFAULT_GROUP_SIZE, HOST_TO_RECEIVER, MAX_DATAGRAM_LEN, MAX_FEC_AUDIO_PAYLOAD_LEN,
+    MAX_PAYLOAD_LEN,
 };
 #[cfg(test)]
 use crate::protocol::{PacketDecoder, ProtocolError};
@@ -8,6 +9,7 @@ use crate::timing::CaptureSendTiming;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::{
+    cell::UnsafeCell,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -18,6 +20,7 @@ use std::{
 };
 
 const PCM_QUEUE_CAPACITY: usize = 8;
+const RING_SLOTS: usize = PCM_QUEUE_CAPACITY + 1;
 const MAX_CAPTURE_FRAMES: usize = 4096;
 const FLOAT_QUEUE_CHANNELS: u16 = 2;
 const PCM_CHANNELS: u16 = 2;
@@ -26,6 +29,13 @@ const BALANCED_CAPTURE_QUEUE_MS: u64 = 40;
 const LOW_LATENCY_CAPTURE_QUEUE_MS: u64 = 20;
 const UDP_SEND_ATTEMPTS: usize = 3;
 const SOURCE_DROP_INTERVAL_CAPACITY: usize = 64;
+const PACING_BUDGET_NUMERATOR: u64 = 72;
+const PACING_BUDGET_DENOMINATOR: u64 = 100;
+const MIN_PACING_INTERVAL: Duration = Duration::from_micros(300);
+#[cfg(windows)]
+const UDP_AUDIO_SNDBUF_BYTES: i32 = 256 * 1024;
+#[cfg(windows)]
+const UDP_AUDIO_DSCP_EF_TOS: i32 = 0xB8;
 #[cfg(test)]
 static FAIL_NEXT_UDP_SEND: AtomicBool = AtomicBool::new(false);
 
@@ -43,19 +53,273 @@ pub(crate) struct PcmBlockInfo {
     pub(crate) enqueued_at: Instant,
 }
 
-struct PcmSlot {
-    samples: Box<[i16]>,
-    info: PcmBlockInfo,
+struct RingSlot<T, I> {
+    samples: Box<[T]>,
+    info: I,
 }
 
-struct QueueState {
-    slots: Vec<PcmSlot>,
-    head: usize,
-    len: usize,
-    queued_frames: u64,
+/// Bounded lock-free SPSC ring with safe CAS-based head ownership so the
+/// real-time capture callback never drops audio due to consumer/snapshot locks.
+struct SpscRing<T, I> {
+    slots: Box<[UnsafeCell<RingSlot<T, I>>]>,
+    /// Packed `(read_idx << 1) | busy_bit`. Bit 0 grants exclusive access to
+    /// `slots[(read_idx as usize) % RING_SLOTS]`.
+    head: AtomicU64,
+    write_idx: AtomicU64,
+    queued_frames: AtomicU64,
+    wake_mu: Mutex<()>,
+    wake: Condvar,
+    consumer_waiting: AtomicBool,
+}
+
+// SAFETY: Slot access is strictly partitioned:
+// - Only the single producer writes `slots[write_idx % RING_SLOTS]` when
+//   `write_idx - (head >> 1) < RING_SLOTS`.
+// - `slots[(head >> 1) % RING_SLOTS]` is accessed only by the thread that won
+//   the CAS transitioning `head` from `(r << 1)` to `(r << 1) | 1`.
+unsafe impl<T: Send, I: Send> Send for SpscRing<T, I> {}
+unsafe impl<T: Send, I: Send> Sync for SpscRing<T, I> {}
+
+impl<T: Copy, I: Copy> SpscRing<T, I> {
+    fn new(samples_per_slot: usize, default_sample: T, default_info: I) -> Self {
+        let slots = (0..RING_SLOTS)
+            .map(|_| {
+                UnsafeCell::new(RingSlot {
+                    samples: vec![default_sample; samples_per_slot].into_boxed_slice(),
+                    info: default_info,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            slots,
+            head: AtomicU64::new(0),
+            write_idx: AtomicU64::new(0),
+            queued_frames: AtomicU64::new(0),
+            wake_mu: Mutex::new(()),
+            wake: Condvar::new(),
+            consumer_waiting: AtomicBool::new(false),
+        }
+    }
+
+    fn len(&self) -> usize {
+        let w = self.write_idx.load(Ordering::Acquire);
+        let r = self.head.load(Ordering::Acquire) >> 1;
+        w.saturating_sub(r) as usize
+    }
+
+    fn queued_frames(&self) -> u64 {
+        self.queued_frames.load(Ordering::Acquire)
+    }
+
+    fn notify_all(&self) {
+        let _guard = self.wake_mu.lock();
+        self.wake.notify_all();
+    }
+
+    fn notify_consumer_if_waiting(&self) {
+        if self.consumer_waiting.load(Ordering::SeqCst) {
+            let _guard = self.wake_mu.lock();
+            self.wake.notify_one();
+        }
+    }
+
+    fn evict_for_push(
+        &self,
+        kept_frames: u64,
+        max_queued_frames: u64,
+        max_queue_ms: u64,
+        frame_count_of: impl Fn(&I) -> u32,
+        enqueued_at_of: impl Fn(&I) -> Instant,
+        mut on_evict: impl FnMut(&I),
+    ) {
+        loop {
+            let w = self.write_idx.load(Ordering::Acquire);
+            let h = self.head.load(Ordering::Acquire);
+            if h & 1 != 0 {
+                // Consumer holds the head slot for a short memcpy; never wait
+                // on the real-time capture thread.
+                break;
+            }
+            let r = h >> 1;
+            let len = w.saturating_sub(r) as usize;
+            if len == 0 {
+                break;
+            }
+            if self
+                .head
+                .compare_exchange_weak(h, h | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let info = unsafe { (*self.slots[(r as usize) % RING_SLOTS].get()).info };
+            let expired = enqueued_at_of(&info).elapsed() > Duration::from_millis(max_queue_ms);
+            let over_capacity = len >= PCM_QUEUE_CAPACITY;
+            let over_frames = self
+                .queued_frames
+                .load(Ordering::Acquire)
+                .saturating_add(kept_frames)
+                > max_queued_frames;
+            if expired || over_capacity || over_frames {
+                self.queued_frames
+                    .fetch_sub(frame_count_of(&info) as u64, Ordering::AcqRel);
+                self.head.store((r + 1) << 1, Ordering::Release);
+                on_evict(&info);
+                continue;
+            }
+            self.head.store(r << 1, Ordering::Release);
+            break;
+        }
+    }
+
+    fn push_with(&self, kept_frames: u64, write_slot: impl FnOnce(&mut [T]) -> I) -> bool {
+        let w = self.write_idx.load(Ordering::Relaxed);
+        let r = self.head.load(Ordering::Acquire) >> 1;
+        if w.wrapping_sub(r) >= RING_SLOTS as u64 {
+            return false;
+        }
+        // SAFETY: Only the single producer advances `write_idx`, and `w - r < RING_SLOTS`
+        // guarantees `w % RING_SLOTS` is disjoint from `r % RING_SLOTS` and every live slot.
+        let slot = unsafe { &mut *self.slots[(w as usize) % RING_SLOTS].get() };
+        slot.info = write_slot(&mut slot.samples);
+        self.queued_frames.fetch_add(kept_frames, Ordering::AcqRel);
+        self.write_idx.store(w + 1, Ordering::SeqCst);
+        self.notify_consumer_if_waiting();
+        true
+    }
+
+    fn try_pop(
+        &self,
+        scratch: &mut Vec<T>,
+        max_queue_ms: u64,
+        frame_count_of: impl Fn(&I) -> u32,
+        channels_of: impl Fn(&I) -> u16,
+        enqueued_at_of: impl Fn(&I) -> Instant,
+        mut on_expired: impl FnMut(&I),
+    ) -> Option<(I, Duration)> {
+        loop {
+            let h = self.head.load(Ordering::Acquire);
+            let r = h >> 1;
+            let w = self.write_idx.load(Ordering::Acquire);
+            if r == w {
+                return None;
+            }
+            if h & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .head
+                .compare_exchange_weak(h, h | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            // SAFETY: Exclusive ownership of slot `r` was acquired above.
+            let (info, waited, expired) = unsafe {
+                let slot = &*self.slots[(r as usize) % RING_SLOTS].get();
+                let info = slot.info;
+                let waited = enqueued_at_of(&info).elapsed();
+                let expired = waited > Duration::from_millis(max_queue_ms);
+                if !expired {
+                    let sample_count = frame_count_of(&info) as usize * channels_of(&info) as usize;
+                    scratch.clear();
+                    scratch.extend_from_slice(&slot.samples[..sample_count]);
+                }
+                (info, waited, expired)
+            };
+            self.queued_frames
+                .fetch_sub(frame_count_of(&info) as u64, Ordering::AcqRel);
+            self.head.store((r + 1) << 1, Ordering::Release);
+            if expired {
+                on_expired(&info);
+                continue;
+            }
+            return Some((info, waited));
+        }
+    }
+
+    fn clear(&self, frame_count_of: impl Fn(&I) -> u32) {
+        loop {
+            let h = self.head.load(Ordering::Acquire);
+            let r = h >> 1;
+            let w = self.write_idx.load(Ordering::Acquire);
+            if r == w {
+                break;
+            }
+            if h & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .head
+                .compare_exchange_weak(h, h | 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let frames = unsafe {
+                frame_count_of(&(*self.slots[(r as usize) % RING_SLOTS].get()).info) as u64
+            };
+            self.queued_frames.fetch_sub(frames, Ordering::AcqRel);
+            self.head.store((r + 1) << 1, Ordering::Release);
+        }
+    }
+
+    fn wait_for_data(&self, should_stop: impl Fn() -> bool, deadline: Option<Instant>) -> bool {
+        let guard = match self.wake_mu.lock() {
+            Ok(guard) => guard,
+            Err(_) => return false,
+        };
+        self.consumer_waiting.store(true, Ordering::SeqCst);
+        let empty =
+            (self.head.load(Ordering::Acquire) >> 1) == self.write_idx.load(Ordering::SeqCst);
+        if !empty || should_stop() {
+            self.consumer_waiting.store(false, Ordering::Release);
+            return !should_stop();
+        }
+        let ok = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    false
+                } else {
+                    self.wake.wait_timeout(guard, remaining).is_ok()
+                }
+            }
+            None => self.wake.wait(guard).is_ok(),
+        };
+        self.consumer_waiting.store(false, Ordering::Release);
+        ok
+    }
+
+    #[cfg(test)]
+    fn peek_head_info(&self) -> Option<I> {
+        let h = self.head.load(Ordering::Acquire);
+        let r = h >> 1;
+        let w = self.write_idx.load(Ordering::Acquire);
+        if r == w || h & 1 != 0 {
+            return None;
+        }
+        Some(unsafe { (*self.slots[(r as usize) % RING_SLOTS].get()).info })
+    }
+}
+
+struct LossState {
     drop_intervals: [SourceFrameInterval; SOURCE_DROP_INTERVAL_CAPACITY],
     drop_interval_count: usize,
     drop_tracking_complete: bool,
+}
+
+impl Default for LossState {
+    fn default() -> Self {
+        Self {
+            drop_intervals: [SourceFrameInterval::default(); SOURCE_DROP_INTERVAL_CAPACITY],
+            drop_interval_count: 0,
+            drop_tracking_complete: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -101,6 +365,16 @@ pub(crate) struct LossLedgerTxState {
     snapshot: Option<SourceFrameSnapshot>,
     revision: u64,
     last_sent: Option<Instant>,
+}
+
+impl LossLedgerTxState {
+    pub(crate) fn should_poll_snapshot(&self, segment_generation: u64) -> bool {
+        self.last_sent
+            .is_none_or(|sent| sent.elapsed() >= Duration::from_millis(100))
+            || self
+                .snapshot
+                .is_none_or(|prev| prev.source_segment_generation != segment_generation)
+    }
 }
 
 pub(crate) fn prepare_loss_ledger_payload(
@@ -342,8 +616,8 @@ fn observe_source_capture(
 }
 
 pub struct PcmQueue {
-    state: Mutex<QueueState>,
-    wake: Condvar,
+    ring: SpscRing<i16, PcmBlockInfo>,
+    loss_state: Mutex<LossState>,
     dropped_frames: AtomicU64,
     capture_tail: AtomicU64,
     capture_tail_known: AtomicBool,
@@ -376,26 +650,11 @@ pub(crate) struct FloatPcmBlockInfo {
     pub(crate) enqueued_at: Instant,
 }
 
-struct FloatPcmSlot {
-    samples: Box<[f32]>,
-    info: FloatPcmBlockInfo,
-}
-
-struct FloatQueueState {
-    slots: Vec<FloatPcmSlot>,
-    head: usize,
-    len: usize,
-    queued_frames: u64,
-    drop_intervals: [SourceFrameInterval; SOURCE_DROP_INTERVAL_CAPACITY],
-    drop_interval_count: usize,
-    drop_tracking_complete: bool,
-}
-
 /// Preallocated, bounded Float32 capture queue for the high-precision encoder.
 /// It is deliberately independent of the existing PCM16 sender.
 pub struct FloatPcmQueue {
-    state: Mutex<FloatQueueState>,
-    wake: Condvar,
+    ring: SpscRing<f32, FloatPcmBlockInfo>,
+    loss_state: Mutex<LossState>,
     dropped_frames: AtomicU64,
     capture_tail: AtomicU64,
     capture_tail_known: AtomicBool,
@@ -423,29 +682,16 @@ pub struct FloatPcmQueue {
 impl FloatPcmQueue {
     pub fn new(low_latency: bool) -> Self {
         let samples_per_slot = MAX_CAPTURE_FRAMES * FLOAT_QUEUE_CHANNELS as usize;
-        let slots = (0..PCM_QUEUE_CAPACITY)
-            .map(|_| FloatPcmSlot {
-                samples: vec![0.0; samples_per_slot].into_boxed_slice(),
-                info: FloatPcmBlockInfo {
-                    frame_count: 0,
-                    sample_rate: 0,
-                    channels: FLOAT_QUEUE_CHANNELS,
-                    frame_index: 0,
-                    enqueued_at: Instant::now(),
-                },
-            })
-            .collect();
+        let default_info = FloatPcmBlockInfo {
+            frame_count: 0,
+            sample_rate: 0,
+            channels: FLOAT_QUEUE_CHANNELS,
+            frame_index: 0,
+            enqueued_at: Instant::now(),
+        };
         Self {
-            state: Mutex::new(FloatQueueState {
-                slots,
-                head: 0,
-                len: 0,
-                queued_frames: 0,
-                drop_intervals: [SourceFrameInterval::default(); SOURCE_DROP_INTERVAL_CAPACITY],
-                drop_interval_count: 0,
-                drop_tracking_complete: true,
-            }),
-            wake: Condvar::new(),
+            ring: SpscRing::new(samples_per_slot, 0.0, default_info),
+            loss_state: Mutex::new(LossState::default()),
             dropped_frames: AtomicU64::new(0),
             capture_tail: AtomicU64::new(0),
             capture_tail_known: AtomicBool::new(false),
@@ -489,11 +735,11 @@ impl FloatPcmQueue {
         if self.stopped.load(Ordering::Acquire) {
             return Err("已停止的 Float32 PCM 队列不能重新启动，请创建新队列。".into());
         }
-        let state = self
-            .state
+        let _loss = self
+            .loss_state
             .lock()
             .map_err(|_| "Float32 PCM 队列锁已损坏。")?;
-        if state.len != 0 {
+        if self.ring.len() != 0 {
             return Err("Float32 PCM 队列开始采集后不能更改格式。".into());
         }
         let current = self.sample_rate.load(Ordering::Acquire);
@@ -518,7 +764,7 @@ impl FloatPcmQueue {
         self.dropped_frames.load(Ordering::Relaxed)
     }
     pub(crate) fn end_source_segment(&self) {
-        let Ok(_state) = self.state.lock() else {
+        let Ok(_state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -532,7 +778,7 @@ impl FloatPcmQueue {
     }
 
     pub(crate) fn begin_source_segment(&self) {
-        let Ok(_state) = self.state.lock() else {
+        let Ok(_state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -547,7 +793,7 @@ impl FloatPcmQueue {
     }
 
     pub(crate) fn source_frame_snapshot(&self) -> SourceFrameSnapshot {
-        match self.state.lock() {
+        match self.loss_state.lock() {
             Ok(state) => {
                 let watermarks = stable_source_watermarks(
                     &self.capture_tail,
@@ -586,10 +832,12 @@ impl FloatPcmQueue {
         }
     }
     pub(crate) fn queued_frames(&self) -> u64 {
-        self.state
-            .lock()
-            .map(|state| state.queued_frames)
-            .unwrap_or(0)
+        self.ring.queued_frames()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.ring.len()
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -598,27 +846,13 @@ impl FloatPcmQueue {
 
     pub(crate) fn stop_and_clear(&self) {
         self.stopped.store(true, Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            state.head = 0;
-            state.len = 0;
-            state.queued_frames = 0;
-            for slot in &mut state.slots {
-                slot.samples.fill(0.0);
-            }
-        }
-        self.wake.notify_all();
+        self.ring.clear(|info| info.frame_count);
+        self.ring.notify_all();
     }
 
     pub(crate) fn clear_queued(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.head = 0;
-            state.len = 0;
-            state.queued_frames = 0;
-            for slot in &mut state.slots {
-                slot.samples.fill(0.0);
-            }
-        }
-        self.wake.notify_all();
+        self.ring.clear(|info| info.frame_count);
+        self.ring.notify_all();
     }
 
     pub(crate) fn queue_age_budget(&self) -> Duration {
@@ -642,7 +876,7 @@ impl FloatPcmQueue {
             if self.source_segment_active.load(Ordering::Acquire) {
                 self.mark_source_tracking_lost();
             }
-            self.wake.notify_one();
+            self.ring.notify_consumer_if_waiting();
         }
     }
 
@@ -694,16 +928,6 @@ impl FloatPcmQueue {
             self.add_dropped_at(frame_index, frame_count as u64);
             return false;
         }
-        let mut state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(_)) | Err(TryLockError::WouldBlock) => {
-                self.add_dropped_at(frame_index, frame_count as u64);
-                return false;
-            }
-        };
-        if self.stopped.load(Ordering::Acquire) {
-            return false;
-        }
         let max_queued_frames = (sample_rate as u64 * self.max_queue_ms / 1000).max(1);
         let kept_frames = (frames as u64).min(max_queued_frames) as usize;
         let skipped_frames = frames - kept_frames;
@@ -711,38 +935,35 @@ impl FloatPcmQueue {
             self.add_dropped_at(frame_index, frame_count as u64);
             return false;
         };
-        self.add_dropped_locked(&mut state, frame_index, skipped_frames as u64);
-        while state.len > 0 {
-            let oldest = state.slots[state.head].info;
-            if oldest.enqueued_at.elapsed() <= Duration::from_millis(self.max_queue_ms)
-                && state.len < PCM_QUEUE_CAPACITY
-                && state.queued_frames + kept_frames as u64 <= max_queued_frames
-            {
-                break;
-            }
-            state.queued_frames -= oldest.frame_count as u64;
-            self.add_dropped_locked(&mut state, oldest.frame_index, oldest.frame_count as u64);
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
+        if skipped_frames > 0 {
+            self.add_dropped_at(frame_index, skipped_frames as u64);
         }
-        let index = (state.head + state.len) % PCM_QUEUE_CAPACITY;
-        let slot = &mut state.slots[index];
+        self.ring.evict_for_push(
+            kept_frames as u64,
+            max_queued_frames,
+            self.max_queue_ms,
+            |info| info.frame_count,
+            |info| info.enqueued_at,
+            |oldest| self.add_dropped_at(oldest.frame_index, oldest.frame_count as u64),
+        );
         let sample_count = frames * FLOAT_QUEUE_CHANNELS as usize;
         let source = unsafe { std::slice::from_raw_parts(samples, sample_count) };
         let skipped_samples = skipped_frames * FLOAT_QUEUE_CHANNELS as usize;
         let kept_samples = kept_frames * FLOAT_QUEUE_CHANNELS as usize;
-        slot.samples[..kept_samples].copy_from_slice(&source[skipped_samples..]);
-        slot.info = FloatPcmBlockInfo {
-            frame_count: kept_frames as u32,
-            sample_rate,
-            channels: FLOAT_QUEUE_CHANNELS,
-            frame_index: kept_frame_index,
-            enqueued_at: Instant::now(),
-        };
-        state.len += 1;
-        state.queued_frames += kept_frames as u64;
-        drop(state);
-        self.wake.notify_one();
+        let pushed = self.ring.push_with(kept_frames as u64, |dst| {
+            dst[..kept_samples].copy_from_slice(&source[skipped_samples..]);
+            FloatPcmBlockInfo {
+                frame_count: kept_frames as u32,
+                sample_rate,
+                channels: FLOAT_QUEUE_CHANNELS,
+                frame_index: kept_frame_index,
+                enqueued_at: Instant::now(),
+            }
+        });
+        if !pushed {
+            self.add_dropped_at(kept_frame_index, kept_frames as u64);
+            return false;
+        }
         true
     }
 
@@ -752,20 +973,20 @@ impl FloatPcmQueue {
         }
         if !self.source_segment_active.load(Ordering::Acquire) {
             self.dropped_frames.fetch_add(frames, Ordering::Relaxed);
-            self.wake.notify_one();
+            self.ring.notify_consumer_if_waiting();
             return;
         }
-        match self.state.try_lock() {
+        match self.loss_state.try_lock() {
             Ok(mut guard) => self.add_dropped_locked(&mut guard, start, frames),
             Err(TryLockError::Poisoned(_)) | Err(TryLockError::WouldBlock) => {
                 self.dropped_frames.fetch_add(frames, Ordering::Relaxed);
                 self.mark_source_tracking_lost();
             }
         }
-        self.wake.notify_one();
+        self.ring.notify_consumer_if_waiting();
     }
 
-    fn add_dropped_locked(&self, state: &mut FloatQueueState, start: u64, frames: u64) {
+    fn add_dropped_locked(&self, state: &mut LossState, start: u64, frames: u64) {
         if frames == 0 {
             return;
         }
@@ -804,7 +1025,7 @@ impl FloatPcmQueue {
             self.mark_source_tracking_lost();
             return;
         };
-        let Ok(state) = self.state.lock() else {
+        let Ok(state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -837,27 +1058,26 @@ impl FloatPcmQueue {
     }
     /// Encoder worker consumes blocks into a reusable scratch buffer.
     pub(crate) fn pop_wait(&self, scratch: &mut Vec<f32>) -> Option<FloatPcmBlockInfo> {
-        let mut state = self.state.lock().ok()?;
         loop {
-            while state.len == 0 && !self.stopped.load(Ordering::Acquire) {
-                state = self.wake.wait(state).ok()?;
-            }
-            if self.stopped.load(Ordering::Acquire) || state.len == 0 {
+            if self.stopped.load(Ordering::Acquire) {
                 return None;
             }
-            let index = state.head;
-            let info = state.slots[index].info;
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
-            state.queued_frames -= info.frame_count as u64;
-            if info.enqueued_at.elapsed() > Duration::from_millis(self.max_queue_ms) {
-                self.add_dropped_locked(&mut state, info.frame_index, info.frame_count as u64);
-                continue;
+            if let Some((info, _waited)) = self.ring.try_pop(
+                scratch,
+                self.max_queue_ms,
+                |info| info.frame_count,
+                |info| info.channels,
+                |info| info.enqueued_at,
+                |info| self.add_dropped_at(info.frame_index, info.frame_count as u64),
+            ) {
+                return Some(info);
             }
-            let sample_count = info.frame_count as usize * info.channels as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&state.slots[index].samples[..sample_count]);
-            return Some(info);
+            if !self
+                .ring
+                .wait_for_data(|| self.stopped.load(Ordering::Acquire), None)
+            {
+                return None;
+            }
         }
     }
 
@@ -867,38 +1087,30 @@ impl FloatPcmQueue {
         timeout: Duration,
     ) -> Option<FloatPcmBlockInfo> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().ok()?;
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return None;
             }
-            if state.len == 0 {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return None;
-                }
-                let (next, result) = self.wake.wait_timeout(state, remaining).ok()?;
-                state = next;
-                if result.timed_out() && state.len == 0 {
-                    return None;
-                }
-                continue;
+            if let Some((info, waited)) = self.ring.try_pop(
+                scratch,
+                self.max_queue_ms,
+                |info| info.frame_count,
+                |info| info.channels,
+                |info| info.enqueued_at,
+                |info| self.add_dropped_at(info.frame_index, info.frame_count as u64),
+            ) {
+                self.timing.record_queue_wait(waited);
+                return Some(info);
             }
-            let index = state.head;
-            let info = state.slots[index].info;
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
-            state.queued_frames -= info.frame_count as u64;
-            let waited = info.enqueued_at.elapsed();
-            if waited > Duration::from_millis(self.max_queue_ms) {
-                self.add_dropped_locked(&mut state, info.frame_index, info.frame_count as u64);
-                continue;
+            if Instant::now() >= deadline {
+                return None;
             }
-            self.timing.record_queue_wait(waited);
-            let sample_count = info.frame_count as usize * info.channels as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&state.slots[index].samples[..sample_count]);
-            return Some(info);
+            if !self
+                .ring
+                .wait_for_data(|| self.stopped.load(Ordering::Acquire), Some(deadline))
+            {
+                return None;
+            }
         }
     }
 }
@@ -906,29 +1118,16 @@ impl FloatPcmQueue {
 impl PcmQueue {
     pub fn new() -> Self {
         let samples_per_slot = MAX_CAPTURE_FRAMES * PCM_CHANNELS as usize;
-        let slots = (0..PCM_QUEUE_CAPACITY)
-            .map(|_| PcmSlot {
-                samples: vec![0; samples_per_slot].into_boxed_slice(),
-                info: PcmBlockInfo {
-                    frame_count: 0,
-                    sample_rate: 0,
-                    channels: PCM_CHANNELS,
-                    frame_index: 0,
-                    enqueued_at: Instant::now(),
-                },
-            })
-            .collect();
+        let default_info = PcmBlockInfo {
+            frame_count: 0,
+            sample_rate: 0,
+            channels: PCM_CHANNELS,
+            frame_index: 0,
+            enqueued_at: Instant::now(),
+        };
         Self {
-            state: Mutex::new(QueueState {
-                slots,
-                head: 0,
-                len: 0,
-                queued_frames: 0,
-                drop_intervals: [SourceFrameInterval::default(); SOURCE_DROP_INTERVAL_CAPACITY],
-                drop_interval_count: 0,
-                drop_tracking_complete: true,
-            }),
-            wake: Condvar::new(),
+            ring: SpscRing::new(samples_per_slot, 0, default_info),
+            loss_state: Mutex::new(LossState::default()),
             dropped_frames: AtomicU64::new(0),
             capture_tail: AtomicU64::new(0),
             capture_tail_known: AtomicBool::new(false),
@@ -957,7 +1156,7 @@ impl PcmQueue {
         self.dropped_frames.load(Ordering::Relaxed)
     }
     pub(crate) fn end_source_segment(&self) {
-        let Ok(_state) = self.state.lock() else {
+        let Ok(_state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -971,7 +1170,7 @@ impl PcmQueue {
     }
 
     pub(crate) fn begin_source_segment(&self) {
-        let Ok(_state) = self.state.lock() else {
+        let Ok(_state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -986,7 +1185,7 @@ impl PcmQueue {
     }
 
     pub(crate) fn source_frame_snapshot(&self) -> SourceFrameSnapshot {
-        match self.state.lock() {
+        match self.loss_state.lock() {
             Ok(state) => {
                 let watermarks = stable_source_watermarks(
                     &self.capture_tail,
@@ -1025,10 +1224,7 @@ impl PcmQueue {
         }
     }
     pub(crate) fn queued_frames(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .queued_frames
+        self.ring.queued_frames()
     }
 
     pub(crate) fn for_session(format: PcmFormat, low_latency: bool) -> Self {
@@ -1048,27 +1244,13 @@ impl PcmQueue {
 
     pub(crate) fn stop_and_clear(&self) {
         self.stopped.store(true, Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            state.head = 0;
-            state.len = 0;
-            state.queued_frames = 0;
-            for slot in &mut state.slots {
-                slot.samples.fill(0);
-            }
-        }
-        self.wake.notify_all();
+        self.ring.clear(|info| info.frame_count);
+        self.ring.notify_all();
     }
 
     pub(crate) fn clear_queued(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.head = 0;
-            state.len = 0;
-            state.queued_frames = 0;
-            for slot in &mut state.slots {
-                slot.samples.fill(0);
-            }
-        }
-        self.wake.notify_all();
+        self.ring.clear(|info| info.frame_count);
+        self.ring.notify_all();
     }
 
     pub(crate) fn queue_age_budget(&self) -> Duration {
@@ -1092,7 +1274,7 @@ impl PcmQueue {
             if self.source_segment_active.load(Ordering::Acquire) {
                 self.mark_source_tracking_lost();
             }
-            self.wake.notify_one();
+            self.ring.notify_consumer_if_waiting();
         }
     }
 
@@ -1164,19 +1346,9 @@ impl PcmQueue {
             return false;
         }
         let sample_count = sample_count.unwrap();
-        let mut state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(_)) | Err(TryLockError::WouldBlock) => {
-                self.add_dropped_at(frame_index, frame_count as u64);
-                return false;
-            }
-        };
-        if self.stopped.load(Ordering::Acquire) {
-            return false;
-        }
         let target_channels = match self.target_format {
             Some(format) if format.sample_rate != sample_rate => {
-                self.add_dropped_locked(&mut state, frame_index, frame_count as u64);
+                self.add_dropped_at(frame_index, frame_count as u64);
                 return false;
             }
             Some(format) => format.channels,
@@ -1191,53 +1363,50 @@ impl PcmQueue {
             self.mark_source_tracking_lost();
             return false;
         };
-        self.add_dropped_locked(&mut state, frame_index, skipped_frames as u64);
-        while state.len > 0 {
-            let oldest = state.slots[state.head].info;
-            if oldest.enqueued_at.elapsed() <= Duration::from_millis(self.max_queue_ms)
-                && state.len < PCM_QUEUE_CAPACITY
-                && state.queued_frames + kept_frames as u64 <= max_queued_frames
-            {
-                break;
-            }
-            state.queued_frames -= oldest.frame_count as u64;
-            self.add_dropped_locked(&mut state, oldest.frame_index, oldest.frame_count as u64);
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
+        if skipped_frames > 0 {
+            self.add_dropped_at(frame_index, skipped_frames as u64);
         }
-        let index = (state.head + state.len) % PCM_QUEUE_CAPACITY;
-        let slot = &mut state.slots[index];
+        self.ring.evict_for_push(
+            kept_frames as u64,
+            max_queued_frames,
+            self.max_queue_ms,
+            |info| info.frame_count,
+            |info| info.enqueued_at,
+            |oldest| self.add_dropped_at(oldest.frame_index, oldest.frame_count as u64),
+        );
         // The native pointer is borrowed only for this callback. Copy directly
         // into the slot allocated when the session queue was created.
         let source = unsafe { std::slice::from_raw_parts(samples, sample_count) };
         let source = &source[skipped_frames * channels as usize..];
         let kept_sample_count = kept_frames * target_channels as usize;
-        match (channels, target_channels) {
-            (1, 2) => {
-                for (frame, mono) in source.iter().take(kept_frames).enumerate() {
-                    slot.samples[frame * 2] = *mono;
-                    slot.samples[frame * 2 + 1] = *mono;
+        let pushed = self.ring.push_with(kept_frames as u64, |dst| {
+            match (channels, target_channels) {
+                (1, 2) => {
+                    for (frame, mono) in source.iter().take(kept_frames).enumerate() {
+                        dst[frame * 2] = *mono;
+                        dst[frame * 2 + 1] = *mono;
+                    }
                 }
-            }
-            (2, 1) => {
-                for frame in 0..kept_frames {
-                    slot.samples[frame] =
-                        ((source[frame * 2] as i32 + source[frame * 2 + 1] as i32) / 2) as i16;
+                (2, 1) => {
+                    for frame in 0..kept_frames {
+                        dst[frame] =
+                            ((source[frame * 2] as i32 + source[frame * 2 + 1] as i32) / 2) as i16;
+                    }
                 }
+                _ => dst[..kept_sample_count].copy_from_slice(&source[..kept_sample_count]),
             }
-            _ => slot.samples[..kept_sample_count].copy_from_slice(&source[..kept_sample_count]),
+            PcmBlockInfo {
+                frame_count: kept_frames as u32,
+                sample_rate,
+                channels: target_channels,
+                frame_index: kept_frame_index,
+                enqueued_at,
+            }
+        });
+        if !pushed {
+            self.add_dropped_at(kept_frame_index, kept_frames as u64);
+            return false;
         }
-        slot.info = PcmBlockInfo {
-            frame_count: kept_frames as u32,
-            sample_rate,
-            channels: target_channels,
-            frame_index: kept_frame_index,
-            enqueued_at,
-        };
-        state.len += 1;
-        state.queued_frames += kept_frames as u64;
-        drop(state);
-        self.wake.notify_one();
         true
     }
 
@@ -1247,20 +1416,20 @@ impl PcmQueue {
         }
         if !self.source_segment_active.load(Ordering::Acquire) {
             self.dropped_frames.fetch_add(frames, Ordering::Relaxed);
-            self.wake.notify_one();
+            self.ring.notify_consumer_if_waiting();
             return;
         }
-        match self.state.try_lock() {
+        match self.loss_state.try_lock() {
             Ok(mut guard) => self.add_dropped_locked(&mut guard, start, frames),
             Err(TryLockError::Poisoned(_)) | Err(TryLockError::WouldBlock) => {
                 self.dropped_frames.fetch_add(frames, Ordering::Relaxed);
                 self.mark_source_tracking_lost();
             }
         }
-        self.wake.notify_one();
+        self.ring.notify_consumer_if_waiting();
     }
 
-    fn add_dropped_locked(&self, state: &mut QueueState, start: u64, frames: u64) {
+    fn add_dropped_locked(&self, state: &mut LossState, start: u64, frames: u64) {
         if frames == 0 {
             return;
         }
@@ -1299,7 +1468,7 @@ impl PcmQueue {
             self.mark_source_tracking_lost();
             return;
         };
-        let Ok(state) = self.state.lock() else {
+        let Ok(state) = self.loss_state.lock() else {
             self.mark_source_tracking_lost();
             return;
         };
@@ -1335,31 +1504,24 @@ impl PcmQueue {
         stopping: &AtomicBool,
         scratch: &mut Vec<i16>,
     ) -> Option<PcmBlockInfo> {
-        let mut state = self.state.lock().ok()?;
         loop {
-            while state.len == 0 && !stopping.load(Ordering::Acquire) {
-                state = self
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(20))
-                    .ok()?
-                    .0;
-            }
-            if stopping.load(Ordering::Acquire) || state.len == 0 {
+            if stopping.load(Ordering::Acquire) {
                 return None;
             }
-            let index = state.head;
-            let info = state.slots[index].info;
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
-            state.queued_frames -= info.frame_count as u64;
-            if info.enqueued_at.elapsed() > Duration::from_millis(self.max_queue_ms) {
-                self.add_dropped_locked(&mut state, info.frame_index, info.frame_count as u64);
-                continue;
+            if let Some((info, _waited)) = self.ring.try_pop(
+                scratch,
+                self.max_queue_ms,
+                |info| info.frame_count,
+                |info| info.channels,
+                |info| info.enqueued_at,
+                |info| self.add_dropped_at(info.frame_index, info.frame_count as u64),
+            ) {
+                return Some(info);
             }
-            let sample_count = info.frame_count as usize * info.channels as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&state.slots[index].samples[..sample_count]);
-            return Some(info);
+            let deadline = Instant::now() + Duration::from_millis(20);
+            let _ = self
+                .ring
+                .wait_for_data(|| stopping.load(Ordering::Acquire), Some(deadline));
         }
     }
 
@@ -1369,38 +1531,30 @@ impl PcmQueue {
         timeout: Duration,
     ) -> Option<PcmBlockInfo> {
         let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().ok()?;
         loop {
             if self.stopped.load(Ordering::Acquire) {
                 return None;
             }
-            if state.len == 0 {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return None;
-                }
-                let (next, result) = self.wake.wait_timeout(state, remaining).ok()?;
-                state = next;
-                if result.timed_out() && state.len == 0 {
-                    return None;
-                }
-                continue;
+            if let Some((info, waited)) = self.ring.try_pop(
+                scratch,
+                self.max_queue_ms,
+                |info| info.frame_count,
+                |info| info.channels,
+                |info| info.enqueued_at,
+                |info| self.add_dropped_at(info.frame_index, info.frame_count as u64),
+            ) {
+                self.timing.record_queue_wait(waited);
+                return Some(info);
             }
-            let index = state.head;
-            let info = state.slots[index].info;
-            state.head = (state.head + 1) % PCM_QUEUE_CAPACITY;
-            state.len -= 1;
-            state.queued_frames -= info.frame_count as u64;
-            let waited = info.enqueued_at.elapsed();
-            if waited > Duration::from_millis(self.max_queue_ms) {
-                self.add_dropped_locked(&mut state, info.frame_index, info.frame_count as u64);
-                continue;
+            if Instant::now() >= deadline {
+                return None;
             }
-            self.timing.record_queue_wait(waited);
-            let sample_count = info.frame_count as usize * info.channels as usize;
-            scratch.clear();
-            scratch.extend_from_slice(&state.slots[index].samples[..sample_count]);
-            return Some(info);
+            if !self
+                .ring
+                .wait_for_data(|| self.stopped.load(Ordering::Acquire), Some(deadline))
+            {
+                return None;
+            }
         }
     }
 
@@ -1409,15 +1563,12 @@ impl PcmQueue {
     }
 
     fn wake_worker(&self) {
-        self.wake.notify_all();
+        self.ring.notify_all();
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len
+        self.ring.len()
     }
 }
 
@@ -1477,9 +1628,11 @@ struct FloatSenderSignals {
     expected_queue_stop: Arc<AtomicBool>,
     pcm_payload_bytes_sent: Arc<AtomicU64>,
     send_loss_ledger: bool,
+    send_xor_fec: bool,
 }
 
 impl FloatUdpSender {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_authenticated(
         remote: SocketAddr,
         queue: Arc<FloatPcmQueue>,
@@ -1488,6 +1641,7 @@ impl FloatUdpSender {
         format: AudioFormatV2,
         pcm_payload_bytes_sent: Arc<AtomicU64>,
         send_loss_ledger: bool,
+        send_xor_fec: bool,
     ) -> Result<Self, String> {
         format.encode().map_err(|error| error.to_string())?;
         if !matches!(format.profile, 2..=5)
@@ -1503,6 +1657,7 @@ impl FloatUdpSender {
                 "Unsupported authenticated audio format or UDP source for the native sink.".into(),
             );
         }
+        configure_audio_udp_socket(&socket);
         let stopping = Arc::new(AtomicBool::new(false));
         let expected_queue_stop = Arc::new(AtomicBool::new(false));
         let worker_expected_queue_stop = expected_queue_stop.clone();
@@ -1513,6 +1668,7 @@ impl FloatUdpSender {
             expected_queue_stop: worker_expected_queue_stop,
             pcm_payload_bytes_sent: pcm_payload_bytes_sent.clone(),
             send_loss_ledger,
+            send_xor_fec,
         };
         let worker = thread::Builder::new()
             .name("AnPod local Float32 UDP audio".into())
@@ -1623,6 +1779,100 @@ pub(crate) fn float32_to_le_bytes(sample: f32) -> Result<[u8; 4], &'static str> 
         .ok_or("Float32 PCM contains a non-finite sample.")
 }
 
+struct XorFecGroup {
+    enabled: bool,
+    segment_generation: u64,
+    base_frame_index: u64,
+    next_frame_index: u64,
+    packet_frames: usize,
+    payload_len: usize,
+    count: u8,
+    xor_buf: Vec<u8>,
+    packet_buf: Vec<u8>,
+}
+
+impl XorFecGroup {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            segment_generation: 0,
+            base_frame_index: 0,
+            next_frame_index: 0,
+            packet_frames: 0,
+            payload_len: 0,
+            count: 0,
+            xor_buf: if enabled {
+                Vec::with_capacity(MAX_FEC_AUDIO_PAYLOAD_LEN)
+            } else {
+                Vec::new()
+            },
+            packet_buf: if enabled {
+                Vec::with_capacity(MAX_PAYLOAD_LEN)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.xor_buf.clear();
+    }
+
+    fn push(
+        &mut self,
+        segment_generation: u64,
+        frame_index: u64,
+        packet_frames: usize,
+        payload: &[u8],
+    ) -> Option<(u64, &[u8])> {
+        if !self.enabled
+            || packet_frames == 0
+            || packet_frames > u16::MAX as usize
+            || payload.is_empty()
+            || payload.len() > MAX_FEC_AUDIO_PAYLOAD_LEN
+        {
+            self.reset();
+            return None;
+        }
+        let contiguous = self.count > 0
+            && self.segment_generation == segment_generation
+            && self.next_frame_index == frame_index
+            && self.packet_frames == packet_frames
+            && self.payload_len == payload.len();
+        if !contiguous {
+            self.segment_generation = segment_generation;
+            self.base_frame_index = frame_index;
+            self.next_frame_index = frame_index.checked_add(packet_frames as u64)?;
+            self.packet_frames = packet_frames;
+            self.payload_len = payload.len();
+            self.count = 1;
+            self.xor_buf.clear();
+            self.xor_buf.extend_from_slice(payload);
+            return None;
+        }
+        for (dst, src) in self.xor_buf.iter_mut().zip(payload.iter()) {
+            *dst ^= *src;
+        }
+        self.next_frame_index = frame_index.checked_add(packet_frames as u64)?;
+        self.count += 1;
+        if self.count < FEC_XOR_DEFAULT_GROUP_SIZE {
+            return None;
+        }
+        let base = self.base_frame_index;
+        let pframes = self.packet_frames as u16;
+        let plen = self.payload_len as u16;
+        self.packet_buf.clear();
+        self.packet_buf.extend_from_slice(&base.to_be_bytes());
+        self.packet_buf.extend_from_slice(&pframes.to_be_bytes());
+        self.packet_buf.push(FEC_XOR_DEFAULT_GROUP_SIZE);
+        self.packet_buf.extend_from_slice(&plen.to_be_bytes());
+        self.packet_buf.extend_from_slice(&self.xor_buf);
+        self.reset();
+        Some((base, &self.packet_buf))
+    }
+}
+
 fn send_float_loop(
     socket: UdpSocket,
     remote: SocketAddr,
@@ -1631,31 +1881,40 @@ fn send_float_loop(
     material: UdpSessionMaterial,
     format: AudioFormatV2,
 ) -> Result<NetworkStats, String> {
+    boost_audio_thread_priority();
     let FloatSenderSignals {
         stopping,
         expected_queue_stop,
         pcm_payload_bytes_sent,
         send_loss_ledger,
+        send_xor_fec,
     } = signals;
     let mut encoder =
         PacketEncoder::new_v2(&material.key, material.session_id, HOST_TO_RECEIVER, format)
             .map_err(|error| error.to_string())?;
     let mut stats = NetworkStats::default();
     let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
-    send_packet(
+    let format_payload = format.encode().map_err(|error| error.to_string())?;
+    send_initial_format_packet(
         &socket,
         remote,
         &mut encoder,
-        PacketType::Format,
-        0,
-        &format.encode().map_err(|error| error.to_string())?,
+        &format_payload,
         &mut packet,
+        &stopping,
     )?;
     stats.packets_sent = 1;
     let mut samples = Vec::with_capacity(MAX_CAPTURE_FRAMES * FLOAT_QUEUE_CHANNELS as usize);
-    let mut payload = Vec::with_capacity(MAX_PAYLOAD_LEN);
-    let frames_per_packet = MAX_PAYLOAD_LEN / format.frame_bytes as usize;
+    let max_audio_payload_len = if send_xor_fec {
+        MAX_FEC_AUDIO_PAYLOAD_LEN
+    } else {
+        MAX_PAYLOAD_LEN
+    };
+    let mut payload = Vec::with_capacity(max_audio_payload_len);
+    let frames_per_packet = max_audio_payload_len / format.frame_bytes as usize;
+    let mut fec_group = XorFecGroup::new(send_xor_fec);
     let mut ledger_tx = LossLedgerTxState::default();
+    let pacer = HighResPacer::new();
 
     loop {
         let Some(info) = queue.pop_timeout(&mut samples, Duration::from_millis(20)) else {
@@ -1687,12 +1946,29 @@ fn send_float_loop(
         if samples.len() != frames * info.channels as usize {
             return Err("Float32 queue block length does not match its frame count.".into());
         }
+        let block_segment_generation = queue.source_segment_generation();
+        if send_loss_ledger && ledger_tx.should_poll_snapshot(block_segment_generation) {
+            send_loss_ledger_if_due(
+                &socket,
+                remote,
+                &mut encoder,
+                queue.source_frame_snapshot(),
+                queue.acknowledged_source_revision(),
+                &mut ledger_tx,
+                &mut packet,
+            )?;
+        }
+        let pacing_interval =
+            udp_pacing_interval(remote, frames, frames_per_packet, format.sample_rate);
+        let block_started = Instant::now();
+        let mut packet_index = 0u32;
         let mut offset_frames = 0;
         while offset_frames < frames {
             if stopping.load(Ordering::Acquire) {
                 break;
             }
             if info.enqueued_at.elapsed() > Duration::from_millis(queue.max_queue_ms) {
+                fec_group.reset();
                 let dropped_frames = (frames - offset_frames) as u64;
                 if let Some(start) = info.frame_index.checked_add(offset_frames as u64) {
                     queue.record_dropped_frames(Some(start), dropped_frames);
@@ -1722,18 +1998,7 @@ fn send_float_loop(
                 .checked_add(offset_frames as u64)
                 .ok_or_else(|| "PCM sample frame index exhausted.".to_string())?;
             let segment_generation = queue.source_segment_generation();
-            if send_loss_ledger {
-                send_loss_ledger_if_due(
-                    &socket,
-                    remote,
-                    &mut encoder,
-                    queue.source_frame_snapshot(),
-                    queue.acknowledged_source_revision(),
-                    &mut ledger_tx,
-                    &mut packet,
-                )?;
-            }
-            send_packet_with(
+            match send_packet_with(
                 &mut encoder,
                 PacketType::Audio,
                 frame_index,
@@ -1745,25 +2010,57 @@ fn send_float_loop(
                     queue.timing.record_send(started.elapsed());
                     sent
                 },
-            )?;
-            queue.note_audio_sent(segment_generation, frame_index, packet_frames as u64);
-            if send_loss_ledger {
-                send_loss_ledger_if_due(
-                    &socket,
-                    remote,
-                    &mut encoder,
-                    queue.source_frame_snapshot(),
-                    queue.acknowledged_source_revision(),
-                    &mut ledger_tx,
-                    &mut packet,
-                )?;
+            )? {
+                SendPacketOutcome::Sent => {
+                    queue.note_audio_sent(segment_generation, frame_index, packet_frames as u64);
+                    stats.packets_sent = stats.packets_sent.saturating_add(1);
+                    stats.pcm_payload_bytes_sent = stats
+                        .pcm_payload_bytes_sent
+                        .saturating_add(payload.len() as u64);
+                    pcm_payload_bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    if let Some((base_frame, fec_payload)) =
+                        fec_group.push(segment_generation, frame_index, packet_frames, &payload)
+                    {
+                        if send_packet_with(
+                            &mut encoder,
+                            PacketType::FecXor,
+                            base_frame,
+                            fec_payload,
+                            &mut packet,
+                            |packet| send_datagram(&socket, remote, packet),
+                        )? == SendPacketOutcome::Sent
+                        {
+                            stats.packets_sent = stats.packets_sent.saturating_add(1);
+                        }
+                    }
+                }
+                SendPacketOutcome::DroppedTransient => {
+                    fec_group.reset();
+                    queue.record_dropped_frames(Some(frame_index), packet_frames as u64);
+                }
             }
-            stats.packets_sent = stats.packets_sent.saturating_add(1);
-            stats.pcm_payload_bytes_sent = stats
-                .pcm_payload_bytes_sent
-                .saturating_add(payload.len() as u64);
-            pcm_payload_bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
             offset_frames += packet_frames;
+            packet_index = packet_index.saturating_add(1);
+            if !pacing_interval.is_zero()
+                && offset_frames < frames
+                && !stopping.load(Ordering::Acquire)
+                && info.enqueued_at.elapsed() < Duration::from_millis(queue.max_queue_ms / 2)
+            {
+                let target = block_started + pacing_interval.saturating_mul(packet_index);
+                pacer.pace_until(target, &stopping);
+            }
+        }
+        let end_segment_generation = queue.source_segment_generation();
+        if send_loss_ledger && ledger_tx.should_poll_snapshot(end_segment_generation) {
+            send_loss_ledger_if_due(
+                &socket,
+                remote,
+                &mut encoder,
+                queue.source_frame_snapshot(),
+                queue.acknowledged_source_revision(),
+                &mut ledger_tx,
+                &mut packet,
+            )?;
         }
     }
     if expected_queue_stop.load(Ordering::Acquire) {
@@ -1776,6 +2073,7 @@ fn send_float_loop(
 struct SenderSetup {
     send_format: bool,
     send_loss_ledger: bool,
+    send_xor_fec: bool,
 }
 
 impl UdpSender {
@@ -1799,10 +2097,12 @@ impl UdpSender {
             SenderSetup {
                 send_format: true,
                 send_loss_ledger: false,
+                send_xor_fec: false,
             },
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_authenticated(
         remote: SocketAddr,
         queue: Arc<PcmQueue>,
@@ -1811,6 +2111,7 @@ impl UdpSender {
         parameters: crate::security::AudioParameters,
         pcm_payload_bytes_sent: Arc<AtomicU64>,
         send_loss_ledger: bool,
+        send_xor_fec: bool,
     ) -> Result<Self, String> {
         parameters
             .validate()
@@ -1829,6 +2130,7 @@ impl UdpSender {
             SenderSetup {
                 send_format: true,
                 send_loss_ledger,
+                send_xor_fec,
             },
         )
     }
@@ -1859,6 +2161,7 @@ impl UdpSender {
             SenderSetup {
                 send_format: false,
                 send_loss_ledger: false,
+                send_xor_fec: false,
             },
         )
     }
@@ -1875,6 +2178,7 @@ impl UdpSender {
         let SenderSetup {
             send_format,
             send_loss_ledger,
+            send_xor_fec,
         } = setup;
         if !matches!(format.channels, 1 | 2)
             || format.sample_rate == 0
@@ -1886,6 +2190,7 @@ impl UdpSender {
         {
             return Err("Unsupported PCM format or UDP source for the native sink.".into());
         }
+        configure_audio_udp_socket(&socket);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = stopping.clone();
         let worker_queue = queue.clone();
@@ -1904,6 +2209,7 @@ impl UdpSender {
                     worker_bytes,
                     send_format,
                     send_loss_ledger,
+                    send_xor_fec,
                 )
             })
             .map_err(|error| error.to_string())?;
@@ -1965,7 +2271,9 @@ fn send_loop(
     pcm_payload_bytes_sent: Arc<AtomicU64>,
     send_format: bool,
     send_loss_ledger: bool,
+    send_xor_fec: bool,
 ) -> Result<NetworkStats, String> {
+    boost_audio_thread_priority();
     let mut encoder = PacketEncoder::with_sequence(
         &material.key,
         material.session_id,
@@ -1975,14 +2283,13 @@ fn send_loop(
     let format_payload = format.encode().map_err(|error| error.to_string())?;
     let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
     if send_format {
-        send_packet(
+        send_initial_format_packet(
             &socket,
             remote,
             &mut encoder,
-            PacketType::Format,
-            0,
             &format_payload,
             &mut packet,
+            &stopping,
         )?;
     }
 
@@ -1991,12 +2298,19 @@ fn send_loop(
         pcm_payload_bytes_sent: 0,
     };
     let mut samples = Vec::with_capacity(MAX_CAPTURE_FRAMES * PCM_CHANNELS as usize);
-    let mut payload = Vec::with_capacity(MAX_PAYLOAD_LEN);
+    let max_audio_payload_len = if send_xor_fec {
+        MAX_FEC_AUDIO_PAYLOAD_LEN
+    } else {
+        MAX_PAYLOAD_LEN
+    };
+    let mut payload = Vec::with_capacity(max_audio_payload_len);
     let sample_bytes_per_frame = format.channels as usize * 2;
-    let byte_limited_frames = MAX_PAYLOAD_LEN / sample_bytes_per_frame;
+    let byte_limited_frames = max_audio_payload_len / sample_bytes_per_frame;
     let five_ms_frames = (format.sample_rate as usize / 200).max(1);
     let frames_per_packet = five_ms_frames.min(byte_limited_frames);
+    let mut fec_group = XorFecGroup::new(send_xor_fec);
     let mut ledger_tx = LossLedgerTxState::default();
+    let pacer = HighResPacer::new();
 
     loop {
         let Some(info) = queue.pop_timeout(&mut samples, Duration::from_millis(20)) else {
@@ -2023,9 +2337,29 @@ fn send_loop(
         if samples.len() != frames * info.channels as usize {
             continue;
         }
+        let block_segment_generation = queue.source_segment_generation();
+        if send_loss_ledger && ledger_tx.should_poll_snapshot(block_segment_generation) {
+            send_loss_ledger_if_due(
+                &socket,
+                remote,
+                &mut encoder,
+                queue.source_frame_snapshot(),
+                queue.acknowledged_source_revision(),
+                &mut ledger_tx,
+                &mut packet,
+            )?;
+        }
+        let pacing_interval =
+            udp_pacing_interval(remote, frames, frames_per_packet, format.sample_rate);
+        let block_started = Instant::now();
+        let mut packet_index = 0u32;
         let mut offset_frames = 0;
         while offset_frames < frames {
+            if stopping.load(Ordering::Acquire) {
+                break;
+            }
             if info.enqueued_at.elapsed() > Duration::from_millis(queue.max_queue_ms) {
+                fec_group.reset();
                 let dropped_frames = (frames - offset_frames) as u64;
                 if let Some(start) = info.frame_index.checked_add(offset_frames as u64) {
                     queue.record_dropped_frames(Some(start), dropped_frames);
@@ -2044,7 +2378,7 @@ fn send_loop(
             for sample in &samples[sample_offset..sample_end] {
                 payload.extend_from_slice(&sample.to_le_bytes());
             }
-            if payload.len() > MAX_PAYLOAD_LEN {
+            if payload.len() > max_audio_payload_len {
                 return Err("PCM packet exceeds the datagram limit.".into());
             }
             let frame_index = info
@@ -2052,18 +2386,7 @@ fn send_loop(
                 .checked_add(offset_frames as u64)
                 .ok_or_else(|| "PCM sample frame index exhausted.".to_string())?;
             let segment_generation = queue.source_segment_generation();
-            if send_loss_ledger {
-                send_loss_ledger_if_due(
-                    &socket,
-                    remote,
-                    &mut encoder,
-                    queue.source_frame_snapshot(),
-                    queue.acknowledged_source_revision(),
-                    &mut ledger_tx,
-                    &mut packet,
-                )?;
-            }
-            send_packet_with(
+            match send_packet_with(
                 &mut encoder,
                 PacketType::Audio,
                 frame_index,
@@ -2075,28 +2398,269 @@ fn send_loop(
                     queue.timing.record_send(started.elapsed());
                     sent
                 },
-            )?;
-            queue.note_audio_sent(segment_generation, frame_index, packet_frames as u64);
-            if send_loss_ledger {
-                send_loss_ledger_if_due(
-                    &socket,
-                    remote,
-                    &mut encoder,
-                    queue.source_frame_snapshot(),
-                    queue.acknowledged_source_revision(),
-                    &mut ledger_tx,
-                    &mut packet,
-                )?;
+            )? {
+                SendPacketOutcome::Sent => {
+                    queue.note_audio_sent(segment_generation, frame_index, packet_frames as u64);
+                    stats.packets_sent = stats.packets_sent.saturating_add(1);
+                    stats.pcm_payload_bytes_sent = stats
+                        .pcm_payload_bytes_sent
+                        .saturating_add(payload.len() as u64);
+                    pcm_payload_bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    if let Some((base_frame, fec_payload)) =
+                        fec_group.push(segment_generation, frame_index, packet_frames, &payload)
+                    {
+                        if send_packet_with(
+                            &mut encoder,
+                            PacketType::FecXor,
+                            base_frame,
+                            fec_payload,
+                            &mut packet,
+                            |packet| send_datagram(&socket, remote, packet),
+                        )? == SendPacketOutcome::Sent
+                        {
+                            stats.packets_sent = stats.packets_sent.saturating_add(1);
+                        }
+                    }
+                }
+                SendPacketOutcome::DroppedTransient => {
+                    fec_group.reset();
+                    queue.record_dropped_frames(Some(frame_index), packet_frames as u64);
+                }
             }
-            stats.packets_sent = stats.packets_sent.saturating_add(1);
-            stats.pcm_payload_bytes_sent = stats
-                .pcm_payload_bytes_sent
-                .saturating_add(payload.len() as u64);
-            pcm_payload_bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
             offset_frames += packet_frames;
+            packet_index = packet_index.saturating_add(1);
+            if !pacing_interval.is_zero()
+                && offset_frames < frames
+                && !stopping.load(Ordering::Acquire)
+                && info.enqueued_at.elapsed() < Duration::from_millis(queue.max_queue_ms / 2)
+            {
+                let target = block_started + pacing_interval.saturating_mul(packet_index);
+                pacer.pace_until(target, &stopping);
+            }
+        }
+        let end_segment_generation = queue.source_segment_generation();
+        if send_loss_ledger && ledger_tx.should_poll_snapshot(end_segment_generation) {
+            send_loss_ledger_if_due(
+                &socket,
+                remote,
+                &mut encoder,
+                queue.source_frame_snapshot(),
+                queue.acknowledged_source_revision(),
+                &mut ledger_tx,
+                &mut packet,
+            )?;
         }
     }
     Ok(stats)
+}
+
+const FORMAT_RESEND_COUNT: usize = 2;
+const FORMAT_RESEND_INTERVAL: Duration = Duration::from_millis(2);
+
+fn send_initial_format_packet(
+    socket: &UdpSocket,
+    remote: SocketAddr,
+    encoder: &mut PacketEncoder,
+    format_payload: &[u8],
+    packet: &mut Vec<u8>,
+    stopping: &AtomicBool,
+) -> Result<(), String> {
+    send_packet(
+        socket,
+        remote,
+        encoder,
+        PacketType::Format,
+        0,
+        format_payload,
+        packet,
+    )?;
+    for _ in 0..FORMAT_RESEND_COUNT {
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(FORMAT_RESEND_INTERVAL);
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
+        send_datagram(socket, remote, packet)
+            .map_err(|error| format!("UDP send failed: {error}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SendPacketOutcome {
+    Sent,
+    DroppedTransient,
+}
+
+pub(crate) fn boost_audio_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+pub(crate) fn configure_audio_udp_socket(socket: &UdpSocket) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            setsockopt, IPPROTO_IP, IP_TOS, SOCKET, SOL_SOCKET, SO_SNDBUF,
+        };
+
+        let raw = SOCKET(socket.as_raw_socket() as usize);
+        let bytes = UDP_AUDIO_SNDBUF_BYTES.to_ne_bytes();
+        // Best-effort enlargement of the OS UDP send buffer to absorb short Wi-Fi bursts.
+        unsafe {
+            let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&bytes));
+            let tos = UDP_AUDIO_DSCP_EF_TOS.to_ne_bytes();
+            let _ = setsockopt(raw, IPPROTO_IP.0, IP_TOS, Some(&tos));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = socket;
+}
+
+fn udp_pacing_interval(
+    remote: SocketAddr,
+    frames: usize,
+    frames_per_packet: usize,
+    sample_rate: u32,
+) -> Duration {
+    if remote.ip().is_loopback() || frames == 0 || frames_per_packet == 0 || sample_rate == 0 {
+        return Duration::ZERO;
+    }
+    let packet_count = frames.div_ceil(frames_per_packet);
+    if packet_count <= 1 {
+        return Duration::ZERO;
+    }
+    let block_us = (frames as u64).saturating_mul(1_000_000) / (sample_rate as u64);
+    let budget_us = block_us.saturating_mul(PACING_BUDGET_NUMERATOR) / PACING_BUDGET_DENOMINATOR;
+    let interval_us = budget_us / (packet_count - 1) as u64;
+    let interval = Duration::from_micros(interval_us);
+    if interval < MIN_PACING_INTERVAL {
+        Duration::ZERO
+    } else {
+        interval
+    }
+}
+
+const PACING_SPIN_MARGIN: Duration = Duration::from_micros(400);
+
+#[cfg(windows)]
+struct HighResPacer {
+    timer: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(windows)]
+impl HighResPacer {
+    fn new() -> Self {
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+        };
+        Self { timer }
+    }
+
+    fn pace_until(&self, target: Instant, stopping: &AtomicBool) {
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+
+        // If high-resolution waitable timers are unavailable, skip pacing
+        // rather than falling back to Windows' coarse 15.6 ms sleep quantum.
+        let Some(timer) = self.timer else {
+            return;
+        };
+
+        if stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let remaining = target.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        if let Some(sleep_for) = remaining.checked_sub(PACING_SPIN_MARGIN) {
+            if !sleep_for.is_zero() {
+                let due_100ns = -((sleep_for.as_nanos() / 100).max(1) as i64);
+                let timeout_ms = (sleep_for.as_millis() as u32).saturating_add(5).min(50);
+                let armed = unsafe { SetWaitableTimer(timer, &due_100ns, 0, None, None, false) };
+                if armed.is_ok() {
+                    unsafe {
+                        let _ = WaitForSingleObject(timer, timeout_ms);
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+        while !stopping.load(Ordering::Acquire) {
+            if Instant::now() >= target {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResPacer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(timer);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResPacer;
+
+#[cfg(not(windows))]
+impl HighResPacer {
+    fn new() -> Self {
+        Self
+    }
+
+    fn pace_until(&self, target: Instant, stopping: &AtomicBool) {
+        while !stopping.load(Ordering::Acquire) {
+            let remaining = target.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if remaining > PACING_SPIN_MARGIN {
+                thread::sleep(remaining.saturating_sub(PACING_SPIN_MARGIN));
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+fn is_transient_udp_send_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(10055) {
+        // WSAENOBUFS: transient kernel/driver send buffer exhaustion.
+        return true;
+    }
+    false
 }
 
 fn send_packet(
@@ -2108,14 +2672,18 @@ fn send_packet(
     payload: &[u8],
     packet: &mut Vec<u8>,
 ) -> Result<(), String> {
-    send_packet_with(
+    match send_packet_with(
         encoder,
         packet_type,
         frame_index,
         payload,
         packet,
         |packet| send_datagram(socket, remote, packet),
-    )
+    )? {
+        SendPacketOutcome::Sent => Ok(()),
+        SendPacketOutcome::DroppedTransient if packet_type == PacketType::LossLedger => Ok(()),
+        SendPacketOutcome::DroppedTransient => Err("UDP send retry limit reached.".into()),
+    }
 }
 
 fn send_datagram(socket: &UdpSocket, remote: SocketAddr, packet: &[u8]) -> std::io::Result<usize> {
@@ -2136,25 +2704,24 @@ fn send_packet_with(
     payload: &[u8],
     packet: &mut Vec<u8>,
     mut send: impl FnMut(&[u8]) -> std::io::Result<usize>,
-) -> Result<(), String> {
+) -> Result<SendPacketOutcome, String> {
     for attempt in 0..UDP_SEND_ATTEMPTS {
         // Re-encode each attempt so an ambiguous send error never replays a GCM nonce/ciphertext.
         encoder
             .encode_next_into(packet_type, frame_index, payload, packet)
             .map_err(|error| error.to_string())?;
         match send(packet) {
-            Ok(sent) if sent == packet.len() => return Ok(()),
+            Ok(sent) if sent == packet.len() => return Ok(SendPacketOutcome::Sent),
             Ok(_) => return Err("UDP datagram was not sent atomically.".into()),
-            Err(error)
-                if attempt + 1 < UDP_SEND_ATTEMPTS
-                    && matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {}
+            Err(error) if is_transient_udp_send_error(&error) => {
+                if attempt + 1 == UDP_SEND_ATTEMPTS {
+                    return Ok(SendPacketOutcome::DroppedTransient);
+                }
+            }
             Err(error) => return Err(error.to_string()),
         }
     }
-    Err("UDP send retry limit reached.".into())
+    Ok(SendPacketOutcome::DroppedTransient)
 }
 
 #[cfg(test)]
@@ -2262,7 +2829,7 @@ impl MockReceiver {
                 self.queue.insert(position, packet);
                 Ok(IngestResult::Queued)
             }
-            PacketType::LossLedger => Err(ProtocolError::InvalidFormat),
+            PacketType::LossLedger | PacketType::FecXor => Err(ProtocolError::InvalidFormat),
         }
     }
 
@@ -2302,13 +2869,9 @@ pub(crate) fn verify_capture_queue_bounds() {
     let queue = Arc::new(PcmQueue::for_session(format, false));
     assert!(queue.push_raw(samples.as_ptr(), MAX_CAPTURE_FRAMES as u32, 48_000, 2, 10));
     {
-        let state = queue
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let info = state.slots[state.head].info;
+        let info = queue.ring.peek_head_info().unwrap();
         let kept_frames = 48_000 * BALANCED_CAPTURE_QUEUE_MS as usize / 1000;
-        assert_eq!(state.queued_frames, kept_frames as u64);
+        assert_eq!(queue.queued_frames(), kept_frames as u64);
         assert_eq!(info.frame_count as usize, kept_frames);
         assert_eq!(
             info.frame_index,
@@ -2338,8 +2901,14 @@ pub(crate) fn verify_capture_queue_bounds() {
     let kept_frames = 48_000 * BALANCED_CAPTURE_QUEUE_MS as usize / 1000;
     let first_frame = 10 + MAX_CAPTURE_FRAMES as u64 - kept_frames as u64;
     for index in 0..kept_frames / 240 {
-        let (length, _) = receiver_socket.recv_from(&mut datagram).unwrap();
-        let packet = decoder.open(&datagram[..length]).unwrap();
+        let packet = loop {
+            let (length, _) = receiver_socket.recv_from(&mut datagram).unwrap();
+            match decoder.open(&datagram[..length]) {
+                Ok(packet) => break packet,
+                Err(ProtocolError::Replay) => continue,
+                Err(error) => panic!("unexpected decode error: {error}"),
+            }
+        };
         assert_eq!(packet.header.packet_type, PacketType::Audio);
         assert_eq!(
             packet.header.sample_frame_index,

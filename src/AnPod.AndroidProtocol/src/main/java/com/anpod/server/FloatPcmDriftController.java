@@ -51,6 +51,13 @@ public final class FloatPcmDriftController {
     public synchronized int correctionPpm() { return correctionPpm; }
     public synchronized int resetReason() { return resetReason; }
 
+    /** Pauses drift observation for a minor packet loss/concealment tick without resetting baseline state. */
+    public synchronized void pauseObservation(long nowNanos, long bufferedFrames) {
+        if (bufferedFrames < 0) throw new IllegalArgumentException("negative Float32 waterline");
+        observedFrames = bufferedFrames;
+        lastObservationNanos = nowNanos;
+    }
+
     /** Observe source queue + current block. +1 deletes, -1 inserts, at no more than 1000ppm. */
     public synchronized int observe(long nowNanos, long bufferedFrames, boolean playing,
             boolean discontinuity) {

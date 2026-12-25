@@ -228,6 +228,28 @@ fn classify_read_failure(hresult: i32, cancelled: bool, transferred: u32) -> Rea
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriteFailure {
+    NoProgress,
+    PartialTimeout(usize),
+    Cancelled,
+    Fatal,
+}
+
+fn classify_write_failure(hresult: i32, cancelled: bool, transferred: u32) -> WriteFailure {
+    if is_win32_hresult(hresult, 121) {
+        if transferred == 0 {
+            WriteFailure::NoProgress
+        } else {
+            WriteFailure::PartialTimeout(transferred as usize)
+        }
+    } else if is_win32_hresult(hresult, 995) && cancelled {
+        WriteFailure::Cancelled
+    } else {
+        WriteFailure::Fatal
+    }
+}
+
 fn parse_registered_interface_guids(value_type: u32, bytes: &[u8]) -> io::Result<Vec<String>> {
     if !bytes.len().is_multiple_of(2) {
         return Err(io::Error::new(
@@ -464,17 +486,19 @@ mod windows_backend {
     use windows::Win32::Devices::Usb::{
         UsbdPipeTypeBulk, WinUsb_AbortPipe, WinUsb_ControlTransfer, WinUsb_Free, WinUsb_Initialize,
         WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
-        WinUsb_WritePipe, PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, WINUSB_INTERFACE_HANDLE,
-        WINUSB_PIPE_INFORMATION,
+        WinUsb_WritePipe, PIPE_TRANSFER_TIMEOUT, RAW_IO, USB_INTERFACE_DESCRIPTOR,
+        WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION,
     };
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_OPERATION_ABORTED,
-        ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows::Win32::System::Registry::{RegCloseKey, RegQueryValueExW, HKEY, KEY_QUERY_VALUE};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     const IO_TIMEOUT_MS: u32 = 100;
 
@@ -845,6 +869,7 @@ mod windows_backend {
         file: HANDLE,
         interface: WINUSB_INTERFACE_HANDLE,
         pipes: BulkPipes,
+        write_event: std::sync::Mutex<HANDLE>,
         cancelled: AtomicBool,
     }
 
@@ -855,6 +880,9 @@ mod windows_backend {
 
     impl Drop for WinUsbIo {
         fn drop(&mut self) {
+            if let Ok(event) = self.write_event.get_mut() {
+                let _ = unsafe { CloseHandle(*event) };
+            }
             let _ = unsafe { WinUsb_Free(self.interface) };
             let _ = unsafe { CloseHandle(self.file) };
         }
@@ -895,18 +923,96 @@ mod windows_backend {
         }
 
         fn write_pipe(&self, pipe: u8, input: &[u8]) -> io::Result<usize> {
-            let mut transferred = 0;
+            let event = *self
+                .write_event
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = unsafe { ResetEvent(event) };
+            let overlapped = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            let mut transferred = 0u32;
             let result = unsafe {
-                WinUsb_WritePipe(self.interface, pipe, input, Some(&mut transferred), None)
+                WinUsb_WritePipe(
+                    self.interface,
+                    pipe,
+                    input,
+                    Some(&mut transferred),
+                    Some(&overlapped),
+                )
             };
             if let Err(error) = result {
-                if is_win32_hresult(error.code().0, ERROR_OPERATION_ABORTED.0)
-                    && self.is_cancelled()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "AOA I/O cancelled",
-                    ));
+                if is_win32_hresult(error.code().0, ERROR_IO_PENDING.0) {
+                    let wait = unsafe { WaitForSingleObject(event, IO_TIMEOUT_MS + 50) };
+                    if wait == WAIT_TIMEOUT {
+                        let _ = unsafe { WinUsb_AbortPipe(self.interface, pipe) };
+                        let mut completed = 0u32;
+                        let done = unsafe {
+                            GetOverlappedResult(self.file, &overlapped, &mut completed, true)
+                        };
+                        return match done {
+                            Ok(()) => Ok(completed as usize),
+                            Err(e) => match classify_write_failure(
+                                e.code().0,
+                                self.is_cancelled(),
+                                completed,
+                            ) {
+                                WriteFailure::NoProgress => Ok(0),
+                                WriteFailure::PartialTimeout(written) => Ok(written),
+                                WriteFailure::Cancelled => Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "AOA I/O cancelled",
+                                )),
+                                WriteFailure::Fatal => {
+                                    if is_win32_hresult(e.code().0, 995) && !self.is_cancelled() {
+                                        Ok(completed as usize)
+                                    } else {
+                                        Err(last_error(e, "WinUsb_WritePipe overlapped timeout"))
+                                    }
+                                }
+                            },
+                        };
+                    }
+                    if wait != WAIT_OBJECT_0 {
+                        let _ = unsafe { CancelIoEx(self.file, Some(&overlapped)) };
+                        let mut ignored = 0u32;
+                        let _ = unsafe {
+                            GetOverlappedResult(self.file, &overlapped, &mut ignored, true)
+                        };
+                        return Err(io::Error::other(
+                            "WaitForSingleObject failed for WinUsb_WritePipe",
+                        ));
+                    }
+                    if let Err(e) = unsafe {
+                        GetOverlappedResult(self.file, &overlapped, &mut transferred, false)
+                    } {
+                        match classify_write_failure(e.code().0, self.is_cancelled(), transferred) {
+                            WriteFailure::NoProgress => return Ok(0),
+                            WriteFailure::PartialTimeout(written) => return Ok(written),
+                            WriteFailure::Cancelled => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "AOA I/O cancelled",
+                                ));
+                            }
+                            WriteFailure::Fatal => {
+                                return Err(last_error(e, "GetOverlappedResult(WinUsb_WritePipe)"));
+                            }
+                        }
+                    }
+                    return Ok(transferred as usize);
+                }
+                match classify_write_failure(error.code().0, self.is_cancelled(), transferred) {
+                    WriteFailure::NoProgress => return Ok(0),
+                    WriteFailure::PartialTimeout(written) => return Ok(written),
+                    WriteFailure::Cancelled => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "AOA I/O cancelled",
+                        ));
+                    }
+                    WriteFailure::Fatal => {}
                 }
                 return Err(last_error(error, "WinUsb_WritePipe"));
             }
@@ -1216,10 +1322,19 @@ mod windows_backend {
                 return Err(error);
             }
         };
+        let write_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+            Ok(event) => event,
+            Err(error) => {
+                let _ = unsafe { WinUsb_Free(interface) };
+                let _ = unsafe { CloseHandle(file) };
+                return Err(last_error(error, "create WinUSB overlapped write event"));
+            }
+        };
         let io = Arc::new(WinUsbIo {
             file,
             interface,
             pipes,
+            write_event: std::sync::Mutex::new(write_event),
             cancelled: AtomicBool::new(false),
         });
         for pipe in [pipes.input, pipes.output] {
@@ -1235,6 +1350,17 @@ mod windows_backend {
             }
             .map_err(|error| last_error(error, "set WinUSB transfer timeout"))?;
         }
+        // Best-effort RAW_IO on the bulk OUT pipe when supported by the driver.
+        let raw_io: u8 = 1;
+        let _ = unsafe {
+            WinUsb_SetPipePolicy(
+                io.interface,
+                pipes.output,
+                RAW_IO,
+                std::mem::size_of_val(&raw_io) as u32,
+                (&raw_io as *const u8).cast(),
+            )
+        };
         let io: Arc<dyn PipeIo> = io;
         Ok(AoaStream {
             reader: AoaReader {

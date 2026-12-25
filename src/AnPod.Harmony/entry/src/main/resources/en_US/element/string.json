@@ -250,6 +250,32 @@
     {
       "name": "forget_message",
       "value": "You'll need to pair again to connect."
-    }
+    },
+    {
+      "name": "wireless_relisten",
+      "value": "Listen again"
+    },
+    {
+      "name": "resume_playback",
+      "value": "Resume playback"
+    },
+    { "name": "app_subtitle", "value": "Audio Receiver" },
+    { "name": "switch_mode_title", "value": "Switch connection mode?" },
+    { "name": "switch_mode_message", "value": "Audio is currently active. Switching will disconnect the current session." },
+    { "name": "switch_mode_confirm", "value": "Switch" },
+    { "name": "tap_to_connect", "value": "Tap to connect" },
+    { "name": "pairing_subtitle", "value": "Make sure the 6-digit code matches your PC" },
+    { "name": "pairing_pc_ready", "value": "PC confirmed. Tap Confirm to finish pairing" },
+    { "name": "section_aod", "value": "Always-on Display" },
+    { "name": "section_devices", "value": "Devices" },
+    { "name": "section_aod_appearance", "value": "Appearance" },
+    { "name": "section_aod_metrics", "value": "Status Metrics" },
+    { "name": "paired_count", "value": "%d paired" },
+    { "name": "metric_buffer", "value": "Buffer" },
+    { "name": "metric_rate", "value": "Rate" },
+    { "name": "metric_loss", "value": "Loss" },
+    { "name": "metric_underruns", "value": "Underruns" },
+    { "name": "wired_ready_title", "value": "Wired ready" },
+    { "name": "wireless_idle_title", "value": "Wireless" }
   ]
 }

@@ -197,6 +197,9 @@ ANPOD_API void ANPOD_CALL AudioCapture_ClearLastError(void);
 /* Total PCM payload bytes accepted by successful TCP send calls this session. */
 ANPOD_API uint64_t ANPOD_CALL AudioCapture_GetSentPcmBytes(void);
 
+/* Active WASAPI engine period in frames after Initialize; returns 1 on success. */
+ANPOD_API int ANPOD_CALL AudioCapture_GetActivePeriodFrames(uint32_t* outFrames);
+
 /* Versioned Float32 capture API. GetCaptureFormatV2 requires either legacy or
    V2 initialization; V2 structures accept a larger size for forward-compatible
    tail fields, but require version 2 and at least the known structure size. */

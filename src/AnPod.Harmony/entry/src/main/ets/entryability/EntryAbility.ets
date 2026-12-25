@@ -4,7 +4,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
 import { parseLaunchParams } from '../model/LaunchParams';
-import { ReceiverSession } from '../model/ReceiverSession';
+import { AvPlaybackStatus, ReceiverSession } from '../model/ReceiverSession';
 
 const DOMAIN = 0xA0D0;
 
@@ -12,12 +12,17 @@ export default class EntryAbility extends UIAbility {
   private avSession?: avSession.AVSession;
   private live = false;
   private backgroundHeld = false;
+  private playbackState: avSession.PlaybackState = avSession.PlaybackState.PLAYBACK_STATE_INITIAL;
   private removeAvoidListener?: () => void;
   // Start / end of the background hold run strictly in order.
   private background: Promise<void> = Promise.resolve();
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
-    ReceiverSession.initialize(this.context, { live: () => this.setLive(true), ended: () => this.setLive(false) });
+    ReceiverSession.initialize(this.context, {
+      live: () => this.setLive(true),
+      ended: () => this.setLive(false),
+      playbackState: (state: AvPlaybackStatus) => this.setPlaybackState(state)
+    });
     if (parseLaunchParams(want.parameters) === undefined) {
       ReceiverSession.restore();
     } else {
@@ -92,6 +97,29 @@ export default class EntryAbility extends UIAbility {
     this.background = this.background.then(() => live ? this.holdBackground() : this.releaseBackground());
   }
 
+  private setPlaybackState(state: AvPlaybackStatus): void {
+    const next = state === 'playing' ? avSession.PlaybackState.PLAYBACK_STATE_PLAY :
+      state === 'paused' ? avSession.PlaybackState.PLAYBACK_STATE_PAUSE :
+      avSession.PlaybackState.PLAYBACK_STATE_STOP;
+    if (next === this.playbackState) {
+      return;
+    }
+    this.playbackState = next;
+    this.background = this.background.then(() => this.syncPlaybackState());
+  }
+
+  private async syncPlaybackState(): Promise<void> {
+    const session = this.avSession;
+    if (session === undefined) {
+      return;
+    }
+    try {
+      await session.setAVPlaybackState({ state: this.playbackState });
+    } catch (e) {
+      hilog.warn(DOMAIN, 'AnPod', 'setAVPlaybackState: %{public}s', JSON.stringify(e));
+    }
+  }
+
   private async holdBackground(): Promise<void> {
     if (this.backgroundHeld) {
       return;
@@ -102,6 +130,7 @@ export default class EntryAbility extends UIAbility {
         this.avSession = session;
         await session.setAVMetadata({ assetId: 'anpod', title: 'AnPod' });
         await session.activate();
+        await this.syncPlaybackState();
       }
       const agent = await wantAgent.getWantAgent({
         wants: [{ bundleName: this.context.abilityInfo.bundleName, abilityName: this.context.abilityInfo.name }],
@@ -119,6 +148,7 @@ export default class EntryAbility extends UIAbility {
 
   private async releaseBackground(): Promise<void> {
     this.backgroundHeld = false;
+    this.playbackState = avSession.PlaybackState.PLAYBACK_STATE_STOP;
     try {
       await backgroundTaskManager.stopBackgroundRunning(this.context);
     } catch (e) {
@@ -128,6 +158,7 @@ export default class EntryAbility extends UIAbility {
     this.avSession = undefined;
     if (session !== undefined) {
       try {
+        await session.setAVPlaybackState({ state: avSession.PlaybackState.PLAYBACK_STATE_STOP });
         await session.deactivate();
         await session.destroy();
       } catch (e) {

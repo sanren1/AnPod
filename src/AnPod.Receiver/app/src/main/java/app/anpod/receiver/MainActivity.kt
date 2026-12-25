@@ -27,7 +27,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,12 +39,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -70,8 +76,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -811,8 +819,8 @@ private fun ReceiverScreen(
         connectionChoice, snapshot?.connectionMethod, selectionLocked
     )
     val canPerformAction = action != PrimaryAction.DISABLED && when (action) {
-        PrimaryAction.CONNECT_USB_DIRECT -> usbDirectSupported && usbAccessoryFeatureAvailable && serviceConnected
-        PrimaryAction.CONNECT_WIFI -> serviceConnected
+        PrimaryAction.CONNECT_USB_DIRECT -> bound && usbDirectSupported && usbAccessoryFeatureAvailable && serviceConnected
+        PrimaryAction.CONNECT_WIFI -> bound && serviceConnected
         PrimaryAction.WAIT_ADB -> false
         PrimaryAction.CANCEL_USB_PERMISSION, PrimaryAction.CANCEL_PENDING_CONNECTION -> true
         PrimaryAction.STOP_RECEIVER, PrimaryAction.STOP_BACKGROUND_STANDBY -> serviceConnected
@@ -824,8 +832,8 @@ private fun ReceiverScreen(
             modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 20.dp),
         ) {
-            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.padding(top = 28.dp, bottom = 14.dp))
+            Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(top = 16.dp, bottom = 12.dp))
             Column(
                 modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(bottom = 24.dp),
@@ -834,24 +842,42 @@ private fun ReceiverScreen(
 
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        stateLabel(snapshot, connectionPending, needsAttention, usbPermissionPending),
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                    )
+                    val statusDotColor = when {
+                        needsAttention -> MaterialTheme.colorScheme.error
+                        snapshot?.serviceState in setOf("streaming", "receiverRunning", "authenticated") -> MaterialTheme.colorScheme.primary
+                        connectionPending || usbPermissionPending -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.outline
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(statusDotColor))
+                        Text(
+                            stateLabel(snapshot, connectionPending, needsAttention, usbPermissionPending),
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                        )
+                    }
                     if (snapshot?.serviceState in setOf("authenticated", "receiverRunning", "streaming", "paused")) snapshot?.let {
+                        val engineSuffix = if (it.actualOutputEngine.isNotEmpty()) {
+                            val xrunPart = if (it.oboeXrunCount > 0) " · XRun ${it.oboeXrunCount}" else ""
+                            " · ${it.actualOutputEngine}$xrunPart"
+                        } else ""
                         Text(stringResource(R.string.actual_connection,
-                            stringResource(actualConnectionLabel(it.connectionMethod))),
-                            style = MaterialTheme.typography.bodyMedium)
+                            stringResource(actualConnectionLabel(it.connectionMethod))) + engineSuffix,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     val statusHint = when {
-                        connectionChoice == ConnectionChoice.USB_ADB && !needsAttention && !receiverActive &&
-                                !backgroundStandbyEnabled && !connectionPending -> null
+                        snapshot != null && !bound && !needsAttention && !receiverActive &&
+                                !backgroundStandbyEnabled && !connectionPending ->
+                            stringResource(R.string.next_step_pair_first)
                         snapshot == null || needsAttention || receiverActive || backgroundStandbyEnabled || connectionPending ->
                             nextStep(snapshot, bound, connectionPending, diagnostic, interfaces.isEmpty(),
                                 networkChoiceNeeded, notificationPermissionDenied)
-                        else -> connectionChoice.descriptionResource()?.let { stringResource(it) }
+                        else -> null
                     }
                     statusHint?.let {
                         Text(it, style = MaterialTheme.typography.bodyMedium,
@@ -863,7 +889,7 @@ private fun ReceiverScreen(
                             onClick = { errorDetailsExpanded = !errorDetailsExpanded },
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
-                            Text(stringResource(R.string.show_error_details))
+                            Text("${stringResource(R.string.show_error_details)} ${if (errorDetailsExpanded) "▴" else "▾"}")
                         }
                         if (errorDetailsExpanded) {
                             Text(diagnostic, style = MaterialTheme.typography.bodySmall,
@@ -902,29 +928,80 @@ private fun ReceiverScreen(
                         }
                     }
                     displayedConnectionChoice?.descriptionResource()?.let {
-                        Text(stringResource(it), style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (action != PrimaryAction.WAIT_ADB) {
+                            Text(stringResource(it), style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    Button(
-                        onClick = {
-                            when (action) {
-                                PrimaryAction.CONNECT_USB_DIRECT -> onConnectUsbDirect()
-                                PrimaryAction.WAIT_ADB -> Unit
-                                PrimaryAction.CONNECT_WIFI -> onConnectComputer()
-                                PrimaryAction.CANCEL_USB_PERMISSION -> onCancelUsbPermission()
-                                PrimaryAction.CANCEL_PENDING_CONNECTION -> onCancelPendingConnection()
-                                PrimaryAction.STOP_RECEIVER -> onStop()
-                                PrimaryAction.STOP_BACKGROUND_STANDBY -> onStopBackgroundStandby()
-                                PrimaryAction.DISABLED -> Unit
+                    if (snapshot != null && !bound && !selectionLocked && action != PrimaryAction.WAIT_ADB) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                stringResource(R.string.not_bound_use_usb_first_pairing),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                            )
+                        }
+                    }
+                    if (action == PrimaryAction.WAIT_ADB) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    stringResource(R.string.adb_passive_ready_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    stringResource(R.string.adb_passive_ready_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
                             }
-                        },
-                        enabled = canPerformAction,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                    ) { Text(stringResource(action.labelResource())) }
+                        }
+                    } else {
+                        val isStopOrCancel = action in setOf(
+                            PrimaryAction.STOP_RECEIVER,
+                            PrimaryAction.STOP_BACKGROUND_STANDBY,
+                            PrimaryAction.CANCEL_USB_PERMISSION,
+                            PrimaryAction.CANCEL_PENDING_CONNECTION
+                        )
+                        Button(
+                            onClick = {
+                                when (action) {
+                                    PrimaryAction.CONNECT_USB_DIRECT -> onConnectUsbDirect()
+                                    PrimaryAction.WAIT_ADB -> Unit
+                                    PrimaryAction.CONNECT_WIFI -> onConnectComputer()
+                                    PrimaryAction.CANCEL_USB_PERMISSION -> onCancelUsbPermission()
+                                    PrimaryAction.CANCEL_PENDING_CONNECTION -> onCancelPendingConnection()
+                                    PrimaryAction.STOP_RECEIVER -> onStop()
+                                    PrimaryAction.STOP_BACKGROUND_STANDBY -> onStopBackgroundStandby()
+                                    PrimaryAction.DISABLED -> Unit
+                                }
+                            },
+                            enabled = canPerformAction,
+                            colors = if (isStopOrCancel) ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            ) else ButtonDefaults.buttonColors(),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                        ) { Text(stringResource(action.labelResource())) }
+                    }
                     if (localStatusMessage != null) Text(localStatusMessage,
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (shouldShowUsbDirectGuidance(displayedConnectionChoice, selectionLocked)) {
                         val directNote = when {
+                            snapshot != null && !bound -> 0
                             !usbDirectSupported -> R.string.usb_direct_requires_api24
                             !usbAccessoryFeatureAvailable -> R.string.usb_direct_not_supported
                             !usbDirectAvailable -> R.string.usb_direct_connect_hint
@@ -932,6 +1009,57 @@ private fun ReceiverScreen(
                         }
                         if (directNote != 0) Text(stringResource(directNote),
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (displayedConnectionChoice == ConnectionChoice.WIFI || backgroundStandbyEnabled) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+                        val standbyTitle = stringResource(R.string.background_standby_title)
+                        val canToggleStandby = serviceConnected && (backgroundStandbyEnabled
+                                || (snapshot != null && bound && !running && !connectionPending
+                                && selectedAddress.isNotEmpty() && selectedNetworkAvailable))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                                .toggleable(
+                                    value = backgroundStandbyEnabled,
+                                    enabled = canToggleStandby,
+                                    role = Role.Switch,
+                                    onValueChange = { enabled ->
+                                        if (enabled) onStartBackgroundStandby() else onStopBackgroundStandby()
+                                    }
+                                )
+                                .padding(vertical = 4.dp)
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(standbyTitle, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    backgroundStandbyStatus(snapshot, bound, running, connectionPending),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = backgroundStandbyEnabled,
+                                enabled = canToggleStandby,
+                                onCheckedChange = null,
+                                modifier = Modifier.semantics { contentDescription = standbyTitle }
+                            )
+                        }
+                        if (snapshot?.backgroundListenerState != "pending"
+                                && (backgroundStandbyEnabled || snapshot?.backgroundGrantKind in setOf("eightHours", "untilRevoked"))) {
+                            Text(
+                                backgroundGrantStatus(snapshot),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (snapshot?.backgroundAuthorizationError?.isNotEmpty() == true) {
+                            Text(
+                                stringResource(R.string.background_authorization_failed),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                     if (connectionChoice == ConnectionChoice.WIFI && !running && (networkChoiceNeeded || interfaces.isEmpty())) {
                         Text(stringResource(R.string.network_recovery_title), style = MaterialTheme.typography.titleSmall)
@@ -949,11 +1077,18 @@ private fun ReceiverScreen(
 
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val aodToggleDescription = stringResource(R.string.aod_toggle)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .toggleable(
+                                value = aodEnabled,
+                                role = Role.Switch,
+                                onValueChange = onToggleAod
+                            )
+                            .padding(vertical = 4.dp)
                     ) {
-                        val aodToggleDescription = stringResource(R.string.aod_toggle)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(stringResource(R.string.aod_title), style = MaterialTheme.typography.titleMedium)
                             Text(
@@ -964,7 +1099,7 @@ private fun ReceiverScreen(
                         }
                         Switch(
                             checked = aodEnabled,
-                            onCheckedChange = onToggleAod,
+                            onCheckedChange = null,
                             modifier = Modifier.semantics {
                                 contentDescription = aodToggleDescription
                             }
@@ -1007,23 +1142,33 @@ private fun ReceiverScreen(
 
             Card(colors = methodCardColor) {
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val standbyShownInConnectionCard = displayedConnectionChoice == ConnectionChoice.WIFI || backgroundStandbyEnabled
                     TextButton(onClick = { otherSettingsExpanded = !otherSettingsExpanded },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Text(stringResource(if (otherSettingsExpanded) R.string.hide_other_settings else R.string.other_settings))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(stringResource(if (otherSettingsExpanded) R.string.hide_other_settings else R.string.other_settings))
+                            Text(if (otherSettingsExpanded) "▴" else "▾")
+                        }
                     }
                     AnimatedVisibility(visible = otherSettingsExpanded) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(stringResource(R.string.background_standby_title), style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                backgroundStandbyStatus(snapshot, bound, running, connectionPending),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (snapshot?.backgroundListenerState != "pending") {
-                                Text(backgroundGrantStatus(snapshot), style = MaterialTheme.typography.bodyMedium)
-                            }
-                            if (snapshot?.backgroundAuthorizationError?.isNotEmpty() == true) {
-                                Text(stringResource(R.string.background_authorization_failed), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                            if (!standbyShownInConnectionCard) {
+                                Text(stringResource(R.string.background_standby_title), style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    backgroundStandbyStatus(snapshot, bound, running, connectionPending),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (snapshot?.backgroundListenerState != "pending") {
+                                    Text(backgroundGrantStatus(snapshot), style = MaterialTheme.typography.bodyMedium)
+                                }
+                                if (snapshot?.backgroundAuthorizationError?.isNotEmpty() == true) {
+                                    Text(stringResource(R.string.background_authorization_failed), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+                                }
                             }
                             if (connectionChoice != ConnectionChoice.WIFI && !running && !selectedNetworkAvailable) {
                                 Text(stringResource(R.string.network_recovery_title), style = MaterialTheme.typography.titleSmall)
@@ -1057,11 +1202,13 @@ private fun ReceiverScreen(
                                     }
                                 }
                                 snapshot != null && bound && !running && !connectionPending -> {
-                                    TextButton(
-                                        onClick = onStartBackgroundStandby,
-                                        enabled = selectedAddress.isNotEmpty() && interfaces.any { it.address == selectedAddress && it.prefixLength == selectedPrefix },
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                                    ) { Text(stringResource(R.string.start_background_standby)) }
+                                    if (!standbyShownInConnectionCard) {
+                                        TextButton(
+                                            onClick = onStartBackgroundStandby,
+                                            enabled = selectedAddress.isNotEmpty() && interfaces.any { it.address == selectedAddress && it.prefixLength == selectedPrefix },
+                                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                        ) { Text(stringResource(R.string.start_background_standby)) }
+                                    }
                                     if (snapshot.canRevokeBackgroundTrust
                                         && snapshot.backgroundGrantKind in setOf("eightHours", "untilRevoked")) {
                                         TextButton(
@@ -1072,7 +1219,9 @@ private fun ReceiverScreen(
                                         ) { Text(stringResource(if (snapshot.backgroundGrantKind == "untilRevoked") R.string.revoke_background_trust else R.string.revoke_background_trust_temporary)) }
                                     }
                                 }
-                                else -> Text(stringResource(R.string.background_standby_requires_idle_receiver), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                else -> if (!standbyShownInConnectionCard) {
+                                    Text(stringResource(R.string.background_standby_requires_idle_receiver), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                             }
                             if (bound && snapshot != null && snapshot.bindingFingerprint.isNotEmpty()) {
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))

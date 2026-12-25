@@ -99,6 +99,20 @@ impl AppState {
             }));
         }
         if route == "hdc" {
+            if self.hdc_path().is_none() {
+                return Err("未找到 hdc，无法连接鸿蒙设备。".into());
+            }
+            let settings = self
+                .view
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settings
+                .clone();
+            if hdc_ops::hdc_wired_profile(&settings).is_err() {
+                return Err(
+                    "鸿蒙有线音频仅支持 HiFi 或 Hi-Res 音质，请先在设置中切换音质。".into(),
+                );
+            }
             return Ok(Preflight::new("ready"));
         }
         let Some(version) =

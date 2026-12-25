@@ -89,6 +89,8 @@ final class UdpReceiver implements Runnable, AutoCloseable {
     long droppedFrames() { return ingress.droppedFrames(); }
     long authenticatedAudioPayloadBytes() { return ingress.authenticatedAudioPayloadBytes(); }
     long authenticatedAudioFrames() { return ingress.authenticatedAudioFrames(); }
+    long fecRecoveredPackets() { return ingress.fecRecoveredPackets(); }
+    long fecRecoveredFrames() { return ingress.fecRecoveredFrames(); }
     long appliedLossLedgerRevision() { return ingress.appliedLossLedgerRevision(); }
     AnpdLossLedger.Interval[] lossLedgerIntervals() { return ingress.lossLedgerIntervals(); }
     long lossCaptureTail() { return ingress.lossCaptureTail(); }
@@ -122,6 +124,7 @@ final class UdpReceiver implements Runnable, AutoCloseable {
             case FORMAT: return ProcessResult.FORMAT;
             case AUDIO: return ProcessResult.AUDIO;
             case LOSS_LEDGER: return ProcessResult.LOSS_LEDGER;
+            case FEC: return ProcessResult.FEC;
             case IDENTITY: return ProcessResult.IDENTITY;
             case AUTHENTICATION: return ProcessResult.AUTHENTICATION;
             case REPLAY: return ProcessResult.REPLAY;
@@ -131,6 +134,6 @@ final class UdpReceiver implements Runnable, AutoCloseable {
     }
 
     enum ProcessResult {
-        FORMAT, AUDIO, LOSS_LEDGER, WRONG_PEER, IDENTITY, AUTHENTICATION, REPLAY, FORMAT_REJECTED, HEADER_REJECTED
+        FORMAT, AUDIO, LOSS_LEDGER, FEC, WRONG_PEER, IDENTITY, AUTHENTICATION, REPLAY, FORMAT_REJECTED, HEADER_REJECTED
     }
 }

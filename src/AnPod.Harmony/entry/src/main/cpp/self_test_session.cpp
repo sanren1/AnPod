@@ -532,7 +532,10 @@ bool sessionUserStopSendsResultUserStopped() {
     auto format = *AudioFormatV2::forProfile(4, 0);
     if (!host.handshake(sessionBinding().deriveAdbStream(), format)) return false;
     Bytes info = host.capabilities();
-    if (info.empty() || info[11] != 0 || (capabilityBits(info) & p5c::kCapAudioFloat32) == 0) return false;
+    if (info.empty() || info[11] != 0 || (capabilityBits(info) & p5c::kCapAudioFloat32) == 0 ||
+        (capabilityBits(info) & p5c::kCapStreamLargeFrames) == 0 ||
+        (capabilityBits(info) & p5c::kCapUdpXorFec) != 0)
+        return false;
     const uint8_t zeroPort[2] = {0, 0};
     const uint8_t mode[1] = {format.mode};
     Bytes bind = host.exchange(p5c::kBind, zeroPort);
@@ -673,7 +676,9 @@ bool wirelessNoIntentNotAdvertised() {
     WirelessRun run(std::move(*pair), std::nullopt);
     Bytes info = run.ready();
     bool ok = info.size() == 20 && info[11] == 0 && (capabilityBits(info) & p5c::kCapConnectionIntent) == 0 &&
-              (capabilityBits(info) & p5c::kCapAudioAdbStream) == 0;
+              (capabilityBits(info) & p5c::kCapAudioAdbStream) == 0 &&
+              (capabilityBits(info) & p5c::kCapStreamLargeFrames) == 0 &&
+              (capabilityBits(info) & p5c::kCapUdpXorFec) != 0;
     run.session->stop(false);
     return ok;
 }

@@ -1,8 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { adbTarget, preflight, preflightMessage } from "../preflight";
-import { invokeApp, requiresSetup } from "../appRuntime";
-import type { Device, Snapshot, Panel } from "../appTypes";
+import { listen } from "@tauri-apps/api/event";
+import { adbTarget, harmonyStandardBlocked, preflight, preflightMessage } from "../preflight";
+import { invokeApp, isDesktop, requiresSetup } from "../appRuntime";
+import { strings } from "../strings";
+import type { Device, Snapshot, Panel, ReceiverInstallProgress } from "../appTypes";
 import type { useNetworkWizard } from "./useNetworkWizard";
 import type { useReceiverInstall } from "./useReceiverInstall";
 
@@ -45,6 +47,12 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
 }) {
   const cancellableConnectionStart = useRef(false);
   const connectionStartGeneration = useRef(0);
+  const [setupStageLabel, setSetupStageLabel] = useState("");
+  const installProgressUnlisten = useRef<(() => void) | null>(null);
+  useEffect(() => () => {
+    installProgressUnlisten.current?.();
+    installProgressUnlisten.current = null;
+  }, []);
   const beginStart = () => {
     cancellableConnectionStart.current = true;
     setWorking(true);
@@ -53,6 +61,7 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
   const finishStart = (generation: number) => {
     if (generation !== connectionStartGeneration.current) return;
     cancellableConnectionStart.current = false;
+    setSetupStageLabel("");
     setWorking(false);
   };
   const cancelPendingConnection = async () => {
@@ -63,6 +72,7 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       const cancelled = await invokeApp<Snapshot>("cancel_operation");
       connectionStartGeneration.current++;
       cancellableConnectionStart.current = false;
+      setSetupStageLabel("");
       setWorking(false);
       apply(cancelled);
     } finally { cancelOperationLockRef.current = false; setCancelPending(false); }
@@ -148,6 +158,10 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       openNetworkDialog(); return;
     }
     if (!selected) return;
+    if (harmonyStandardBlocked(selected, snapshot.settings.audioQuality)) {
+      notify(strings.app.harmonyStandardUnsupported);
+      return;
+    }
     const panel = panelRef.current;
     const generation = beginStart();
     try {
@@ -155,14 +169,35 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
       if (connectionStartGeneration.current !== generation || cancelOperationLockRef.current
         || panelRef.current !== panel || currentSerial.current !== selected.serial) return;
       if (usb && check.status === "install") {
-        await invokeApp("receiver_install", {
-          serial: selected.serial,
-          operationId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        });
+        const operationId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        setSetupStageLabel(strings.app.mainSetupInstalling);
+        let stopListening: (() => void) | null = null;
+        if (isDesktop) {
+          try {
+            stopListening = await listen<ReceiverInstallProgress>("anpod://receiver-install-progress", event => {
+              const payload = event.payload;
+              if (payload.operationId !== operationId || payload.serial !== selected.serial) return;
+              if (connectionStartGeneration.current !== generation) return;
+              if (payload.stage === "checking") setSetupStageLabel(strings.app.mainSetupChecking);
+              else if (payload.stage === "transferring") setSetupStageLabel(strings.app.mainSetupInstalling);
+              else if (payload.stage === "verifying") setSetupStageLabel(strings.app.mainSetupVerifying);
+            });
+            installProgressUnlisten.current = stopListening;
+          } catch {
+            stopListening = null;
+          }
+        }
+        try {
+          await invokeApp("receiver_install", { serial: selected.serial, operationId });
+        } finally {
+          stopListening?.();
+          if (installProgressUnlisten.current === stopListening) installProgressUnlisten.current = null;
+        }
         if (connectionStartGeneration.current !== generation || cancelOperationLockRef.current) return;
         check = await preflight(adbTarget(selected));
       }
       if (usb && check.status === "pair") {
+        setSetupStageLabel(strings.app.mainSetupPairing);
         await invokeApp<string>("pair_usb_receiver", { serial: selected.serial });
         refreshBindings();
         if (connectionStartGeneration.current !== generation || cancelOperationLockRef.current) return;
@@ -184,6 +219,7 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
         cancellableConnectionStart.current = false;
         return await openAoaDialog(false, true);
       }
+      setSetupStageLabel(strings.app.connecting);
       const result = await invokeApp<{ success: boolean; message: string; snapshot: Snapshot }>(command, { serial: selected.serial });
       if (connectionStartGeneration.current !== generation) return;
       apply(result.snapshot);
@@ -192,5 +228,5 @@ export function useMainAction({ active, apply, cancelNetworkStart, cancelOperati
     finally { finishStart(generation); }
   };
 
-  return { beginStart, finishStart, cancelPendingConnection, cancellableConnectionStart, connectOnly: () => connect("connect_device_only"), openDirect, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput };
+  return { beginStart, finishStart, cancelPendingConnection, cancellableConnectionStart, connectOnly: () => connect("connect_device_only"), openDirect, connectionStartGeneration, needsFirstSetup, runMainAction, setOutput, setupStageLabel };
 }

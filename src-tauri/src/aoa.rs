@@ -1,7 +1,8 @@
 use std::io::{self, Read, Write};
 
 const HEADER_LEN: usize = 8;
-const MAX_BODY_LEN: usize = 1200;
+pub(crate) const MAX_BODY_LEN: usize = 8250;
+const MAX_CONTROL_BODY_LEN: usize = 1200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -114,7 +115,12 @@ fn validate_body(kind: RecordType, body: &[u8]) -> io::Result<()> {
             }
         }
         RecordType::Control => {
-            if body.len() < 62 || &body[..4] != b"ANPC" || body[4] != 1 || body[6..8] != [0, 0] {
+            if body.len() > MAX_CONTROL_BODY_LEN
+                || body.len() < 62
+                || &body[..4] != b"ANPC"
+                || body[4] != 1
+                || body[6..8] != [0, 0]
+            {
                 return Err(invalid_input("invalid P5-C control body"));
             }
             let payload_len = u16::from_be_bytes([body[28], body[29]]) as usize;

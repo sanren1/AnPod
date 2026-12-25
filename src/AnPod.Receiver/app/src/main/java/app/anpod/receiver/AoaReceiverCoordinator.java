@@ -53,7 +53,7 @@ final class AoaReceiverCoordinator implements AutoCloseable {
     private final long generation;
     private final long helloTimeoutMillis;
     private final TransportTag transport;
-    private final ArrayBlockingQueue<WriteRequest> writes = new ArrayBlockingQueue<>(8);
+    private final ArrayBlockingQueue<WriteRequest> writes = new ArrayBlockingQueue<>(32);
     private final Object lifecycle = new Object();
     private final CountDownLatch terminated = new CountDownLatch(1);
     private final Thread reader;
@@ -303,6 +303,10 @@ final class AoaReceiverCoordinator implements AutoCloseable {
 
     private void readLoop() {
         try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+        } catch (Throwable ignored) {
+        }
+        try {
             if (!playback.isCurrent(ownerId, generation)) throw new IOException("AOA owner generation expired");
             PairingProtocol.SessionKeys sessionKeys = authenticate();
             keys = sessionKeys;
@@ -354,6 +358,7 @@ final class AoaReceiverCoordinator implements AutoCloseable {
                 if (result != AnpdAudioIngress.Result.FORMAT && result != AnpdAudioIngress.Result.AUDIO
                         && result != AnpdAudioIngress.Result.LOSS_LEDGER)
                     throw new IOException("AOA authenticated audio rejected: " + result);
+                lastControlAtNanos = System.nanoTime();
                 continue;
             }
             if (record.type != AnpuRecordCodec.CONTROL) throw new IOException("unexpected AOA record type");
@@ -388,6 +393,7 @@ final class AoaReceiverCoordinator implements AutoCloseable {
                                          | P5cControlProtocol.CAP_SOURCE_SEGMENT_START : 0)
                         | P5cControlProtocol.CAP_PLAYBACK_PROGRESS
                         | P5cControlProtocol.CAP_TERMINAL_CAUSE
+                        | P5cControlProtocol.CAP_STREAM_LARGE_FRAMES
                         | (transport.isAdbStream() ? 0 : P5cControlProtocol.CAP_AOA_SESSION_RESTART);
                 boolean compatible = requestedControl == P5cControlProtocol.MANAGEMENT_CONTROL_MAJOR
                         && requestedAudio == P5cControlProtocol.AUDIO_PROTOCOL_MAJOR

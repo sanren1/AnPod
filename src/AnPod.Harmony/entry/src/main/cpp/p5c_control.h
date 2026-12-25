@@ -31,7 +31,8 @@ inline constexpr uint32_t kCapReceiverUi = 0x1, kCapAuthenticatedStatus = 0x2, k
                           kCapBackgroundTrustManagement = 0x40, kCapAudioV2 = 0x80, kCapTerminalCause = 0x100,
                           kCapAoaSessionRestart = 0x200, kCapAudioFloat32 = 0x400, kCapProgressExt = 0x800,
                           kCapAudioAdbStream = 0x1000, kCapBufferMetrics = 0x2000, kCapSourceFrameLoss = 0x4000,
-                          kCapSourceLossDetails = 0x8000, kCapSourceSegmentStart = 0x10000;
+                          kCapSourceLossDetails = 0x8000, kCapSourceSegmentStart = 0x10000,
+                          kCapStreamLargeFrames = 0x00020000u, kCapUdpXorFec = 0x00040000u;
 
 // ACK result code (RESULT_USER_STOPPED in the Java coordinators).
 inline constexpr uint8_t kResultUserStopped = 3;

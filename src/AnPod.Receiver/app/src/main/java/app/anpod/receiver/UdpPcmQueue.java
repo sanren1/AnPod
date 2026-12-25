@@ -19,7 +19,7 @@ final class UdpPcmQueue {
     private static final int STEP_MS = 5;
     private static final int GROWTH_STEP_MS = 10;
     private static final int FADE_MS = 3;
-    private static final long STABLE_DECAY_NS = 10_000_000_000L;
+    private static final long STABLE_DECAY_NS = 3_000_000_000L;
     private static final long JITTER_HYSTERESIS_NS = 2_000_000L;
 
     interface NanoClock { long nowNanos(); }
@@ -28,6 +28,7 @@ final class UdpPcmQueue {
     private final ArrayList<AudioPacket> packets = new ArrayList<>(CAPACITY_PACKETS);
     private final PairingProtocol.AudioParameters expectedParameters;
     private final boolean lowLatency;
+    private final int initialTargetOverrideMs;
     private final NanoClock clock;
     private UdpPacketDecoder.Format format;
     private volatile boolean hasAuthenticatedAudio;
@@ -64,7 +65,7 @@ final class UdpPcmQueue {
     private long gapWaitFrame;
     private long gapDeadlineNanos;
     private boolean fadeNext;
-    private byte[] lastRealPayload;
+    private final byte[] lastRealTail = new byte[UdpPacketDecoder.MAX_PLAINTEXT_BYTES];
     private int lastRealFrameCount;
     private long plcEvents;
     private long plcRepeatedFrames;
@@ -85,6 +86,7 @@ final class UdpPcmQueue {
     UdpPcmQueue(PairingProtocol.AudioParameters expectedParameters, String playbackMode, NanoClock clock) {
         this.expectedParameters = expectedParameters;
         lowLatency = "lowlatency".equalsIgnoreCase(playbackMode);
+        initialTargetOverrideMs = 0;
         this.clock = clock;
         if (expectedParameters != null) {
             format = new UdpPacketDecoder.Format(expectedParameters.sampleRate, expectedParameters.channels);
@@ -93,8 +95,13 @@ final class UdpPcmQueue {
     }
 
     UdpPcmQueue(int sampleRate, int channels, String playbackMode) {
+        this(sampleRate, channels, playbackMode, 0);
+    }
+
+    UdpPcmQueue(int sampleRate, int channels, String playbackMode, int initialTargetMs) {
         expectedParameters = null;
         lowLatency = "lowlatency".equalsIgnoreCase(playbackMode);
+        initialTargetOverrideMs = initialTargetMs;
         clock = SYSTEM_CLOCK;
         format = new UdpPacketDecoder.Format(sampleRate, channels);
         updateBudget(sampleRate);
@@ -145,6 +152,20 @@ final class UdpPcmQueue {
         acceptAt(packet, decoder, clock.nowNanos(), true);
     }
 
+    synchronized boolean acceptRecovered(long frameIndex, byte[] payload) {
+        return acceptRecoveredAt(frameIndex, payload, clock.nowNanos());
+    }
+
+    synchronized boolean acceptRecoveredAt(long frameIndex, byte[] payload, long now) {
+        if (stopped || paused || format == null || payload == null || payload.length == 0) return false;
+        int frameBytes = format.channels * 2;
+        if (payload.length % frameBytes != 0) return false;
+        int frameCount = payload.length / frameBytes;
+        long frameEnd = frameIndex + frameCount;
+        if (Long.compareUnsigned(frameEnd, frameIndex) <= 0) return false;
+        return enqueueAudio(0L, frameIndex, frameCount, frameEnd, payload, now, false);
+    }
+
     private void acceptAt(UdpPacketDecoder.Packet packet, UdpPacketDecoder decoder, long now, boolean lockedV2)
             throws UdpPacketDecoder.ProtocolException {
         if (stopped) throw new UdpPacketDecoder.ProtocolException(UdpPacketDecoder.ProtocolException.AUDIO);
@@ -183,29 +204,33 @@ final class UdpPcmQueue {
             throw new UdpPacketDecoder.ProtocolException(UdpPacketDecoder.ProtocolException.FORMAT);
 
         decoder.commit(packet.sequence);
+        enqueueAudio(packet.sequence, packet.sampleFrameIndex, frameCount, frameEnd, packet.payload, now, true);
+    }
+
+    private boolean enqueueAudio(long sequence, long frameIndex, int frameCount, long frameEnd,
+            byte[] payload, long now, boolean updateJitter) {
         acceptedAudioFrames += frameCount;
-        audioPayloadBytes += packet.payload.length;
+        audioPayloadBytes += payload.length;
         lastAuthenticatedAudioAtNanos = now;
         hasAuthenticatedAudio = true;
         if (paused) {
             droppedFrames += frameCount;
             advancePlayoutFrame(frameEnd);
-            return;
+            return false;
         }
-        if (hasPlayoutFrame && Long.compareUnsigned(packet.sampleFrameIndex, playoutFrame) < 0) {
+        if (hasPlayoutFrame && Long.compareUnsigned(frameIndex, playoutFrame) < 0) {
             droppedFrames += frameCount;
             if (Long.compareUnsigned(frameEnd, playoutFrame) > 0) {
                 noteReceiverDrop(playoutFrame, (int) (frameEnd - playoutFrame));
                 advancePlayoutFrame(frameEnd);
                 markDiscontinuity();
             }
-            return;
+            return false;
         }
 
         expireStalePackets(now);
         discardBehindWatermark();
-        AudioPacket audio = new AudioPacket(packet.sequence, packet.sampleFrameIndex, frameCount,
-                packet.payload, now);
+        AudioPacket audio = new AudioPacket(sequence, frameIndex, frameCount, payload, now);
         int insertAt = 0;
         while (insertAt < packets.size()
                 && Long.compareUnsigned(packets.get(insertAt).frameIndex, audio.frameIndex) < 0) insertAt++;
@@ -216,7 +241,7 @@ final class UdpPcmQueue {
             long existingEnd = existing.frameIndex + existing.frameCount;
             if (Long.compareUnsigned(frameEnd, existingEnd) > 0)
                 noteReceiverDropUncovered(existingEnd, frameEnd);
-            return;
+            return false;
         }
         int evictions = 0;
         long remainingFrames = queuedFrames;
@@ -227,9 +252,9 @@ final class UdpPcmQueue {
                 || queuedFrames + frameCount > maxQueuedFrames;
         if (needsEviction && insertAt == 0 && !packets.isEmpty()) {
             droppedFrames += frameCount;
-            noteReceiverDrop(packet.sampleFrameIndex, frameCount);
+            noteReceiverDrop(frameIndex, frameCount);
             expiredFrames += frameCount;
-            return;
+            return false;
         }
         while (remainingPackets > 0 && (remainingPackets >= CAPACITY_PACKETS
                 || remainingFrames + frameCount > maxQueuedFrames)) {
@@ -246,9 +271,9 @@ final class UdpPcmQueue {
                 || (evictions > 0 && predictedWatermarkSet
                         && Long.compareUnsigned(audio.frameIndex, predictedWatermark) < 0)) {
             droppedFrames += frameCount;
-            noteReceiverDrop(packet.sampleFrameIndex, frameCount);
+            noteReceiverDrop(frameIndex, frameCount);
             expiredFrames += frameCount;
-            return;
+            return false;
         }
         int insertionAfterEvictions = Math.max(0, insertAt - evictions);
         int previousIndex = evictions + insertionAfterEvictions - 1;
@@ -259,7 +284,7 @@ final class UdpPcmQueue {
                         packets.get(nextIndex).frameIndex) > 0)) {
             droppedFrames += frameCount;
             noteReceiverDropUncovered(audio.frameIndex, frameEnd);
-            return;
+            return false;
         }
         for (int i = 0; i < evictions; i++) {
             AudioPacket stale = packets.remove(0);
@@ -273,20 +298,21 @@ final class UdpPcmQueue {
         if ((hasPlayoutFrame && Long.compareUnsigned(audio.frameIndex, playoutFrame) < 0)
                 || queuedFrames + frameCount > maxQueuedFrames) {
             droppedFrames += frameCount;
-            noteReceiverDrop(packet.sampleFrameIndex, frameCount);
+            noteReceiverDrop(frameIndex, frameCount);
             expiredFrames += frameCount;
             long end = audio.frameIndex + frameCount;
             boolean future = !hasPlayoutFrame || Long.compareUnsigned(end, playoutFrame) > 0;
             advancePlayoutFrame(end);
             if (future) markDiscontinuity();
-            return;
+            return false;
         }
         boolean wasEmpty = packets.isEmpty();
         packets.add(insertAt, audio);
         queuedFrames += frameCount;
-        updateJitterTarget(audio, now);
+        if (updateJitter) updateJitterTarget(audio, now);
         if (rebuffering && wasEmpty) rebufferDeadlineNanos = now + waitBudgetNanos;
         notifyAll();
+        return true;
     }
 
     synchronized UdpPacketDecoder.Format awaitFormat() throws IOException {
@@ -344,8 +370,10 @@ final class UdpPcmQueue {
 
     private void updateBudget(int sampleRate) {
         if (sampleRate <= 0) return;
-        int initialMs = lowLatency ? LOW_LATENCY_INITIAL_MS : BALANCED_INITIAL_MS;
         int maxMs = lowLatency ? LOW_LATENCY_MAX_MS : BALANCED_MAX_MS;
+        int initialMs = initialTargetOverrideMs > 0
+                ? Math.min(initialTargetOverrideMs, maxMs)
+                : (lowLatency ? LOW_LATENCY_INITIAL_MS : BALANCED_INITIAL_MS);
         initialTargetFrames = Math.max(1, sampleRate * initialMs / 1000);
         maxTargetFrames = Math.max(initialTargetFrames, sampleRate * maxMs / 1000);
         targetFrames = Math.min(Math.max(targetFrames, initialTargetFrames), maxTargetFrames);
@@ -364,7 +392,9 @@ final class UdpPcmQueue {
             long expectedDelta = frameDeltaNanos(frameDelta, format.sampleRate);
             long deviation = Math.abs(arrivalDelta - expectedDelta);
             jitterEstimateNanos += (deviation - jitterEstimateNanos) / 16;
-            if (deviation > JITTER_HYSTERESIS_NS) stableSinceNanos = now;
+            long currentMarginNanos = frameDeltaNanos(
+                    Math.max(0, targetFrames - initialTargetFrames), format.sampleRate);
+            long stableDeviationThresholdNanos = Math.max(JITTER_HYSTERESIS_NS, currentMarginNanos / 2);
             if (deviation > JITTER_HYSTERESIS_NS) {
                 int jitterFrames = jitterFrames(jitterEstimateNanos, format.sampleRate);
                 int desired = (int) Math.min(maxTargetFrames,
@@ -373,8 +403,10 @@ final class UdpPcmQueue {
                     targetFrames = Math.min(maxTargetFrames,
                             Math.max(desired, targetFrames + framesForMillis(GROWTH_STEP_MS)));
                     updateWaitBudget();
+                    stableSinceNanos = now;
+                } else if (deviation > stableDeviationThresholdNanos) {
+                    stableSinceNanos = now;
                 }
-                stableSinceNanos = now;
             }
         }
         if (!hasJitterSample || newerSample) {
@@ -527,8 +559,14 @@ final class UdpPcmQueue {
                 else stream.syntheticBytesDelivered += count;
                 if (stream.payloadOffset == stream.currentPayload.length) {
                     if (stream.currentPayloadIsReal) {
-                        lastRealPayload = stream.currentPayload.clone();
-                        lastRealFrameCount = lastRealPayload.length / (format.channels * 2);
+                        int tailBytes = Math.min(stream.currentPayload.length, lastRealTail.length);
+                        tailBytes -= tailBytes % frameBytes;
+                        if (tailBytes > 0) {
+                            System.arraycopy(stream.currentPayload,
+                                    stream.currentPayload.length - tailBytes,
+                                    lastRealTail, 0, tailBytes);
+                        }
+                        lastRealFrameCount = tailBytes / frameBytes;
                     }
                     stream.currentPayload = null;
                     stream.payloadOffset = 0;
@@ -579,11 +617,14 @@ final class UdpPcmQueue {
                 long gapFrames = next.frameIndex - playoutFrame;
                 if (Long.compareUnsigned(gapFrames, targetFrames) <= 0) {
                     int boundedGapFrames = (int) gapFrames;
-                    int repeatedFrames = lastRealPayload == null ? 0
-                            : Math.min(boundedGapFrames, lastRealFrameCount);
+                    int repeatedFrames = Math.min(boundedGapFrames, lastRealFrameCount);
                     byte[] concealment = new byte[boundedGapFrames * frameBytes];
                     if (repeatedFrames > 0) {
-                        System.arraycopy(lastRealPayload, 0, concealment, 0, repeatedFrames * frameBytes);
+                        for (int frame = 0; frame < repeatedFrames; frame++) {
+                            int srcOffset = (lastRealFrameCount - 1 - frame) * frameBytes;
+                            int dstOffset = frame * frameBytes;
+                            System.arraycopy(lastRealTail, srcOffset, concealment, dstOffset, frameBytes);
+                        }
                         fadeOut(concealment, repeatedFrames, format.channels);
                     }
                     plcEvents++;
@@ -679,7 +720,6 @@ final class UdpPcmQueue {
     }
 
     private void clearPlcHistory() {
-        lastRealPayload = null;
         lastRealFrameCount = 0;
     }
 

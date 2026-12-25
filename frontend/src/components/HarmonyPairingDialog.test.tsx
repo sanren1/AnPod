@@ -23,7 +23,7 @@ describe("HarmonyPairingDialog", () => {
     const modal = ConfirmDialog(dialog.props as Parameters<typeof ConfirmDialog>[0]) as ReactElement<{ title: string; children: ReactNode }>;
     expect(modal.props.title).toBe(strings.harmonyPairing.title);
     const nodes = flatten(modal.props.children);
-    expect(nodes.filter(node => node.type === "p").map(node => text(node))).toEqual(["017647"]);
+    expect(nodes.filter(node => node.type === "p").map(node => text(node))).toEqual(["017647", strings.harmonyPairing.guide]);
     const [cancel, confirm] = nodes.filter(node => node.type === "button");
     expect(text(cancel)).toBe(strings.confirmDialog.cancel);
     expect(text(confirm)).toBe(strings.harmonyPairing.confirm);

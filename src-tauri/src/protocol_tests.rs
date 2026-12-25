@@ -170,7 +170,7 @@ fn rejects_invalid_header_fields_and_length() {
         ProtocolError::UnsupportedVersion
     );
     let mut bad = valid.clone();
-    bad[5] = 4;
+    bad[5] = 5;
     assert_eq!(
         decoder.open(&bad).unwrap_err(),
         ProtocolError::UnsupportedType
@@ -513,4 +513,114 @@ fn encode_into_matches_encode_at_byte_for_byte_and_reuses_buffer() {
     // Buffer was reused without reallocation.
     assert_eq!(buf.as_ptr(), initial_ptr);
     assert_eq!(buf.capacity(), initial_cap);
+}
+
+#[test]
+fn fec_xor_roundtrips_and_validates_bounds_and_frame_index() {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8 ^ 0x5a);
+    let session_id = 0x0102_0304_0506_0708;
+    let fec = FecXorPacket {
+        base_frame_index: 4800,
+        packet_frames: 142,
+        group_size: FEC_XOR_DEFAULT_GROUP_SIZE,
+        payload_len: 1136,
+        xor_payload: (0..1136).map(|i| (i % 251) as u8).collect(),
+    };
+    let encoded = fec.encode().unwrap();
+    assert_eq!(encoded.len(), FEC_XOR_HEADER_LEN + 1136);
+    assert_eq!(FecXorPacket::decode(&encoded).unwrap(), fec);
+    assert_eq!(&encoded[..8], &4800u64.to_be_bytes());
+    assert_eq!(&encoded[8..10], &142u16.to_be_bytes());
+    assert_eq!(encoded[10], 4);
+    assert_eq!(&encoded[11..13], &1136u16.to_be_bytes());
+
+    // ANPD v1 roundtrip
+    let mut v1_enc = PacketEncoder::new(&key, session_id, HOST_TO_RECEIVER);
+    let v1_dec = PacketDecoder::new(&key, session_id, HOST_TO_RECEIVER);
+    let datagram = v1_enc
+        .encode_next(PacketType::FecXor, fec.base_frame_index, &encoded)
+        .unwrap();
+    assert!(datagram.len() <= MAX_DATAGRAM_LEN);
+    let opened = v1_dec.open(&datagram).unwrap();
+    assert_eq!(opened.header.packet_type, PacketType::FecXor);
+    assert_eq!(opened.header.sample_frame_index, 4800);
+    assert_eq!(FecXorPacket::decode(&opened.payload).unwrap(), fec);
+
+    // Mismatched sample_frame_index rejected
+    assert_eq!(
+        v1_enc.encode_next(PacketType::FecXor, 4801, &encoded),
+        Err(ProtocolError::InvalidFormat)
+    );
+
+    // Invalid group_size and oversize payload_len rejected
+    let mut bad_group = encoded.clone();
+    bad_group[10] = 1;
+    assert_eq!(
+        FecXorPacket::decode(&bad_group),
+        Err(ProtocolError::InvalidFormat)
+    );
+    bad_group[10] = 9;
+    assert_eq!(
+        FecXorPacket::decode(&bad_group),
+        Err(ProtocolError::InvalidFormat)
+    );
+    let oversize = FecXorPacket {
+        payload_len: (MAX_FEC_AUDIO_PAYLOAD_LEN + 1) as u16,
+        xor_payload: vec![0; MAX_FEC_AUDIO_PAYLOAD_LEN + 1],
+        ..fec.clone()
+    };
+    assert_eq!(oversize.encode(), Err(ProtocolError::InvalidFormat));
+
+    // ANPD v2 roundtrip (Float32 48kHz, frame_bytes = 8, 1136 % 8 == 0)
+    let format = AudioFormatV2::for_profile(4, 0).unwrap();
+    let mut v2_enc = PacketEncoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let v2_dec = PacketDecoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let v2_dgram = v2_enc
+        .encode_next(PacketType::FecXor, fec.base_frame_index, &encoded)
+        .unwrap();
+    assert!(v2_dgram.len() <= MAX_DATAGRAM_LEN);
+    let v2_opened = v2_dec.open(&v2_dgram).unwrap();
+    assert_eq!(FecXorPacket::decode(&v2_opened.payload).unwrap(), fec);
+}
+
+#[test]
+fn stream_large_frame_encoding_respects_8192_limit_and_keeps_udp_limit() {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let session_id = 0x5555_6666_7777_8888;
+    let format = AudioFormatV2::for_profile(5, 0).unwrap();
+    let mut enc = PacketEncoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let dec = PacketDecoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let payload = vec![0x33u8; MAX_STREAM_PAYLOAD_LEN];
+    let mut out = Vec::new();
+    // Standard encode_next_into still rejects > MAX_PAYLOAD_LEN
+    assert_eq!(
+        enc.encode_next_into(PacketType::Audio, 0, &payload, &mut out),
+        Err(ProtocolError::Oversize)
+    );
+    // Stream encoding accepts up to MAX_STREAM_PAYLOAD_LEN
+    enc.encode_next_stream_into(
+        PacketType::Audio,
+        960,
+        &payload,
+        MAX_STREAM_PAYLOAD_LEN,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.len(), MAX_STREAM_DATAGRAM_LEN);
+    assert_eq!(dec.open(&out).unwrap_err(), ProtocolError::Oversize);
+    let opened = dec.open_stream(&out).unwrap();
+    assert_eq!(opened.header.sample_frame_index, 960);
+    assert_eq!(opened.payload, payload);
+    // Over MAX_STREAM_PAYLOAD_LEN rejected
+    let too_big = vec![0u8; MAX_STREAM_PAYLOAD_LEN + 8];
+    assert_eq!(
+        enc.encode_next_stream_into(
+            PacketType::Audio,
+            1920,
+            &too_big,
+            MAX_STREAM_PAYLOAD_LEN,
+            &mut out,
+        ),
+        Err(ProtocolError::Oversize)
+    );
 }

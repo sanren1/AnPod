@@ -8,6 +8,7 @@ export function startHdcSession(port: number, hostIdHex: string, launchTokenHex:
 export function answerPairing(accept: boolean): void;
 // waitMs > 0 blocks until the run ended (a user stop: after its USER_STOPPED ACK was written), at most waitMs.
 export function stopSession(userInitiated: boolean, waitMs?: number): void;
+export function resumePlayback(): boolean;
 export function listBindings(): string[];      // hostIdHex
 export function forgetBinding(hostIdHex: string): boolean;
 export function selfTest(): string[];

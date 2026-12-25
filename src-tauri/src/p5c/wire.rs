@@ -78,17 +78,23 @@ pub(crate) fn decode_capabilities_info(
     })
 }
 
+fn encode_length_prefixed_frame(frame: &[u8]) -> Result<Vec<u8>, String> {
+    if frame.len() < CONTROL_HEADER_BYTES + CONTROL_TAG_BYTES || frame.len() > MAX_CONTROL_FRAME {
+        return Err("P5-C control frame length is invalid.".into());
+    }
+    let mut packet = Vec::with_capacity(2 + frame.len());
+    packet.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    packet.extend_from_slice(frame);
+    Ok(packet)
+}
+
 pub(super) fn write_frame(
     tcp: &mut TcpStream,
     frame: &[u8],
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
-    if frame.len() < CONTROL_HEADER_BYTES + CONTROL_TAG_BYTES || frame.len() > MAX_CONTROL_FRAME {
-        return Err("P5-C control frame length is invalid.".into());
-    }
-    write_all_cancellable(tcp, &(frame.len() as u16).to_be_bytes(), cancellation)
-        .map_err(|_| "P5-C control write failed.".to_string())?;
-    write_all_cancellable(tcp, frame, cancellation)
+    let packet = encode_length_prefixed_frame(frame)?;
+    write_all_cancellable(tcp, &packet, cancellation)
         .map_err(|_| "P5-C control write failed.".to_string())?;
     tcp.flush().map_err(|_| "P5-C control write failed.".into())
 }
@@ -99,17 +105,8 @@ pub(super) fn write_frame_until(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<(), String> {
-    if frame.len() < CONTROL_HEADER_BYTES + CONTROL_TAG_BYTES || frame.len() > MAX_CONTROL_FRAME {
-        return Err("P5-C control frame length is invalid.".into());
-    }
-    write_all_cancellable_until(
-        tcp,
-        &(frame.len() as u16).to_be_bytes(),
-        cancellation,
-        deadline,
-    )
-    .map_err(|_| "P5-C control write failed or approval deadline expired.".to_string())?;
-    write_all_cancellable_until(tcp, frame, cancellation, deadline)
+    let packet = encode_length_prefixed_frame(frame)?;
+    write_all_cancellable_until(tcp, &packet, cancellation, deadline)
         .map_err(|_| "P5-C control write failed or approval deadline expired.".to_string())?;
     tcp.flush().map_err(|_| "P5-C control write failed.".into())
 }
@@ -122,21 +119,10 @@ pub(super) fn write_frame_until_request(
     deadline: Instant,
     bytes_written: &mut bool,
 ) -> Result<(), String> {
-    if frame.len() < CONTROL_HEADER_BYTES + CONTROL_TAG_BYTES || frame.len() > MAX_CONTROL_FRAME {
-        return Err("P5-C control frame length is invalid.".into());
-    }
+    let packet = encode_length_prefixed_frame(frame)?;
     write_all_cancellable_until_request(
         tcp,
-        &(frame.len() as u16).to_be_bytes(),
-        owner_cancellation,
-        request_cancellation,
-        deadline,
-        bytes_written,
-    )
-    .map_err(|_| "P5-C background trust write failed, expired, or was cancelled.".to_string())?;
-    write_all_cancellable_until_request(
-        tcp,
-        frame,
+        &packet,
         owner_cancellation,
         request_cancellation,
         deadline,
@@ -635,6 +621,7 @@ pub(super) fn connect_cancellable(
                     Ok(result) => {
                         let tcp = result?.into_std()?;
                         tcp.set_nonblocking(false)?;
+                        let _ = tcp.set_nodelay(true);
                         Ok(tcp)
                     }
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "P5-C connect deadline expired")),

@@ -66,6 +66,11 @@ struct Aod {
     return false;
   }
 
+  pageTransition() {
+    PageTransitionEnter({ duration: 260, curve: Curve.EaseOut }).opacity(0)
+    PageTransitionExit({ duration: 220, curve: Curve.EaseIn }).opacity(0)
+  }
+
   private close(): void {
     AppStorage.setOrCreate('aodDismissed', true);
     this.getUIContext().getRouter().back();
@@ -147,7 +152,7 @@ struct Aod {
       this.status = status;
       const items = aodMetrics(this.settings, snapshot, aodProtocol(status, this.transport));
       if (items.join('|') !== this.metrics.join('|')) this.metrics = items;
-      this.showClose = now - this.lastTouch < 6000;
+      this.showClose = now - this.lastTouch < 4500;
       this.driftSeconds = Math.floor(now / 1000);  // Android drifts in 1 s steps
       this.nextDetails = now + 250;
     }
@@ -197,11 +202,25 @@ struct Aod {
           .onTouch((event: TouchEvent) => this.onVolumeTouch(event, event.target.area.height as number))
       }
       .width('33.3%').height('100%').padding({ top: 64, right: 16, bottom: 48 })
-      Button(aodCloseLabel(resolveAodLanguage(this.settings.displayLanguage)))
-        .height(48 * this.k).backgroundColor(Color.Transparent).fontSize(13 * this.k).fontColor('#55FFFFFF')
-        .margin({ right: 10 * this.k, top: 6 * this.k }).opacity(this.showClose ? 1 : 0)
-        .animation({ duration: 700 }).enabled(this.showClose)
-        .onClick(() => this.close())
+      Button() {
+        Row({ space: 6 * this.k }) {
+          SymbolGlyph($r('sys.symbol.xmark'))
+            .fontSize(13 * this.k)
+            .fontColor(['#B3FFFFFF'])
+          Text(aodCloseLabel(resolveAodLanguage(this.settings.displayLanguage)))
+            .fontSize(13 * this.k)
+            .fontColor('#CCFFFFFF')
+        }
+        .padding({ left: 12 * this.k, right: 14 * this.k })
+      }
+      .height(36 * this.k)
+      .borderRadius(18 * this.k)
+      .backgroundColor('#26FFFFFF')
+      .margin({ right: 14 * this.k, top: 12 * this.k })
+      .opacity(this.showClose ? 1 : 0)
+      .animation({ duration: 400 })
+      .enabled(this.showClose)
+      .onClick(() => this.close())
     }
     .width('100%').height('100%').backgroundColor(Color.Black)
     .onAreaChange((_: Area, area: Area) => { this.k = aodScale(area.width as number, area.height as number); })

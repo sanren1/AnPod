@@ -5,24 +5,47 @@ impl AppState {
         &self,
         local_address: &str,
     ) -> Result<Vec<Candidate>, String> {
-        let interface = self
-            .network_interfaces()?
-            .into_iter()
-            .find(|item| item.address.to_string() == local_address)
-            .ok_or_else(|| "所选 IPv4 接口已不可用；请重新读取接口列表。".to_string())?;
+        let local_address = local_address.trim();
+        let interfaces = if local_address.is_empty() {
+            let routed = self.presence_interfaces();
+            if routed.is_empty() {
+                return Err("未找到可用的私有 IPv4 接口；请检查网络连接。".to_string());
+            }
+            routed
+        } else {
+            let interface = self
+                .network_interfaces()?
+                .into_iter()
+                .find(|item| item.address.to_string() == local_address)
+                .ok_or_else(|| "所选 IPv4 接口已不可用；请重新读取接口列表。".to_string())?;
+            vec![interface]
+        };
         let cached = self.last_receiver_address();
         let bindings = self.discovery_bindings(|_| true);
         let cancellation = CancellationToken::new();
-        let targets = discovery::probe_targets(&interface);
         let found = tokio::task::spawn_blocking(move || {
-            discovery::discover_on_interface(
-                &interface,
-                &targets,
-                cached,
-                &bindings,
-                Duration::from_secs(2),
-                &cancellation,
-            )
+            let mut last_error: Option<String> = None;
+            for interface in &interfaces {
+                let targets = discovery::probe_targets(interface);
+                match discovery::discover_on_interface(
+                    interface,
+                    &targets,
+                    cached,
+                    &bindings,
+                    Duration::from_secs(2),
+                    &cancellation,
+                ) {
+                    Ok(candidates) if !candidates.is_empty() => return Ok(candidates),
+                    Ok(_) => {}
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if let Some(error) = last_error {
+                if interfaces.len() == 1 {
+                    return Err(error);
+                }
+            }
+            Ok(Vec::new())
         })
         .await
         .map_err(|_| "网络发现任务已停止。".to_string())??;
@@ -161,7 +184,7 @@ impl AppState {
 
     /// Routed private interfaces to probe for presence, ordered with physical Wi-Fi/Ethernet
     /// adapters first (capped to avoid stalling on large virtual adapter lists).
-    fn presence_interfaces(&self) -> Vec<Ipv4Interface> {
+    pub(crate) fn presence_interfaces(&self) -> Vec<Ipv4Interface> {
         let Ok(interfaces) = self.network_interfaces() else {
             return Vec::new();
         };
@@ -175,12 +198,6 @@ impl AppState {
             .collect();
         routed.truncate(3);
         routed
-    }
-
-    /// First private interface with a default route; the presence prober needs one
-    /// without asking the user, and a routed interface is the only useful guess.
-    pub(crate) fn preferred_interface(&self) -> Option<Ipv4Interface> {
-        self.presence_interfaces().into_iter().next()
     }
 
     /// Binding secrets used to authenticate discovery replies. Unreadable bindings are

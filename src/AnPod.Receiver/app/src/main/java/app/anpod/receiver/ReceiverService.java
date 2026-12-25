@@ -22,9 +22,12 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -125,9 +128,12 @@ public final class ReceiverService extends Service {
 
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Runnable timeout;
+    private HandlerThread controlHandlerThread;
+    private volatile Handler controlHandler;
+    private volatile Runnable timeout;
     static volatile AudioSession currentAudio;
-    private AudioRequest pendingAudio;
+    private volatile AudioRequest pendingAudio;
+    private final Object audioSessionLock = new Object();
     private int operationStartId;
     volatile boolean destroyed;
     private volatile long networkRecoveryDeadlineElapsedMs;
@@ -137,6 +143,10 @@ public final class ReceiverService extends Service {
     private volatile long recoverableLossPauseStartedNanos = -1L;
     volatile P5cReceiverCoordinator networkCoordinator;
     final Object networkCoordinatorLock = new Object();
+    private final Object multicastLockGuard = new Object();
+    private WifiManager.MulticastLock discoveryMulticastLock;
+    private final Object networkCallbackLock = new Object();
+    private ConnectivityManager.NetworkCallback activeNetworkCallback;
     private final AtomicLong networkBootstrapGeneration = new AtomicLong();
     final ReceiverUiOperation uiOperation = new ReceiverUiOperation();
     private String pendingUiStartRequestId = "";
@@ -186,6 +196,9 @@ public final class ReceiverService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        controlHandlerThread = new HandlerThread("AnPod receiver control");
+        controlHandlerThread.start();
+        controlHandler = new Handler(controlHandlerThread.getLooper());
         cleanupRetiredUpdateParts();
         activeService = this;
         foregroundReady = false;
@@ -919,6 +932,8 @@ public final class ReceiverService extends Service {
         LocalSocket connectingAdb = adbConnectingSocket;
         if (connectingAdb != null) try { connectingAdb.close(); } catch (IOException ignored) {}
         unregisterAoaDetachReceiver();
+        releaseDiscoveryMulticastLock();
+        unregisterNetworkCallback();
         P5cReceiverCoordinator coordinator;
         synchronized (networkCoordinatorLock) {
             coordinator = networkCoordinator;
@@ -926,6 +941,10 @@ public final class ReceiverService extends Service {
             networkCoordinatorOwnerId = "";
         }
         if (coordinator != null) coordinator.close();
+        HandlerThread controlThread = controlHandlerThread;
+        controlHandlerThread = null;
+        controlHandler = null;
+        if (controlThread != null) controlThread.quitSafely();
         if (timeout != null) handler.removeCallbacks(timeout);
         if (session != null) clearAudioMetrics(session.id);
         synchronized (STATUS_LOCK) { if (session != null) startFailure = "AudioServiceDestroyed"; }
@@ -1437,6 +1456,8 @@ public final class ReceiverService extends Service {
         if (adbStream != null) adbStream.cancel("AdbStreamOwnerStopped");
         if (aoa != null) aoa.cancel("AoaOwnerStopped");
         unregisterAoaDetachReceiver();
+        releaseDiscoveryMulticastLock();
+        unregisterNetworkCallback();
         P5cReceiverCoordinator coordinator = null;
         synchronized (networkCoordinatorLock) {
             if (networkCoordinator != null && ownerId.equals(networkCoordinatorOwnerId)) {
@@ -1644,14 +1665,6 @@ public final class ReceiverService extends Service {
     private AudioSession startAudio(AudioRequest request, String ownerId, long generation) {
         explicitSessionStop = false;
         WAVEFORM.reset();
-        if (destroyed || !isCurrentOperation(ownerId, generation)) return null;
-        AudioSession existing = currentAudio;
-        if (existing != null) {
-            if (pendingAudio != null) pendingAudio.destroy();
-            pendingAudio = request;
-            cancelAudio(existing, "AudioSessionReplaced");
-            return null;
-        }
         if (request.udpContext == null && request.aoaContext == null && (request.socketName == null || request.socketName.isEmpty()
                 || request.connectCode == null || request.connectCode.isEmpty())) {
             recordStartFailure("InvalidAudioRequest");
@@ -1659,33 +1672,52 @@ public final class ReceiverService extends Service {
             requestTermination(uiOperation.ownerId(), currentOperationGeneration, true, "InvalidAudioRequest");
             return null;
         }
-        SourceFrameOutputMap sourceFrameOutputMap = preserveLossPeriodOnNextStart
-                && recoverableSourceFrameMap != null
-                ? recoverableSourceFrameMap : new SourceFrameOutputMap();
-        AodMetricsSampler lossSampler = preserveLossPeriodOnNextStart && recoverableLossSampler != null
-                ? recoverableLossSampler : new AodMetricsSampler();
-        boolean continuingLossPeriod = sourceFrameOutputMap == recoverableSourceFrameMap && preserveLossPeriodOnNextStart;
-        if (continuingLossPeriod) {
-            long pausedAt = recoverableLossPauseStartedNanos;
-            if (pausedAt >= 0) {
-                long duration = Math.max(0, android.os.SystemClock.elapsedRealtimeNanos() - pausedAt);
-                lossSampler.excludeLossTime(duration);
-                sourceFrameOutputMap.recordRecovery(duration);
+        AudioSession existingToCancel = null;
+        AudioRequest replacedPending = null;
+        AudioSession session;
+        synchronized (audioSessionLock) {
+            if (destroyed || !isCurrentOperation(ownerId, generation)) return null;
+            AudioSession existing = currentAudio;
+            if (existing != null) {
+                replacedPending = pendingAudio;
+                pendingAudio = request;
+                existingToCancel = existing;
+                session = null;
+            } else {
+                SourceFrameOutputMap sourceFrameOutputMap = preserveLossPeriodOnNextStart
+                        && recoverableSourceFrameMap != null
+                        ? recoverableSourceFrameMap : new SourceFrameOutputMap();
+                AodMetricsSampler lossSampler = preserveLossPeriodOnNextStart && recoverableLossSampler != null
+                        ? recoverableLossSampler : new AodMetricsSampler();
+                boolean continuingLossPeriod = sourceFrameOutputMap == recoverableSourceFrameMap && preserveLossPeriodOnNextStart;
+                if (continuingLossPeriod) {
+                    long pausedAt = recoverableLossPauseStartedNanos;
+                    if (pausedAt >= 0) {
+                        long duration = Math.max(0, android.os.SystemClock.elapsedRealtimeNanos() - pausedAt);
+                        lossSampler.excludeLossTime(duration);
+                        sourceFrameOutputMap.recordRecovery(duration);
+                    }
+                    sourceFrameOutputMap.resetOutputEpoch(false);
+                }
+                preserveLossPeriodOnNextStart = false;
+                recoverableLossPauseStartedNanos = -1L;
+                recoverableSourceFrameMap = sourceFrameOutputMap;
+                recoverableLossSampler = lossSampler;
+                session = new AudioSession(NEXT_AUDIO_ID.incrementAndGet(), request,
+                        ownerId, generation, sourceFrameOutputMap, lossSampler);
+                if (continuingLossPeriod)
+                    sourceFrameOutputMap.beginSourceSegment(sourceCaptureTail(session), sourceSettledThrough(session),
+                            session.request.sourceSampleRate());
+                else sourceFrameOutputMap.beginSourceSegment(0L);
+                session.actualOutputEngine = "unknown";
+                currentAudio = session;
             }
-            sourceFrameOutputMap.resetOutputEpoch(false);
         }
-        preserveLossPeriodOnNextStart = false;
-        recoverableLossPauseStartedNanos = -1L;
-        recoverableSourceFrameMap = sourceFrameOutputMap;
-        recoverableLossSampler = lossSampler;
-        AudioSession session = new AudioSession(NEXT_AUDIO_ID.incrementAndGet(), request,
-                ownerId, generation, sourceFrameOutputMap, lossSampler);
-        if (continuingLossPeriod)
-            sourceFrameOutputMap.beginSourceSegment(sourceCaptureTail(session), sourceSettledThrough(session),
-                    session.request.sourceSampleRate());
-        else sourceFrameOutputMap.beginSourceSegment(0L);
-        session.actualOutputEngine = "unknown";
-        currentAudio = session;
+        if (replacedPending != null) replacedPending.destroy();
+        if (existingToCancel != null) {
+            cancelAudio(existingToCancel, "AudioSessionReplaced");
+            return null;
+        }
         synchronized (STATUS_LOCK) {
             statusAudioId = session.id;
             audioActive = false;
@@ -2038,8 +2070,10 @@ public final class ReceiverService extends Service {
 
                 @Override public boolean start(UdpSessionContext context,
                         P5cReceiverCoordinator.StartPermission permission) throws IOException {
+                    Handler control = controlHandler;
+                    if (control == null) { context.destroy(); return false; }
                     AudioStartTicket ticket = new AudioStartTicket();
-                    boolean posted = handler.post(() -> {
+                    boolean posted = control.post(() -> {
                         synchronized (ticket) {
                             try {
                                 if (ticket.cancelled || !current() || currentAudio != null || pendingAudio != null
@@ -2047,27 +2081,39 @@ public final class ReceiverService extends Service {
                                     context.destroy();
                                     return;
                                 }
-                                Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                                        ? new Notification.Builder(ReceiverService.this, CHANNEL_ID)
-                                        : new Notification.Builder(ReceiverService.this);
-                                Notification notification = builder.setSmallIcon(android.R.drawable.stat_sys_headset)
-                                        .setContentTitle("AnPod Receiver").setContentText("正在播放电脑音频。")
-                                        .setOngoing(true).build();
-                                if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification,
-                                        playbackForegroundServiceType());
-                                else startForeground(NOTIFICATION_ID, notification);
                                 networkRecoveryDeadlineElapsedMs = onceRecoveryDeadline(ownerId, generation);
                                 networkAudioFailure = "";
                                 networkAudioState = "receiverRunning";
-                                AudioSession accepted = startAudio(AudioRequest.udp(context));
+                                AudioSession accepted = startAudio(AudioRequest.udp(context), ownerId, generation);
                                 if (accepted == null || accepted.request.udpContext != context || currentAudio != accepted) {
                                     throw new IOException("NetworkAudioSessionNotAccepted");
                                 }
                                 ticket.accepted = accepted;
                                 ownedSession = accepted;
-                                if (timeout != null) handler.removeCallbacks(timeout);
-                                timeout = null;
                                 foregroundReady = true;
+                                handler.post(() -> {
+                                    Runnable activeTimeout = timeout;
+                                    if (activeTimeout != null) {
+                                        handler.removeCallbacks(activeTimeout);
+                                        timeout = null;
+                                    }
+                                    if (currentAudio == accepted && current()) {
+                                        try {
+                                            Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                                                    ? new Notification.Builder(ReceiverService.this, CHANNEL_ID)
+                                                    : new Notification.Builder(ReceiverService.this);
+                                            Notification notification = builder.setSmallIcon(android.R.drawable.stat_sys_headset)
+                                                    .setContentTitle("AnPod Receiver").setContentText("正在播放电脑音频。")
+                                                    .setOngoing(true).build();
+                                            if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION_ID, notification,
+                                                    playbackForegroundServiceType());
+                                            else startForeground(NOTIFICATION_ID, notification);
+                                        } catch (RuntimeException error) {
+                                            if (current()) requestTermination(ownerId, generation, true,
+                                                    error.getClass().getSimpleName());
+                                        }
+                                    }
+                                });
                             } catch (IOException | RuntimeException error) {
                                 if (current()) requestTermination(ownerId, generation, true,
                                         error instanceof IOException ? error.getMessage() : error.getClass().getSimpleName());
@@ -2093,14 +2139,14 @@ public final class ReceiverService extends Service {
                 }
 
                 @Override public void pause() throws IOException {
-                    runOnMainForOwner(ownerId, generation, () -> {
+                    runOnControlForOwner(ownerId, generation, () -> {
                         setUdpAudioPaused(ownedSession, true);
                         networkAudioState = "paused";
                     });
                 }
 
                 @Override public void resume() throws IOException {
-                    runOnMainForOwner(ownerId, generation, () -> {
+                    runOnControlForOwner(ownerId, generation, () -> {
                         setUdpAudioPaused(ownedSession, false);
                         networkAudioState = "receiverRunning";
                     });
@@ -2112,7 +2158,7 @@ public final class ReceiverService extends Service {
 
                 @Override public void stop() {
                     try {
-                        runOnMainForOwner(ownerId, generation, () -> {
+                        runOnControlForOwner(ownerId, generation, () -> {
                             AudioSession session = ownedSession;
                             if (session != null && currentAudio == session) cancelAudio(session, "NetworkSessionStopped");
                             networkRecoveryDeadlineElapsedMs = receiveIntentEnabled
@@ -2156,6 +2202,8 @@ public final class ReceiverService extends Service {
             networkAudioAddress = coordinator.localAddress().getHostAddress();
             networkAudioPort = coordinator.port();
             coordinator.start();
+            acquireDiscoveryMulticastLock(ownerId, generation);
+            registerNetworkCallback(selectedNetwork, local, prefixLength, ownerId, generation);
             byte[] discoverySecret = null;
             try (PairingProtocol.BindingMaterial material = new BindingStore(getFilesDir()).load()) {
                 discoverySecret = material.discoverySecret();
@@ -2185,7 +2233,12 @@ public final class ReceiverService extends Service {
                     }
                 }
             }
-            if (!started) { coordinator.close(); return; }
+            if (!started) {
+                releaseDiscoveryMulticastLock();
+                unregisterNetworkCallback();
+                coordinator.close();
+                return;
+            }
             if (keepReceiveIntent && timeout != null) {
                 handler.removeCallbacks(timeout);
                 timeout = null;
@@ -2270,10 +2323,103 @@ public final class ReceiverService extends Service {
             waiter.setDaemon(true);
             waiter.start();
         } catch (Exception error) {
-            if (!isCurrentOperation(ownerId, generation)) return;
+            if (!isCurrentOperation(ownerId, generation)) {
+                releaseDiscoveryMulticastLock();
+                unregisterNetworkCallback();
+                return;
+            }
             String reason = error instanceof IOException ? error.getMessage() : error.getClass().getSimpleName();
             recordNetworkFailure(reason);
             requestTermination(ownerId, generation, true, networkAudioFailure);
+        }
+    }
+
+    private void acquireDiscoveryMulticastLock(String ownerId, long generation) {
+        synchronized (multicastLockGuard) {
+            if (destroyed || !isCurrentOperation(ownerId, generation)) return;
+            if (discoveryMulticastLock != null) {
+                try {
+                    if (!discoveryMulticastLock.isHeld()) discoveryMulticastLock.acquire();
+                } catch (RuntimeException error) {
+                    android.util.Log.w("AnPodReceiver", "Could not re-acquire multicast lock: " + describeFailure(error));
+                }
+                return;
+            }
+            try {
+                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wifi == null) return;
+                WifiManager.MulticastLock lock = wifi.createMulticastLock("AnPod:Discovery");
+                lock.setReferenceCounted(false);
+                lock.acquire();
+                discoveryMulticastLock = lock;
+            } catch (RuntimeException error) {
+                android.util.Log.w("AnPodReceiver", "Could not acquire multicast lock: " + describeFailure(error));
+            }
+        }
+    }
+
+    private void releaseDiscoveryMulticastLock() {
+        synchronized (multicastLockGuard) {
+            WifiManager.MulticastLock lock = discoveryMulticastLock;
+            discoveryMulticastLock = null;
+            if (lock == null) return;
+            try {
+                if (lock.isHeld()) lock.release();
+            } catch (RuntimeException error) {
+                android.util.Log.w("AnPodReceiver", "Could not release multicast lock: " + describeFailure(error));
+            }
+        }
+    }
+
+    private void registerNetworkCallback(Network selectedNetwork, InetAddress local, int prefixLength,
+            String ownerId, long generation) {
+        if (selectedNetwork == null || local == null) return;
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity == null) return;
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onLost(Network network) {
+                if (selectedNetwork.equals(network) && isCurrentOperation(ownerId, generation)) {
+                    requestTermination(ownerId, generation, true, "ReceiveInterfaceChanged");
+                }
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties linkProperties) {
+                if (!selectedNetwork.equals(network) || !isCurrentOperation(ownerId, generation)) return;
+                if (!isSelectableNetworkAddress(linkProperties, local, prefixLength)) {
+                    requestTermination(ownerId, generation, true, "ReceiveInterfaceChanged");
+                }
+            }
+        };
+        unregisterNetworkCallback();
+        synchronized (networkCallbackLock) {
+            if (destroyed || !isCurrentOperation(ownerId, generation)) return;
+            try {
+                NetworkRequest request = new NetworkRequest.Builder()
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                connectivity.registerNetworkCallback(request, callback);
+                activeNetworkCallback = callback;
+            } catch (RuntimeException error) {
+                android.util.Log.w("AnPodReceiver", "Could not register network callback: " + describeFailure(error));
+            }
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        ConnectivityManager.NetworkCallback callback;
+        synchronized (networkCallbackLock) {
+            callback = activeNetworkCallback;
+            activeNetworkCallback = null;
+        }
+        if (callback == null) return;
+        ConnectivityManager connectivity = getSystemService(ConnectivityManager.class);
+        if (connectivity == null) return;
+        try {
+            connectivity.unregisterNetworkCallback(callback);
+        } catch (RuntimeException error) {
+            android.util.Log.w("AnPodReceiver", "Could not unregister network callback: " + describeFailure(error));
         }
     }
 
@@ -2302,6 +2448,38 @@ public final class ReceiverService extends Service {
 
     boolean isAdbStreamSession() { return adbOwnerId != null && !adbOwnerId.isEmpty(); }
     String adbConnectionTransport() { return adbConnectionTransport; }
+
+    private void runOnControlForOwner(String ownerId, long generation, MainOwnerCommand command) throws IOException {
+        Handler control = controlHandler;
+        if (control == null) throw new IOException("ReceiverServiceUnavailable");
+        if (Looper.myLooper() == control.getLooper()) {
+            if (!isCurrentOperation(ownerId, generation)) throw new IOException("NetworkSessionStopped");
+            command.run();
+            return;
+        }
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicReference<IOException> failure = new AtomicReference<>();
+        boolean posted = control.post(() -> {
+            try {
+                if (cancelled.get() || !isCurrentOperation(ownerId, generation)) throw new IOException("NetworkSessionStopped");
+                command.run();
+            } catch (IOException error) { failure.set(error); }
+            finally { completed.countDown(); }
+        });
+        if (!posted) throw new IOException("ReceiverServiceUnavailable");
+        try {
+            if (!completed.await(3, TimeUnit.SECONDS)) {
+                cancelled.set(true);
+                throw new IOException("ReceiverControlThreadTimedOut");
+            }
+        } catch (InterruptedException interrupted) {
+            cancelled.set(true);
+            Thread.currentThread().interrupt();
+            throw new IOException("ReceiverControlThreadInterrupted", interrupted);
+        }
+        if (failure.get() != null) throw failure.get();
+    }
 
     private void runOnMainForOwner(String ownerId, long generation, MainOwnerCommand command) throws IOException {
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -2586,8 +2764,18 @@ public final class ReceiverService extends Service {
                 }
             }
 
-            output = openOboeOutput(session, sourceFormat.sampleRate, sourceFormat.channels,
-                    lowLatency, Math.max(1, sourceFormat.sampleRate / 200));
+            AodTelemetrySnapshot.Transport transport = session.request.aoaContext != null
+                    ? session.request.aoaContext.transport
+                    : AodTelemetrySnapshot.Transport.WIFI_UDP;
+            int maxWriteFrames = Math.max(1, sourceFormat.sampleRate / 200);
+            output = openOboeSingleStageOutput(session, sourceFormat.sampleRate, sourceFormat.channels,
+                    lowLatency, transport, maxWriteFrames);
+            final boolean useSingleStageNative = output instanceof OboePlaybackOutput
+                    && ((OboePlaybackOutput) output).isSingleStageEnabled();
+            if (useSingleStageNative) {
+                int javaPassThroughMs = lowLatency ? 16 : 36;
+                queue.configureSingleStagePassThrough(javaPassThroughMs, output.startThresholdFrames());
+            }
             synchronized (session) {
                 ensureRunning(session);
                 session.playbackOutput = output;
@@ -2601,16 +2789,21 @@ public final class ReceiverService extends Service {
             int requestedBufferFrames = output.info()[11];
             int acceptedBufferFrames = output.effectiveBufferFrames();
             int effectiveFrames = output.effectiveBufferFrames();
-            int thresholdFrames = -1;
+            int thresholdFrames = output.startThresholdFrames();
             String configuredMode = lowLatency ? "low-latency" : "balanced";
             publishMode(session, configuredMode);
             int minBufferFrames = Math.max(1, sourceFormat.sampleRate / 200);
-            int preRollFrames = Math.min(Math.min(effectiveFrames, minBufferFrames), output.ringCapacityFrames());
-            if (preRollFrames < output.framesPerBurst()) {
-                preRollFrames = Math.min(output.ringCapacityFrames(), output.framesPerBurst());
+            int preRollFrames;
+            if (useSingleStageNative) {
+                preRollFrames = Math.max(0, thresholdFrames);
+            } else {
+                preRollFrames = Math.min(Math.min(effectiveFrames, minBufferFrames), output.ringCapacityFrames());
+                if (preRollFrames < output.framesPerBurst()) {
+                    preRollFrames = Math.min(output.ringCapacityFrames(), output.framesPerBurst());
+                }
+                if (preRollFrames < output.framesPerBurst())
+                    throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
             }
-            if (preRollFrames < output.framesPerBurst())
-                throw new IOException("Oboe ring cannot hold one callback burst of pre-roll");
             publishMetrics(session, output.sampleRate(), output.channels(), capacityFrames,
                     requestedBufferFrames, acceptedBufferFrames, effectiveFrames, thresholdFrames,
                     output.underrunCount(), preRollFrames, configuredMode);
@@ -2627,24 +2820,26 @@ public final class ReceiverService extends Service {
             boolean focusRequested = false;
             while (true) {
                 V2PreRollProgress preRoll = new V2PreRollProgress(session.focusState.writeGeneration());
-                while (preRoll.completedFrames() < preRollFrames) {
-                    ensureRunning(session);
-                    long blockGeneration = session.focusState.writeGeneration();
-                    preRoll.observeGeneration(blockGeneration);
-                    int count = readFloatFrames(queue, samples,
-                            Math.min(chunkFrames, preRollFrames - preRoll.completedFrames()));
-                    if (count < 0) throw new IOException("FloatAudioStreamEndedBeforePlayback");
-                    boolean complete = writeV2Frames(session, output, samples, count,
-                            queue.lastReadFrames(), null,
-                            blockGeneration, queue.lastReadFrameIndex(), queue.lastReadSynthetic(),
-                            queue.lastReadFrames() == count);
-                    long currentGeneration = session.focusState.writeGeneration();
-                    preRoll.recordWrite(blockGeneration, currentGeneration, count, complete);
+                if (!useSingleStageNative) {
+                    while (preRoll.completedFrames() < preRollFrames) {
+                        ensureRunning(session);
+                        long blockGeneration = session.focusState.writeGeneration();
+                        preRoll.observeGeneration(blockGeneration);
+                        int count = readFloatFrames(queue, samples,
+                                Math.min(chunkFrames, preRollFrames - preRoll.completedFrames()));
+                        if (count < 0) throw new IOException("FloatAudioStreamEndedBeforePlayback");
+                        boolean complete = writeV2Frames(session, output, samples, count,
+                                queue.lastReadFrames(), null,
+                                blockGeneration, queue.lastReadFrameIndex(), queue.lastReadSynthetic(),
+                                queue.lastReadFrames() == count);
+                        long currentGeneration = session.focusState.writeGeneration();
+                        preRoll.recordWrite(blockGeneration, currentGeneration, count, complete);
+                    }
+                    publishPreRollFrames(session, preRoll.completedFrames());
                 }
-                publishPreRollFrames(session, preRoll.completedFrames());
                 synchronized (session) {
                     ensureRunning(session);
-                    if (session.focusState.writeGeneration() != preRoll.generation()) continue;
+                    if (!useSingleStageNative && session.focusState.writeGeneration() != preRoll.generation()) continue;
                     if (!focusRequested) {
                         if (Build.VERSION.SDK_INT >= 26) {
                             focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -2662,6 +2857,9 @@ public final class ReceiverService extends Service {
                     ensureRunning(session);
                     session.trackReady = true;
                     if (session.focusState.canPlay()) {
+                        if (useSingleStageNative) {
+                            queue.trimToLatest(output.startThresholdFrames());
+                        }
                         output.play();
                         markOutputEpoch(session);
                         session.trackPlaying = true;
@@ -2674,20 +2872,34 @@ public final class ReceiverService extends Service {
                 break;
             }
 
+            int driftTargetFrames = useSingleStageNative
+                    ? ((OboePlaybackOutput) output).singleStageTargetFillFrames()
+                    : queue.initialTargetFrames();
             FloatPcmDriftController drift = new FloatPcmDriftController(sourceFormat.sampleRate,
-                    queue.initialTargetFrames());
+                    Math.max(1, driftTargetFrames));
             session.floatDriftController = drift;
             long driftNow = System.nanoTime();
             drift.reset(driftNow);
-            long initialPlaybackHead = output.playbackHeadPosition();
+            PlaybackOutput.MetricsSnapshot initialMetrics = output.snapshotMetrics(session.trackWrittenFrames, 0L);
+            long initialPlaybackHead = initialMetrics.playbackHeadPosition;
             if (initialPlaybackHead >= 0) session.driftPlaybackHead.reset((int) initialPlaybackHead, driftNow);
             long observedDriftResetGeneration = session.driftResetGeneration;
             long observedConcealedFrames = queue.concealedFrames();
             long observedDroppedFrames = queue.droppedFrames();
             long observedExpiredFrames = queue.expiredFrames();
             long observedOversizedGapSkips = queue.oversizedGapSkips();
-            int observedUnderruns = output.discontinuityCount();
-            session.oboeXrunCount = output.oboeXrunCount();
+            int observedUnderruns = initialMetrics.discontinuityCount;
+            session.oboeXrunCount = initialMetrics.oboeXrunCount;
+            long lastPlayedFrames = 0L;
+            long maxMinorLossFrames = Math.max(chunkFrames * 2L, sourceFormat.sampleRate / 25L);
+            final boolean useContinuousDrift = !useSingleStageNative && output.supportsContinuousDriftResampling();
+            final double driftDeadbandMs = 2.0;
+            final double driftKpPpmPerMs = 30.0;
+            final double driftKiPpmPerMsSec = 10.0;
+            final double driftMaxIntegralPpm = 300.0;
+            final int driftMaxPpm = 500;
+            double driftIntegralPpm = 0.0;
+            long lastDriftPiNanos = driftNow;
 
             while (true) {
                 ensureRunning(session);
@@ -2700,33 +2912,80 @@ public final class ReceiverService extends Service {
                 }
                 if (!session.focusState.acceptsWrite(blockGeneration)) continue;
                 long nowNanos = System.nanoTime();
-                long playbackPosition = output.playbackHeadPosition();
+                PlaybackOutput.MetricsSnapshot metricsSnapshot = output.snapshotMetrics(
+                        session.trackWrittenFrames, lastPlayedFrames);
+                long playbackPosition = metricsSnapshot.playbackHeadPosition;
                 long playedFrames = playbackPosition < 0 ? 0
                         : session.driftPlaybackHead.update((int) playbackPosition, nowNanos);
+                lastPlayedFrames = playedFrames;
                 session.sourceFrameOutputMap.advancePlayed(playedFrames);
                 accountSettledPcDropGaps(session);
                 long concealedFrames = queue.concealedFrames();
                 long droppedFrames = queue.droppedFrames();
                 long expiredFrames = queue.expiredFrames();
                 long oversizedGapSkips = queue.oversizedGapSkips();
-                int underrunsBefore = output.discontinuityCount();
-                session.oboeXrunCount = output.oboeXrunCount();
-                boolean discontinuity = concealedFrames != observedConcealedFrames
-                        || droppedFrames != observedDroppedFrames
-                        || expiredFrames != observedExpiredFrames
-                        || oversizedGapSkips != observedOversizedGapSkips
+                int underrunsBefore = metricsSnapshot.discontinuityCount;
+                session.oboeXrunCount = metricsSnapshot.oboeXrunCount;
+                long concealedDelta = Math.max(0L, concealedFrames - observedConcealedFrames);
+                long droppedDelta = Math.max(0L, droppedFrames - observedDroppedFrames);
+                long expiredDelta = Math.max(0L, expiredFrames - observedExpiredFrames);
+                long minorLossFrames = concealedDelta + droppedDelta + expiredDelta;
+                boolean severeDiscontinuity = oversizedGapSkips != observedOversizedGapSkips
                         || (observedUnderruns >= 0 && underrunsBefore >= 0
                                 && observedUnderruns != underrunsBefore)
-                        || observedDriftResetGeneration != session.driftResetGeneration;
+                        || observedDriftResetGeneration != session.driftResetGeneration
+                        || minorLossFrames > maxMinorLossFrames;
+                boolean minorPacketLoss = !severeDiscontinuity && minorLossFrames > 0;
                 boolean playing = session.trackPlaying
-                        && (playbackPosition < 0 || session.driftPlaybackHead.isAdvancing(nowNanos))
-                        && concealedFrames == observedConcealedFrames;
-                long waterlineFrames = (long) queue.queuedFrames() + count;
-                int adjustment = drift.observe(nowNanos, waterlineFrames, playing, discontinuity);
+                        && (playbackPosition < 0 || session.driftPlaybackHead.isAdvancing(nowNanos));
+                // In single-stage mode, the C++ onAudioReady PI controller owns priming and drift resampling.
+                int adjustment = 0;
                 int outputFrames = count;
-                if (adjustment != 0 && (adjustment > 0 ? count >= 3 : count >= 2)) {
-                    outputFrames = queue.adjustDrift(samples, count, chunkFrames + 1, adjustment);
-                    drift.commit(adjustment);
+                if (!useSingleStageNative) {
+                    long waterlineFrames = (long) queue.queuedFrames() + count;
+                    if (minorPacketLoss && playing) {
+                        drift.pauseObservation(nowNanos, waterlineFrames);
+                        lastDriftPiNanos = nowNanos;
+                    } else {
+                        int discreteAdjustment = drift.observe(nowNanos, waterlineFrames, playing, severeDiscontinuity);
+                        if (useContinuousDrift) {
+                            if (!playing || severeDiscontinuity || !drift.hasFilteredError()) {
+                                driftIntegralPpm = 0.0;
+                                output.setDriftPpm(0);
+                            } else {
+                                double elapsedSec = Math.min(0.1, Math.max(0.0, (nowNanos - lastDriftPiNanos) * 1e-9));
+                                double errorMs = drift.errorFrames() * 1000.0 / sourceFormat.sampleRate;
+                                double excessMs = 0.0;
+                                if (errorMs > driftDeadbandMs) excessMs = errorMs - driftDeadbandMs;
+                                else if (errorMs < -driftDeadbandMs) excessMs = errorMs + driftDeadbandMs;
+                                if (excessMs != 0.0) {
+                                    double pTerm = driftKpPpmPerMs * excessMs;
+                                    double candidate = pTerm + driftIntegralPpm;
+                                    boolean saturatedHigh = candidate >= driftMaxPpm && excessMs > 0.0;
+                                    boolean saturatedLow = candidate <= -driftMaxPpm && excessMs < 0.0;
+                                    if (!saturatedHigh && !saturatedLow) {
+                                        driftIntegralPpm += driftKiPpmPerMsSec * excessMs * elapsedSec;
+                                        driftIntegralPpm = Math.max(-driftMaxIntegralPpm,
+                                                Math.min(driftMaxIntegralPpm, driftIntegralPpm));
+                                    }
+                                    double rawPpm = Math.max(-driftMaxPpm,
+                                            Math.min(driftMaxPpm, pTerm + driftIntegralPpm));
+                                    output.setDriftPpm((int) Math.round(rawPpm));
+                                } else {
+                                    double rawPpm = Math.max(-driftMaxPpm,
+                                            Math.min(driftMaxPpm, driftIntegralPpm));
+                                    output.setDriftPpm((int) Math.round(rawPpm));
+                                }
+                            }
+                            lastDriftPiNanos = nowNanos;
+                        } else {
+                            adjustment = discreteAdjustment;
+                            if (adjustment != 0 && (adjustment > 0 ? count >= 3 : count >= 2)) {
+                                outputFrames = queue.adjustDrift(samples, count, chunkFrames + 1, adjustment);
+                                drift.commit(adjustment);
+                            }
+                        }
+                    }
                 }
                 writeFloatDriftAdjustedFrames(session, output, queue, samples, outputFrames, null,
                         blockGeneration, adjustment);
@@ -2736,7 +2995,7 @@ public final class ReceiverService extends Service {
                 observedExpiredFrames = expiredFrames;
                 observedOversizedGapSkips = oversizedGapSkips;
                 observedUnderruns = underrunsBefore;
-                int reportedUnderruns = output.underrunCount();
+                int reportedUnderruns = metricsSnapshot.underrunCount;
                 if (reportedUnderruns >= 0) {
                     synchronized (STATUS_LOCK) {
                         if (statusAudioId == session.id) {
@@ -2823,11 +3082,48 @@ public final class ReceiverService extends Service {
         if (!retryDeferredOboeClose()) {
             throw new IOException("Previous Oboe stream has not closed");
         }
-        int budgetMs = lowLatency ? Pcm16FrameStream.LOW_LATENCY_AUDIO_TRACK_BUFFER_MS
-                : Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS;
+        int budgetMs = lowLatency ? 24 : Pcm16FrameStream.BALANCED_AUDIO_TRACK_BUFFER_MS;
         int totalBudgetFrames = sampleRate * budgetMs / 1000;
         try {
             PlaybackOutput output = OboePlaybackOutput.open(sampleRate, channels, totalBudgetFrames, maxWriteFrames);
+            recordOutputOpened(session, output);
+            return output;
+        } catch (UnsatisfiedLinkError error) {
+            throw new IOException("Oboe native library unavailable", error);
+        }
+    }
+
+    PlaybackOutput openOboeSingleStageOutput(AudioSession session, int sampleRate, int channels,
+            boolean lowLatency, AodTelemetrySnapshot.Transport transport, int maxWriteFrames)
+            throws IOException {
+        if (!retryDeferredOboeClose()) {
+            throw new IOException("Previous Oboe stream has not closed");
+        }
+        int ringMs;
+        int startMs;
+        int targetMs;
+        if (transport == AodTelemetrySnapshot.Transport.USB_DIRECT) {
+            ringMs = lowLatency ? 24 : 48;
+            startMs = lowLatency ? 8 : 16;
+            targetMs = startMs;
+        } else if (transport == AodTelemetrySnapshot.Transport.USB_ADB) {
+            ringMs = lowLatency ? 30 : 60;
+            startMs = lowLatency ? 10 : 20;
+            targetMs = startMs;
+        } else {
+            ringMs = lowLatency ? 45 : 90;
+            startMs = lowLatency ? 16 : 32;
+            targetMs = startMs;
+        }
+        int streamBudgetMs = lowLatency ? 12 : 24;
+        int streamBudgetFrames = sampleRate * streamBudgetMs / 1000;
+        int ringCapacityFrames = sampleRate * ringMs / 1000;
+        int startThresholdFrames = sampleRate * startMs / 1000;
+        int targetFillFrames = sampleRate * targetMs / 1000;
+        try {
+            PlaybackOutput output = OboePlaybackOutput.openSingleStage(sampleRate, channels,
+                    streamBudgetFrames, ringCapacityFrames, startThresholdFrames, targetFillFrames,
+                    maxWriteFrames);
             recordOutputOpened(session, output);
             return output;
         } catch (UnsatisfiedLinkError error) {
@@ -2939,7 +3235,7 @@ public final class ReceiverService extends Service {
             if (written < 0 || written > frameCount - offset)
                 throw new IOException("Oboe returned an invalid partial frame count: " + written);
             if (written == 0) {
-                java.util.concurrent.locks.LockSupport.parkNanos(1_500_000L);
+                java.util.concurrent.locks.LockSupport.parkNanos(500_000L);
                 if (Thread.currentThread().isInterrupted())
                     throw new IOException("Oboe output write interrupted");
                 continue;
@@ -3227,15 +3523,19 @@ public final class ReceiverService extends Service {
                 long observedUdpPayloadGeneration = udpQueue == null ? 0 : udpQueue.payloadGeneration();
                 long driftObservedPlayedFrames = 0;
                 boolean driftNeedsRealAudio = false;
+                PlaybackOutput.MetricsSnapshot lastMetricsSnapshot = output.snapshotMetrics(
+                        session.trackWrittenFrames, driftObservedPlayedFrames);
                 while (true) {
                     ensureRunning(session);
                     awaitFocusResume(session);
                     long driftResetGeneration = session.driftResetGeneration;
                     long nowNanos = System.nanoTime();
                     if (driftResetGeneration != observedDriftResetGeneration) {
-                        long head = output.playbackHeadPosition();
+                        lastMetricsSnapshot = output.snapshotMetrics(
+                                session.trackWrittenFrames, driftObservedPlayedFrames);
+                        long head = lastMetricsSnapshot.playbackHeadPosition;
                         if (head >= 0) driftObservedPlayedFrames = session.driftPlaybackHead.update((int) head, nowNanos);
-                        int underruns = output.discontinuityCount();
+                        int underruns = lastMetricsSnapshot.discontinuityCount;
                         session.driftLastOutputDiscontinuities = underruns;
                         pcm.beginDriftCorrection(output.sampleRate(), udpQueue == null
                                 ? backlogTargetFrames : udpQueue.targetFrames(), nowNanos);
@@ -3245,10 +3545,12 @@ public final class ReceiverService extends Service {
                     }
                     if (!driftStarted) {
                         nowNanos = System.nanoTime();
-                        long head = output.playbackHeadPosition();
+                        lastMetricsSnapshot = output.snapshotMetrics(
+                                session.trackWrittenFrames, driftObservedPlayedFrames);
+                        long head = lastMetricsSnapshot.playbackHeadPosition;
                         if (head >= 0) session.driftPlaybackHead.reset((int) head, nowNanos);
                         driftObservedPlayedFrames = 0;
-                        session.driftLastOutputDiscontinuities = output.discontinuityCount();
+                        session.driftLastOutputDiscontinuities = lastMetricsSnapshot.discontinuityCount;
                         pcm.beginDriftCorrection(output.sampleRate(), udpQueue == null
                                 ? backlogTargetFrames : udpQueue.targetFrames(), nowNanos);
                         driftStarted = true;
@@ -3268,9 +3570,9 @@ public final class ReceiverService extends Service {
                                     || udpExpiredBefore != observedUdpExpired
                                     || udpOversizedGapBefore != observedUdpOversizedGaps
                                     || udpPayloadGenerationBefore != observedUdpPayloadGeneration);
-                    long readHead = output.playbackHeadPosition();
+                    long readHead = lastMetricsSnapshot.playbackHeadPosition;
                     if (readHead >= 0) session.driftPlaybackHead.update((int) readHead, nowNanos);
-                    int previousUnderruns = output.discontinuityCount();
+                    int previousUnderruns = lastMetricsSnapshot.discontinuityCount;
                     boolean headAdvancing = readHead >= 0 && session.driftPlaybackHead.isAdvancing(nowNanos);
                     boolean underrunBeforeRead = session.driftLastOutputDiscontinuities >= 0 && previousUnderruns >= 0
                             && previousUnderruns != session.driftLastOutputDiscontinuities;
@@ -3301,12 +3603,15 @@ public final class ReceiverService extends Service {
                     }
                     publishTcpBacklogMetrics(session, udpQueue, pcm);
                     nowNanos = System.nanoTime();
-                    long playbackPosition = output.playbackHeadPosition();
+                    PlaybackOutput.MetricsSnapshot metricsSnapshot = output.snapshotMetrics(
+                            session.trackWrittenFrames, driftObservedPlayedFrames);
+                    lastMetricsSnapshot = metricsSnapshot;
+                    long playbackPosition = metricsSnapshot.playbackHeadPosition;
                     long playedFrames = playbackPosition < 0 ? driftObservedPlayedFrames
                             : session.driftPlaybackHead.update((int) playbackPosition, nowNanos);
-                    int underruns = output.discontinuityCount();
-                    int trackUnderruns = output.underrunCount();
-                    session.oboeXrunCount = output.oboeXrunCount();
+                    int underruns = metricsSnapshot.discontinuityCount;
+                    int trackUnderruns = metricsSnapshot.underrunCount;
+                    session.oboeXrunCount = metricsSnapshot.oboeXrunCount;
                     boolean playbackAdvancing = playbackPosition >= 0
                             && session.driftPlaybackHead.isAdvancing(nowNanos);
                     boolean headAdvanced = playedFrames > driftObservedPlayedFrames;
@@ -3349,7 +3654,7 @@ public final class ReceiverService extends Service {
                             ? backlogTargetFrames : udpQueue.targetFrames();
                     long sourceBufferedFrames = udpQueue == null
                             ? Math.max(0, input.available() / frameBytes) : udpQueue.sourceBufferedFrames();
-                    long pendingOutputFrames = output.pendingFrames(session.trackWrittenFrames, playedFrames);
+                    long pendingOutputFrames = metricsSnapshot.pendingFrames;
                     if (pendingOutputFrames < 0) {
                         pcm.resetDriftCorrection();
                         driftStarted = false;
@@ -3371,7 +3676,7 @@ public final class ReceiverService extends Service {
                     writePcmDriftAdjustedFrames(session, output, pcm, buffer, count, outputBytes,
                             frameBytes, blockGeneration, udpPcmInput, sourceReadAdjustmentFrames);
                     if (trackUnderruns >= 0) {
-                        int reportedUnderruns = output.underrunCount();
+                        int reportedUnderruns = trackUnderruns;
                         if (udpQueue != null) udpQueue.reportTrackUnderruns(reportedUnderruns);
                         synchronized (STATUS_LOCK) {
                             if (statusAudioId == session.id) {
@@ -3685,14 +3990,19 @@ public final class ReceiverService extends Service {
     }
 
     private void finishAudio(AudioSession session, String failure) {
-        if (currentAudio != session) return;
-        currentAudio = null;
+        AudioRequest next = null;
+        synchronized (audioSessionLock) {
+            if (currentAudio != session) return;
+            currentAudio = null;
+            String phase = uiOperation.phase();
+            if (pendingAudio != null && !destroyed && (ReceiverUiOperation.STARTING.equals(phase)
+                    || ReceiverUiOperation.RUNNING.equals(phase)) && uiOperation.owns(session.ownerId)) {
+                next = pendingAudio;
+                pendingAudio = null;
+            }
+        }
         clearAudioMetrics(session.id);
-        String phase = uiOperation.phase();
-        if (pendingAudio != null && !destroyed && (ReceiverUiOperation.STARTING.equals(phase)
-                || ReceiverUiOperation.RUNNING.equals(phase)) && uiOperation.owns(session.ownerId)) {
-            AudioRequest next = pendingAudio;
-            pendingAudio = null;
+        if (next != null) {
             startAudio(next);
             return;
         }

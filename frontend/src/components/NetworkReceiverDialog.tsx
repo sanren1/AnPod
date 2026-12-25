@@ -13,7 +13,7 @@ import { NetworkSetupWizard } from "./NetworkSetupWizard";
 import { ReceiverAppManager } from "./ReceiverAppManager";
 import { ConfirmDialog } from "./ConfirmDialog";
 
-export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroundChoicePrefill, networkRecoveryMode, onConnect, preferredBindingReference, setupWizard, usbDevices, usbSeenDevices, receiverManagerOnly, initialReceiverSerial, requiredChoices, disabled, receiverOperationBusy, receiverOperationResult, receiverOperationProgress, audioSessionActive, bindingProfiles, offers, error, onError, onStart, onSetOfferListener, onAcceptOffer, onReceiverSerialChange, onRefreshDevices, onReceiverOperation, onAddDevice, onRestoreOfferListener, onOpenReceiverManager, onClose }: {
+export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroundChoicePrefill, networkRecoveryMode, onConnect, preferredBindingReference, setupWizard, usbDevices, usbSeenDevices, receiverManagerOnly, initialReceiverSerial, requiredChoices, disabled, receiverOperationBusy, receiverOperationResult, receiverOperationProgress, audioSessionActive, bindingProfiles, offers, error, onError, onStart, onSetOfferListener, onAcceptOffer, onReceiverSerialChange, onRefreshDevices, onReceiverOperation, onAddDevice, onPaired, onRestoreOfferListener, onOpenReceiverManager, onClose }: {
   snapshot: Snapshot;
   backgroundStartMode: boolean; backgroundChoicePrefill: { localAddress: string; bindingReference: string };
   networkRecoveryMode: boolean; onConnect: (bindingReference?: string, localAddress?: string) => void; preferredBindingReference: string;
@@ -24,10 +24,11 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
   usbDevices: Device[]; usbSeenDevices: Device[]; disabled: boolean; receiverOperationBusy: boolean; receiverOperationResult: ReceiverUsbOperationResult | null; receiverOperationProgress: ReceiverInstallProgress | null; audioSessionActive: boolean; bindingProfiles: Record<string, { platform?: string }>; offers: HostDiscoverySnapshot; error: string; onError: (error: string) => void;
   onStart: (request: NetworkStartRequest) => void; onSetOfferListener: (localAddress: string, allowed: boolean, bindingReference?: string, silent?: boolean) => Promise<boolean>;
   onAcceptOffer: (offerId: string, bindingReference: string) => void; onReceiverSerialChange: (serial: string) => void;
-  onRefreshDevices: () => void; onReceiverOperation: (operation: ReceiverUsbOperation) => void; onAddDevice: () => void; onRestoreOfferListener: () => void; onOpenReceiverManager: () => void; onClose: () => void;
+  onRefreshDevices: () => void; onReceiverOperation: (operation: ReceiverUsbOperation) => void; onAddDevice: () => void; onPaired?: (bindingReference: string) => void; onRestoreOfferListener: () => void; onOpenReceiverManager: () => void; onClose: () => void;
 }) {
   const [method, setMethod] = useState<"bootstrap" | "paired">(backgroundStartMode ? "paired" : "bootstrap");
-  const [setupStep, setSetupStep] = useState<1 | 2 | 3>(1);
+  const [setupStep, setSetupStep] = useState<1 | 2>(1);
+  const [offerBindings, setOfferBindings] = useState<Record<string, string>>({});
   const [interfaces, setInterfaces] = useState<PrivateIpv4Interface[]>([]);
   const [receiverInterfaces, setReceiverInterfaces] = useState<ReceiverIpv4Interface[]>([]);
   const [bindings, setBindings] = useState<string[]>([]);
@@ -747,9 +748,39 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
     <button className="primary-button" type="button" disabled={busy} onClick={onAddDevice}>{strings.network.addDeviceUsb}</button>
     {errorBlock}
   </section> : <section className="saved-devices">
+    {unmatchedOffers.length > 0 && <div className="unmatched-offers" role="region" aria-label={strings.network.unmatchedOfferTitle}>
+      {unmatchedOffers.map(offer => {
+        const chosenBinding = (offerBindings[offer.id] && rowRefs.includes(offerBindings[offer.id]))
+          ? offerBindings[offer.id]
+          : (bindingReference && rowRefs.includes(bindingReference) ? bindingReference : rowRefs[0] ?? "");
+        return <div key={offer.id} className="device-row is-request unmatched-offer-card">
+          <div className="device-row-main">
+            <div className="device-row-copy">
+              <strong>{strings.network.unmatchedOfferTitle}</strong>
+              <small>{offer.endpoint}</small>
+            </div>
+            <div className="device-row-actions">
+              <button className="dialog-secondary" type="button" disabled={busy} onClick={() => setDismissedOffers(current => [...current, offer.id])}>{strings.network.declineRequest}</button>
+              <button className="primary-button" type="button" disabled={busy || !chosenBinding} onClick={() => { if (!chosenBinding) return; selectRow(chosenBinding); onAcceptOffer(offer.id, chosenBinding); }}>{strings.network.acceptRequest}</button>
+            </div>
+          </div>
+          <label className="unmatched-offer-select">
+            <span>{strings.network.unmatchedOfferSelectDevice}</span>
+            <select value={chosenBinding} disabled={busy} onChange={event => {
+              const value = event.target.value;
+              setOfferBindings(current => ({ ...current, [offer.id]: value }));
+              setBindingReference(value);
+            }}>
+              {rowRefs.map(reference => <option key={reference} value={reference}>{choiceLabels.get(reference) ?? bindingLabel(reference)}</option>)}
+            </select>
+          </label>
+        </div>;
+      })}
+    </div>}
     <ul>{rowRefs.map(reference => <SavedDeviceRow key={reference} label={choiceLabels.get(reference) ?? bindingLabel(reference)}
       online={(snapshot.presence ?? []).some(entry => entry.bindingReference === reference && entry.online)}
       offer={liveOffers.find(offer => offerRow(offer) === reference) ?? null} error={rowErrorFor(reference)} errorRef={alertRef} busy={busy}
+      highlighted={!!backgroundChoicePrefill.bindingReference && backgroundChoicePrefill.bindingReference === reference}
       connecting={disabled && targetRef === reference} onConnect={() => { selectRow(reference); onConnect(reference, localAddress); }}
       onAccept={() => { const offer = liveOffers.find(value => offerRow(value) === reference); if (!offer) return; selectRow(reference); onAcceptOffer(offer.id, reference); }}
       onDecline={() => { const offer = liveOffers.find(value => offerRow(value) === reference); if (offer) setDismissedOffers(current => [...current, offer.id]); }} />)}</ul>
@@ -775,9 +806,6 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
         <input required value={peer} disabled={busy} onChange={event => { peerManuallyEdited.current = true; peerSelectionSource.current = "manual"; setPeer(event.target.value); setLocalError(""); onError(""); }} placeholder="192.168.1.2:45678" autoComplete="off" inputMode="decimal" aria-invalid={!!shownError && !isIpv4Endpoint(peer) || peerOutsideSubnet || undefined} />
       </label>
       {peerOutsideSubnet && <small className="network-validation-warning">{strings.network.invalidSubnetConnectDisabled}</small>}
-      {unmatchedOffers.length > 0 && <div className="candidate-list" aria-label={strings.network.unverifiedDiscoveryCandidates}>
-        {unmatchedOffers.map(offer => <button type="button" key={offer.id} disabled={busy || !bindingReference} onClick={() => { if (bindingReference) onAcceptOffer(offer.id, bindingReference); }}><span>{offer.endpoint}</span><small>{strings.network.acceptRequest}</small></button>)}
-      </div>}
       <div className="network-more-actions">
         <button className="text-button network-refresh" type="button" onClick={() => void loadNetworkInfo()} disabled={busy}><Search size={15} />{strings.network.refreshInterfacesAndBindings}</button>
         <button className="primary-button network-connect" type="submit" disabled={busy || !canStart}>{disabled ? strings.network.processing : strings.network.connectReceiverDirectly}</button>
@@ -792,16 +820,14 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
         onRefreshDevices={onRefreshDevices} receiverAction={receiverAction} receiverError={receiverError} receiverStatus={receiverStatus}
         receiverNeedsUpgrade={receiverNeedsUpgrade} receiverOperationResult={receiverOperationResult} updateCandidate={updateCandidate}
         candidateLoading={candidateLoading} updateCandidateError={updateCandidateError} canRequestUsbInstall={canRequestUsbInstall}
-        audioSessionActive={audioSessionActive} checkReceiver={checkReceiver} serialRef={serialRef} error={error} alertRef={alertRef}
-        interfaces={interfaces} localAddress={localAddress} setLocalAddress={setLocalAddress} receiverAddress={receiverAddress}
-        setReceiverAddress={setReceiverAddress} receiverInterfaces={receiverInterfaces} compatibleReceiverInterfaces={compatibleReceiverInterfaces}
-        hasValidBootstrapPairs={validBootstrapPairs.length > 0} singleBootstrapPair={validBootstrapPairs.length === 1} localError={localError} loadNetworkInfo={loadNetworkInfo}
-        canStart={canStart} onInstallOrUpgrade={requestUsbOperation} onUsbPair={async (targetSerial: string) => {
+        audioSessionActive={audioSessionActive} checkReceiver={checkReceiver} error={error} localError={localError} alertRef={alertRef}
+        onInstallOrUpgrade={requestUsbOperation} onUsbPair={async (targetSerial: string) => {
           setLoading(true); setLocalError(""); onError("");
           try {
-            await invokeApp<string>("pair_usb_receiver", { serial: targetSerial });
+            const bindingRef = await invokeApp<string>("pair_usb_receiver", { serial: targetSerial });
             await loadNetworkInfo();
-            onClose();
+            if (onPaired) onPaired(bindingRef);
+            else onClose();
           } catch (pairError) {
             setLocalError(String(pairError));
           } finally {
@@ -811,7 +837,7 @@ export function NetworkReceiverDialog({ snapshot, backgroundStartMode, backgroun
       />}
       {!setupWizard && receiverManagerOnly && advanced}
       {!setupWizard && !receiverManagerOnly && deviceList}
-      {!setupWizard && !receiverManagerOnly && <details className="network-more" open={moreOpen || unmatchedOffers.length > 0} onToggle={event => setMoreOpen(event.currentTarget.open)}>
+      {!setupWizard && !receiverManagerOnly && <details className="network-more" open={moreOpen} onToggle={event => setMoreOpen(event.currentTarget.open)}>
         <summary>{strings.network.more}</summary>
         {moreOptions}
         <div className="network-more-actions">

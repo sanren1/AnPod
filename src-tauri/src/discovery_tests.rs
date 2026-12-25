@@ -220,3 +220,69 @@ fn probe_schedule_ignores_a_cached_address_outside_the_interface() {
         );
     }
 }
+
+#[test]
+fn single_binding_recovery_stops_early_upon_authenticated_reply() {
+    let mut interface = interface_for_test(Ipv4Addr::LOCALHOST, 8);
+    interface.gateways = vec![Ipv4Addr::LOCALHOST];
+    let secret = [0x42u8; 32];
+    let binding = DiscoveryBinding {
+        reference: "recovery".into(),
+        secret,
+    };
+    let responder =
+        UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, DISCOVERY_PORT))).unwrap();
+    responder
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let responder_thread = thread::spawn(move || {
+        let mut buf = [0u8; 128];
+        let mut replied = false;
+        while !replied {
+            let (length, source) = responder.recv_from(&mut buf).unwrap();
+            let frame = &buf[..length];
+            if frame.len() == AUTH_FRAME_BYTES
+                && &frame[..4] == MAGIC
+                && frame[4] == AUTH_VERSION
+                && frame[5] == AUTH_PROBE
+            {
+                let nonce: [u8; 16] = frame[8..24].try_into().unwrap();
+                let tag = binding_tag(&secret);
+                let mut reply = [0u8; AUTH_FRAME_BYTES];
+                reply[..4].copy_from_slice(MAGIC);
+                reply[4] = AUTH_VERSION;
+                reply[5] = AUTH_CANDIDATE;
+                reply[8..24].copy_from_slice(&nonce);
+                reply[24..26].copy_from_slice(&45_678u16.to_be_bytes());
+                reply[26..34].copy_from_slice(&tag);
+                reply[34..].copy_from_slice(&candidate_mac(&secret, &nonce, &tag, 45_678));
+                responder.send_to(&reply, source).unwrap();
+                replied = true;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let candidates = discover_binding_on_interface(
+        &interface,
+        &[Ipv4Addr::LOCALHOST],
+        None,
+        &binding,
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    responder_thread.join().unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        candidates[0].endpoint,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 45_678))
+    );
+    assert_eq!(candidates[0].binding_reference.as_deref(), Some("recovery"));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "single-binding recovery should stop early instead of waiting 2s (took {elapsed:?})"
+    );
+}

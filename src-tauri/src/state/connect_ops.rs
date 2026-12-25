@@ -220,22 +220,37 @@ impl AppState {
                         .await?;
                 }
                 "udp" => {
-                    let Some(interface) = self.preferred_interface() else {
-                        return Ok(Preflight::new("chooseDevice"));
-                    };
-                    let local = interface.address.to_string();
-                    let found = self.discover_network_receivers(&local).await?;
-                    token_check(token)?;
-                    let mut matches = found
-                        .iter()
-                        .filter(|item| item.binding_reference.as_deref() == Some(binding));
-                    let Some(candidate) = matches.next() else {
-                        return Ok(Preflight::new("offline"));
-                    };
-                    if matches.next().is_some() {
+                    let interfaces = self.presence_interfaces();
+                    if interfaces.is_empty() {
                         return Ok(Preflight::new("chooseDevice"));
                     }
-                    let peer = candidate.endpoint.to_string();
+                    let mut matched: Option<(String, String)> = None;
+                    for interface in interfaces {
+                        token_check(token)?;
+                        let candidate_local = interface.address.to_string();
+                        let found = match self.discover_network_receivers(&candidate_local).await {
+                            Ok(found) => found,
+                            Err(_) if token.is_cancelled() => {
+                                return Err(token_check(token).unwrap_err())
+                            }
+                            Err(_) => continue,
+                        };
+                        token_check(token)?;
+                        let mut matches = found
+                            .iter()
+                            .filter(|item| item.binding_reference.as_deref() == Some(binding));
+                        let Some(candidate) = matches.next() else {
+                            continue;
+                        };
+                        if matches.next().is_some() {
+                            return Ok(Preflight::new("chooseDevice"));
+                        }
+                        matched = Some((candidate_local, candidate.endpoint.to_string()));
+                        break;
+                    }
+                    let Some((local, peer)) = matched else {
+                        return Ok(Preflight::new("offline"));
+                    };
                     let started = self
                         .start_network_audio_inner(
                             app,
@@ -860,6 +875,10 @@ impl AppState {
 
         let mut mix_format = Some(windows_mix_format(native));
         if play_on_phone {
+            if let Some(error) = owner.snapshot().last_error {
+                let _ = owner.stop();
+                return Err(error);
+            }
             mix_format = self.start_session_audio_sink(source)?;
             self.audio.mute_active()?;
         } else {

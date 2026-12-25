@@ -197,13 +197,29 @@ void StreamSession::receiveUdp() {
     std::array<uint8_t, kAnpdMaxDatagramBytes + 1> packet;
     while (!udpStopping_) {
         pollfd p{udpFd_, POLLIN, 0};
-        int ready = ::poll(&p, 1, 100);
+        int ready = ::poll(&p, 1, 10);
         if (ready < 0 && errno == EINTR) continue;
-        if (!ready) continue;
-        if (ready < 0 || !(p.revents & POLLIN)) { end("UDP socket failed"); return; }
+        if (!ready) {
+            if (!udpStopping_) ingress_->flushExpiredReorder(nowNanos());
+            continue;
+        }
+        if (ready < 0) { end("UDP socket failed"); return; }
+        if (p.revents & POLLERR) {
+            int sockErr = 0;
+            socklen_t errLen = sizeof(sockErr);
+            (void)::getsockopt(udpFd_, SOL_SOCKET, SO_ERROR, &sockErr, &errLen);
+            if (!(p.revents & POLLIN)) continue;
+        }
+        if (!(p.revents & POLLIN)) { end("UDP socket failed"); return; }
         ssize_t n = ::recv(udpFd_, packet.data(), packet.size(), 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { end("UDP receive failed"); return; }
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ECONNREFUSED || errno == EHOSTUNREACH || errno == ENETUNREACH) {
+                continue;
+            }
+            end("UDP receive failed");
+            return;
+        }
         if (n > 0 && static_cast<size_t>(n) <= kAnpdMaxDatagramBytes) ingress_->accept({packet.data(), static_cast<size_t>(n)});
     }
 }
@@ -282,7 +298,10 @@ std::string StreamSession::controlLoop() {
             bool supportedFormat = supportedAudioFormat(format_);
             bool isFloat32 = format_.sampleFormat == 3;
             uint32_t supported = p5c::kCapAuthenticatedStatus | p5c::kCapPlaybackProgress | p5c::kCapTerminalCause |
-                                 (supportedFormat ? p5c::kCapAudioV2 | p5c::kCapAudioFloat32 | (wireless ? 0 : p5c::kCapAudioAdbStream)
+                                 (supportedFormat ? p5c::kCapAudioV2 | p5c::kCapAudioFloat32 |
+                                                        (wireless ? p5c::kCapUdpXorFec
+                                                                  : (p5c::kCapAudioAdbStream |
+                                                                     p5c::kCapStreamLargeFrames))
                                                   : 0);
             if (intentNonce_) supported |= p5c::kCapConnectionIntent;
             uint32_t wiredRequired = p5c::kCapAudioAdbStream | p5c::kCapAudioV2 |
@@ -352,6 +371,7 @@ std::string StreamSession::controlLoop() {
                                                    return sink_.write(samples.data(), frames);
                                                });
                 if (!ingress_) return "audio ingress refused the negotiated format";
+                if (!wireless) ingress_->setMaxPayloadBytes(kMaxStreamPayloadBytes);
                 if (!sink_.open(format_)) {
                     // Answered RESULT_FAILED like Java, so the PC reports a START failure, then the session ends.
                     std::string reason = sink_.failureReason();

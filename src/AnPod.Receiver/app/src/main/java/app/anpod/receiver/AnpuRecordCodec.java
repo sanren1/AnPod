@@ -63,7 +63,8 @@ final class AnpuRecordCodec {
         validateHeader(bytes);
         int type = bytes[5] & 0xff;
         int bodyLength = ((bytes[6] & 0xff) << 8) | (bytes[7] & 0xff);
-        if (bodyLength < 1 || bodyLength > MAX_BODY_BYTES
+        int maxBody = type == AUDIO ? UdpPacketDecoder.MAX_STREAM_DATAGRAM_BYTES : MAX_BODY_BYTES;
+        if (bodyLength < 1 || bodyLength > maxBody
                 || bytes.length != HEADER_BYTES + bodyLength) throw new IOException("invalid ANPU body length");
         byte[] body = new byte[bodyLength];
         System.arraycopy(bytes, HEADER_BYTES, body, 0, bodyLength);
@@ -78,7 +79,8 @@ final class AnpuRecordCodec {
         int type = header[5] & 0xff;
         if (type < HANDSHAKE || type > AUDIO) throw new IOException("unknown ANPU record type");
         int bodyLength = ((header[6] & 0xff) << 8) | (header[7] & 0xff);
-        if (bodyLength < 1 || bodyLength > MAX_BODY_BYTES) throw new IOException("invalid ANPU body length");
+        int maxBody = type == AUDIO ? UdpPacketDecoder.MAX_STREAM_DATAGRAM_BYTES : MAX_BODY_BYTES;
+        if (bodyLength < 1 || bodyLength > maxBody) throw new IOException("invalid ANPU body length");
     }
 
     private static void readFully(InputStream input, byte[] target, int offset, int length) throws IOException {
@@ -92,7 +94,8 @@ final class AnpuRecordCodec {
     }
 
     private static void validateBody(int type, byte[] body) throws IOException {
-        if (body == null || body.length < 1 || body.length > MAX_BODY_BYTES)
+        int maxBody = type == AUDIO ? UdpPacketDecoder.MAX_STREAM_DATAGRAM_BYTES : MAX_BODY_BYTES;
+        if (body == null || body.length < 1 || body.length > maxBody)
             throw new IOException("invalid ANPU body length");
         switch (type) {
             case HANDSHAKE: validateHandshake(body); return;
@@ -130,7 +133,7 @@ final class AnpuRecordCodec {
 
     private static void validateAudio(byte[] body) throws IOException {
         if (body.length < UdpPacketDecoder.HEADER_BYTES + UdpPacketDecoder.TAG_BYTES
-                || body.length > UdpPacketDecoder.MAX_DATAGRAM_BYTES
+                || body.length > UdpPacketDecoder.MAX_STREAM_DATAGRAM_BYTES
                 || body[0] != 'A' || body[1] != 'N' || body[2] != 'P' || body[3] != 'D'
                 || (body[4] & 0xff) != 2 || (body[5] & 0xff) != UdpPacketDecoder.FORMAT
                         && (body[5] & 0xff) != UdpPacketDecoder.AUDIO
@@ -138,7 +141,7 @@ final class AnpuRecordCodec {
                 || body[6] != 0 || body[7] != 0)
             throw new IOException("invalid ANPU audio body");
         int payloadLength = ((body[32] & 0xff) << 8) | (body[33] & 0xff);
-        if (payloadLength > UdpPacketDecoder.MAX_PLAINTEXT_BYTES
+        if (payloadLength > UdpPacketDecoder.MAX_STREAM_PLAINTEXT_BYTES
                 || body.length != UdpPacketDecoder.HEADER_BYTES + payloadLength + UdpPacketDecoder.TAG_BYTES
                 || ((body[5] & 0xff) == UdpPacketDecoder.FORMAT && payloadLength != 16))
             throw new IOException("invalid ANPD payload length");

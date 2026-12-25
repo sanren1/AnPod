@@ -64,6 +64,14 @@ static IMMDeviceEnumerator* g_pEnumerator = NULL;
 static IAudioClient* g_pAudioClient = NULL;
 static IAudioCaptureClient* g_pCaptureClient = NULL;
 static std::mutex g_audioClientMutex;
+static std::mutex g_keepaliveMutex;
+static IAudioClient* g_pKeepaliveAudioClient = NULL;
+static IAudioRenderClient* g_pKeepaliveRenderClient = NULL;
+static UINT32 g_keepaliveBufferFrames = 0;
+static HANDLE g_hKeepaliveEvent = NULL;
+static HANDLE g_hKeepaliveStopEvent = NULL;
+static HANDLE g_hKeepaliveThread = NULL;
+static volatile BOOL g_bKeepaliveRunning = FALSE;
 static HANDLE g_hCaptureEvent = NULL;
 static HANDLE g_hStopEvent = NULL;
 static HANDLE g_hCaptureThread = NULL;
@@ -72,6 +80,7 @@ static volatile BOOL g_bRunning = FALSE;
 static volatile BOOL g_bListening = FALSE;
 static volatile BOOL g_bConnected = FALSE;
 static volatile LONG64 g_sentPcmBytes = 0;
+static volatile LONG g_activePeriodFrames = 0;
 static std::mutex g_pcmCallbackMutex;
 static PcmCallback g_pcmCallback = NULL;
 static void* g_pcmCallbackUserData = NULL;
@@ -366,12 +375,156 @@ static BOOL EnsureCaptureEventsCreated(void)
     return TRUE;
 }
 
+static BOOL IsFormatCompatibleForClient3(
+    const WAVEFORMATEX* mixFormat,
+    const WAVEFORMATEXTENSIBLE* target)
+{
+    if (mixFormat == NULL || target == NULL)
+    {
+        return FALSE;
+    }
+    if (mixFormat->nSamplesPerSec != target->Format.nSamplesPerSec ||
+        mixFormat->nChannels != target->Format.nChannels ||
+        mixFormat->wBitsPerSample != target->Format.wBitsPerSample)
+    {
+        return FALSE;
+    }
+    const GUID* mixSubtype = NULL;
+    if (mixFormat->wFormatTag == WAVE_FORMAT_PCM)
+    {
+        mixSubtype = &kSubtypePcm;
+    }
+    else if (mixFormat->wFormatTag == WAVE_FORMAT_IEEE_FLOAT)
+    {
+        mixSubtype = &kSubtypeFloat;
+    }
+    else if (mixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+        mixFormat->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))
+    {
+        mixSubtype = &((const WAVEFORMATEXTENSIBLE*)mixFormat)->SubFormat;
+    }
+    if (mixSubtype == NULL)
+    {
+        return FALSE;
+    }
+    return IsEqualGUID(*mixSubtype, target->SubFormat) ? TRUE : FALSE;
+}
+
+static UINT32 ComputePeriodFramesFromDevicePeriod(IAudioClient* audioClient, UINT32 sampleRate)
+{
+    if (audioClient == NULL || sampleRate == 0)
+    {
+        return 0;
+    }
+    REFERENCE_TIME defaultPeriod = 0;
+    REFERENCE_TIME minPeriod = 0;
+    if (FAILED(audioClient->GetDevicePeriod(&defaultPeriod, &minPeriod)) || defaultPeriod <= 0)
+    {
+        return 0;
+    }
+    UINT64 frames = ((UINT64)defaultPeriod * (UINT64)sampleRate + 5000000ULL) / 10000000ULL;
+    return frames > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (UINT32)frames;
+}
+
+static BOOL TryInitializeAudioClient3LowPeriod(
+    IAudioClient* audioClient,
+    const WAVEFORMATEXTENSIBLE* target,
+    HANDLE captureEvent,
+    UINT32* outPeriodFrames)
+{
+    IAudioClient3* audioClient3 = NULL;
+    HRESULT hr = audioClient->QueryInterface(__uuidof(IAudioClient3), (void**)&audioClient3);
+    if (FAILED(hr) || audioClient3 == NULL)
+    {
+        return FALSE;
+    }
+
+    WAVEFORMATEX* mixFormat = NULL;
+    hr = audioClient3->GetMixFormat(&mixFormat);
+    if (FAILED(hr) || mixFormat == NULL)
+    {
+        audioClient3->Release();
+        return FALSE;
+    }
+
+    BOOL initialized = FALSE;
+    if (IsFormatCompatibleForClient3(mixFormat, target))
+    {
+        UINT32 defaultPeriod = 0;
+        UINT32 fundamentalPeriod = 0;
+        UINT32 minPeriod = 0;
+        UINT32 maxPeriod = 0;
+        hr = audioClient3->GetSharedModeEnginePeriod(
+            mixFormat, &defaultPeriod, &fundamentalPeriod, &minPeriod, &maxPeriod);
+        if (SUCCEEDED(hr) && minPeriod > 0 && minPeriod <= defaultPeriod)
+        {
+            const DWORD sharedFlags =
+                AUDCLNT_STREAMFLAGS_LOOPBACK |
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+            hr = audioClient3->InitializeSharedAudioStream(
+                sharedFlags,
+                minPeriod,
+                mixFormat,
+                NULL);
+            if (SUCCEEDED(hr))
+            {
+                if (captureEvent != NULL)
+                {
+                    hr = audioClient->SetEventHandle(captureEvent);
+                }
+                if (SUCCEEDED(hr))
+                {
+                    wchar_t logBuf[160];
+                    swprintf_s(
+                        logBuf,
+                        L"AnPod: IAudioClient3 low-period loopback active (default=%u, min=%u, rate=%u).\n",
+                        defaultPeriod,
+                        minPeriod,
+                        mixFormat->nSamplesPerSec);
+                    OutputDebugStringW(logBuf);
+                    if (outPeriodFrames != NULL)
+                    {
+                        *outPeriodFrames = minPeriod;
+                    }
+                    initialized = TRUE;
+                }
+                else
+                {
+                    OutputDebugStringW(L"AnPod: IAudioClient3 SetEventHandle failed; falling back.\n");
+                }
+            }
+            else
+            {
+                wchar_t logBuf[160];
+                swprintf_s(
+                    logBuf,
+                    L"AnPod: IAudioClient3 InitializeSharedAudioStream failed (0x%08lX); falling back to IAudioClient.\n",
+                    (unsigned long)hr);
+                OutputDebugStringW(logBuf);
+            }
+        }
+    }
+
+    CoTaskMemFree(mixFormat);
+    audioClient3->Release();
+    return initialized;
+}
+
 static BOOL InitializeWasapiClient(
     IAudioClient* audioClient,
     const WAVEFORMATEXTENSIBLE* target,
     HANDLE captureEvent,
     HRESULT* outHr)
 {
+    UINT32 periodFrames = 0;
+    if (captureEvent != NULL &&
+        TryInitializeAudioClient3LowPeriod(audioClient, target, captureEvent, &periodFrames))
+    {
+        InterlockedExchange(&g_activePeriodFrames, (LONG)periodFrames);
+        if (outHr != NULL) *outHr = S_OK;
+        return TRUE;
+    }
+
     const DWORD eventFlags =
         AUDCLNT_STREAMFLAGS_LOOPBACK |
         AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
@@ -400,6 +553,12 @@ static BOOL InitializeWasapiClient(
             0,
             (const WAVEFORMATEX*)target,
             NULL);
+        if (SUCCEEDED(hr))
+        {
+            periodFrames = ComputePeriodFramesFromDevicePeriod(
+                audioClient, target->Format.nSamplesPerSec);
+            InterlockedExchange(&g_activePeriodFrames, (LONG)periodFrames);
+        }
         if (outHr != NULL) *outHr = hr;
         return SUCCEEDED(hr);
     }
@@ -409,8 +568,343 @@ static BOOL InitializeWasapiClient(
         hr = audioClient->SetEventHandle(captureEvent);
     }
 
+    if (SUCCEEDED(hr))
+    {
+        periodFrames = ComputePeriodFramesFromDevicePeriod(
+            audioClient, target->Format.nSamplesPerSec);
+        InterlockedExchange(&g_activePeriodFrames, (LONG)periodFrames);
+    }
     if (outHr != NULL) *outHr = hr;
     return SUCCEEDED(hr);
+}
+
+static DWORD WINAPI SilentKeepaliveThread(LPVOID lpParam)
+{
+    (void)lpParam;
+    const HRESULT comHr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    const BOOL comInitialized = SUCCEEDED(comHr);
+
+    while (g_bKeepaliveRunning)
+    {
+        HANDLE waitEvent = g_hKeepaliveEvent;
+        HANDLE stopEvent = g_hKeepaliveStopEvent;
+        if (waitEvent != NULL && stopEvent != NULL)
+        {
+            HANDLE handles[2] = { waitEvent, stopEvent };
+            DWORD waitResult = WaitForMultipleObjects(2, handles, FALSE, 50);
+            if (waitResult == WAIT_OBJECT_0 + 1)
+            {
+                break;
+            }
+        }
+        else if (stopEvent != NULL)
+        {
+            if (WaitForSingleObject(stopEvent, 50) == WAIT_OBJECT_0)
+            {
+                break;
+            }
+        }
+        else
+        {
+            Sleep(50);
+        }
+
+        if (!g_bKeepaliveRunning)
+        {
+            break;
+        }
+
+        IAudioClient* audioClient = NULL;
+        IAudioRenderClient* renderClient = NULL;
+        UINT32 bufferFrames = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_keepaliveMutex);
+            audioClient = g_pKeepaliveAudioClient;
+            renderClient = g_pKeepaliveRenderClient;
+            bufferFrames = g_keepaliveBufferFrames;
+            if (audioClient != NULL) audioClient->AddRef();
+            if (renderClient != NULL) renderClient->AddRef();
+        }
+
+        if (audioClient == NULL || renderClient == NULL || bufferFrames == 0)
+        {
+            if (renderClient != NULL) renderClient->Release();
+            if (audioClient != NULL) audioClient->Release();
+            break;
+        }
+
+        UINT32 padding = 0;
+        HRESULT hr = audioClient->GetCurrentPadding(&padding);
+        if (SUCCEEDED(hr) && padding < bufferFrames)
+        {
+            UINT32 framesToWrite = bufferFrames - padding;
+            BYTE* data = NULL;
+            hr = renderClient->GetBuffer(framesToWrite, &data);
+            if (SUCCEEDED(hr))
+            {
+                hr = renderClient->ReleaseBuffer(framesToWrite, AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+        }
+
+        renderClient->Release();
+        audioClient->Release();
+
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr))
+        {
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            {
+                OutputDebugStringW(L"AnPod: Silent render keepalive invalidated; exiting thread.\n");
+            }
+            break;
+        }
+    }
+
+    if (comInitialized)
+    {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+static void StopSilentRenderKeepalive(BOOL joinAndRelease)
+{
+    g_bKeepaliveRunning = FALSE;
+
+    HANDLE stopEvent = NULL;
+    HANDLE wakeEvent = NULL;
+    HANDLE threadHandle = NULL;
+    {
+        std::lock_guard<std::mutex> lock(g_keepaliveMutex);
+        stopEvent = g_hKeepaliveStopEvent;
+        wakeEvent = g_hKeepaliveEvent;
+        if (g_pKeepaliveAudioClient != NULL)
+        {
+            g_pKeepaliveAudioClient->Stop();
+        }
+        if (joinAndRelease)
+        {
+            threadHandle = g_hKeepaliveThread;
+            g_hKeepaliveThread = NULL;
+        }
+    }
+
+    if (stopEvent != NULL)
+    {
+        SetEvent(stopEvent);
+    }
+    if (wakeEvent != NULL)
+    {
+        SetEvent(wakeEvent);
+    }
+
+    if (!joinAndRelease)
+    {
+        return;
+    }
+
+    if (threadHandle != NULL)
+    {
+        WaitForSingleObject(threadHandle, 2000);
+        CloseHandle(threadHandle);
+    }
+
+    IAudioRenderClient* oldRender = NULL;
+    IAudioClient* oldAudio = NULL;
+    HANDLE oldEvent = NULL;
+    HANDLE oldStop = NULL;
+    {
+        std::lock_guard<std::mutex> lock(g_keepaliveMutex);
+        oldRender = g_pKeepaliveRenderClient;
+        oldAudio = g_pKeepaliveAudioClient;
+        oldEvent = g_hKeepaliveEvent;
+        oldStop = g_hKeepaliveStopEvent;
+        g_pKeepaliveRenderClient = NULL;
+        g_pKeepaliveAudioClient = NULL;
+        g_hKeepaliveEvent = NULL;
+        g_hKeepaliveStopEvent = NULL;
+        g_keepaliveBufferFrames = 0;
+    }
+
+    if (oldRender != NULL) oldRender->Release();
+    if (oldAudio != NULL) oldAudio->Release();
+    if (oldEvent != NULL) CloseHandle(oldEvent);
+    if (oldStop != NULL) CloseHandle(oldStop);
+}
+
+static void StartSilentRenderKeepalive(IMMDevice* device)
+{
+    if (device == NULL)
+    {
+        return;
+    }
+
+    StopSilentRenderKeepalive(TRUE);
+
+    IAudioClient* audioClient = NULL;
+    HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&audioClient);
+    if (FAILED(hr) || audioClient == NULL)
+    {
+        OutputDebugStringW(L"AnPod: Silent render keepalive Activate failed; continuing without keepalive.\n");
+        return;
+    }
+
+    WAVEFORMATEX* mixFormat = NULL;
+    hr = audioClient->GetMixFormat(&mixFormat);
+    if (FAILED(hr) || mixFormat == NULL)
+    {
+        audioClient->Release();
+        OutputDebugStringW(L"AnPod: Silent render keepalive GetMixFormat failed; continuing without keepalive.\n");
+        return;
+    }
+
+    HANDLE keepaliveEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE stopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (stopEvent == NULL)
+    {
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CoTaskMemFree(mixFormat);
+        audioClient->Release();
+        return;
+    }
+
+    /* 100 ms shared-mode silent render buffer keeps WASAPI loopback pumped across silence. */
+    const REFERENCE_TIME bufferDuration = 1000000;
+    BOOL useEvent = (keepaliveEvent != NULL);
+    if (useEvent)
+    {
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            bufferDuration,
+            0,
+            mixFormat,
+            NULL);
+        if (hr == E_INVALIDARG)
+        {
+            useEvent = FALSE;
+            hr = audioClient->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                bufferDuration,
+                0,
+                mixFormat,
+                NULL);
+        }
+    }
+    else
+    {
+        hr = audioClient->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            0,
+            bufferDuration,
+            0,
+            mixFormat,
+            NULL);
+    }
+
+    CoTaskMemFree(mixFormat);
+
+    if (FAILED(hr))
+    {
+        wchar_t logBuf[160];
+        swprintf_s(
+            logBuf,
+            L"AnPod: Silent render keepalive Initialize failed (0x%08lX); continuing without keepalive.\n",
+            (unsigned long)hr);
+        OutputDebugStringW(logBuf);
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CloseHandle(stopEvent);
+        audioClient->Release();
+        return;
+    }
+
+    if (useEvent)
+    {
+        hr = audioClient->SetEventHandle(keepaliveEvent);
+        if (FAILED(hr))
+        {
+            OutputDebugStringW(L"AnPod: Silent render keepalive SetEventHandle failed; continuing without keepalive.\n");
+            CloseHandle(keepaliveEvent);
+            CloseHandle(stopEvent);
+            audioClient->Release();
+            return;
+        }
+    }
+    else if (keepaliveEvent != NULL)
+    {
+        CloseHandle(keepaliveEvent);
+        keepaliveEvent = NULL;
+    }
+
+    UINT32 bufferFrames = 0;
+    hr = audioClient->GetBufferSize(&bufferFrames);
+    if (FAILED(hr) || bufferFrames == 0)
+    {
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CloseHandle(stopEvent);
+        audioClient->Release();
+        return;
+    }
+
+    IAudioRenderClient* renderClient = NULL;
+    hr = audioClient->GetService(__uuidof(IAudioRenderClient), (void**)&renderClient);
+    if (FAILED(hr) || renderClient == NULL)
+    {
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CloseHandle(stopEvent);
+        audioClient->Release();
+        return;
+    }
+
+    BYTE* data = NULL;
+    hr = renderClient->GetBuffer(bufferFrames, &data);
+    if (SUCCEEDED(hr))
+    {
+        hr = renderClient->ReleaseBuffer(bufferFrames, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+    if (FAILED(hr))
+    {
+        renderClient->Release();
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CloseHandle(stopEvent);
+        audioClient->Release();
+        return;
+    }
+
+    hr = audioClient->Start();
+    if (FAILED(hr))
+    {
+        renderClient->Release();
+        if (keepaliveEvent != NULL) CloseHandle(keepaliveEvent);
+        CloseHandle(stopEvent);
+        audioClient->Release();
+        OutputDebugStringW(L"AnPod: Silent render keepalive Start failed; continuing without keepalive.\n");
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_keepaliveMutex);
+        g_pKeepaliveAudioClient = audioClient;
+        g_pKeepaliveRenderClient = renderClient;
+        g_keepaliveBufferFrames = bufferFrames;
+        g_hKeepaliveEvent = keepaliveEvent;
+        g_hKeepaliveStopEvent = stopEvent;
+        g_bKeepaliveRunning = TRUE;
+    }
+
+    HANDLE threadHandle = CreateThread(NULL, 0, SilentKeepaliveThread, NULL, 0, NULL);
+    if (threadHandle == NULL)
+    {
+        OutputDebugStringW(L"AnPod: Silent render keepalive thread creation failed; continuing without keepalive.\n");
+        StopSilentRenderKeepalive(TRUE);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_keepaliveMutex);
+        g_hKeepaliveThread = threadHandle;
+    }
+    OutputDebugStringW(L"AnPod: Silent render keepalive stream started.\n");
 }
 
 static BOOL ReadMixFormatV2(IAudioClient* audioClient, AudioCaptureFormatV2* result)
@@ -533,6 +1027,7 @@ static void ReleaseActiveCaptureInterfaces(void)
 static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
 {
     OutputDebugStringW(L"AnPod: WASAPI device invalidated; rebinding default render endpoint.\n");
+    StopSilentRenderKeepalive(TRUE);
     ReleaseActiveCaptureInterfaces();
 
     while (g_bRunning)
@@ -577,9 +1072,9 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
 
         IAudioClient* newAudioClient = NULL;
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, NULL, (void**)&newAudioClient);
-        device->Release();
         if (FAILED(hr) || newAudioClient == NULL)
         {
+            device->Release();
             SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
                 DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
             continue;
@@ -591,6 +1086,7 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
         {
             if (!ReadMixFormatV2(newAudioClient, &newFormat))
             {
+                device->Release();
                 newAudioClient->Release();
                 continue;
             }
@@ -613,6 +1109,7 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
 
         if (!InitializeWasapiClient(newAudioClient, &target, g_hCaptureEvent, &hr))
         {
+            device->Release();
             newAudioClient->Release();
             SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
                 DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
@@ -623,6 +1120,7 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
         hr = newAudioClient->GetService(__uuidof(IAudioCaptureClient), (void**)&newCaptureClient);
         if (FAILED(hr) || newCaptureClient == NULL)
         {
+            device->Release();
             newAudioClient->Release();
             SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
                 DefaultMessageForCode(ANPOD_ERR_DEVICE_INVALIDATED));
@@ -632,6 +1130,7 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
         hr = newAudioClient->Start();
         if (FAILED(hr))
         {
+            device->Release();
             newCaptureClient->Release();
             newAudioClient->Release();
             SetLastErrorState(ANPOD_ERR_DEVICE_INVALIDATED,
@@ -656,11 +1155,15 @@ static BOOL RebindDefaultEndpoint(BOOL isFloatMode, UINT32 targetSampleRate)
 
         if (!installed)
         {
+            device->Release();
             newAudioClient->Stop();
             newCaptureClient->Release();
             newAudioClient->Release();
             return FALSE;
         }
+
+        StartSilentRenderKeepalive(device);
+        device->Release();
 
         SetLastErrorState(ANPOD_OK, NULL);
         OutputDebugStringW(L"AnPod: WASAPI default render endpoint rebound successfully.\n");
@@ -977,34 +1480,77 @@ static DWORD WINAPI FloatCaptureThread(LPVOID lpParam)
                 break;
             }
 
-            if (!AnPodDispatchFloatFramesV2(
-                (const float*)data,
-                framesAvailable,
-                activeSampleRate,
-                (uint16_t)g_captureFormatV2.captureChannels,
-                !g_bStreamingEnabled || (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == NULL,
-                outBuf,
-                &nextFrameIndex,
-                callback,
-                userData))
-            {
-                g_pCaptureClient->ReleaseBuffer(framesAvailable);
-                SetLastErrorState(ANPOD_ERR_PCM_CALLBACK, "Float32 packet could not be dispatched without truncation");
-                g_bRunning = FALSE;
-                break;
-            }
+            const uint16_t channels = (uint16_t)g_captureFormatV2.captureChannels;
+            const BOOL silent =
+                !g_bStreamingEnabled || (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == NULL;
 
-            hr = g_pCaptureClient->ReleaseBuffer(framesAvailable);
-            if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+            if (framesAvailable <= maxFrames && channels == 2 && activeSampleRate != 0 && callback != NULL)
             {
-                deviceInvalidated = TRUE;
-                break;
+                if (framesAvailable > 0)
+                {
+                    const size_t sampleCount = (size_t)framesAvailable * channels;
+                    if (silent)
+                    {
+                        memset(outBuf, 0, sampleCount * sizeof(float));
+                    }
+                    else
+                    {
+                        memcpy(outBuf, data, sampleCount * sizeof(float));
+                    }
+                }
+
+                /* Release the WASAPI engine buffer before invoking the Rust callback so
+                   downstream work never stalls the audio engine. */
+                hr = g_pCaptureClient->ReleaseBuffer(framesAvailable);
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+                {
+                    deviceInvalidated = TRUE;
+                    break;
+                }
+                if (FAILED(hr))
+                {
+                    ReportFloatCaptureFailure("WASAPI ReleaseBuffer", hr);
+                    g_bRunning = FALSE;
+                    break;
+                }
+
+                if (framesAvailable > 0)
+                {
+                    callback(outBuf, framesAvailable, activeSampleRate, channels, nextFrameIndex, userData);
+                    nextFrameIndex += framesAvailable;
+                }
             }
-            if (FAILED(hr))
+            else
             {
-                ReportFloatCaptureFailure("WASAPI ReleaseBuffer", hr);
-                g_bRunning = FALSE;
-                break;
+                if (!AnPodDispatchFloatFramesV2(
+                    (const float*)data,
+                    framesAvailable,
+                    activeSampleRate,
+                    channels,
+                    silent,
+                    outBuf,
+                    &nextFrameIndex,
+                    callback,
+                    userData))
+                {
+                    g_pCaptureClient->ReleaseBuffer(framesAvailable);
+                    SetLastErrorState(ANPOD_ERR_PCM_CALLBACK, "Float32 packet could not be dispatched without truncation");
+                    g_bRunning = FALSE;
+                    break;
+                }
+
+                hr = g_pCaptureClient->ReleaseBuffer(framesAvailable);
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED)
+                {
+                    deviceInvalidated = TRUE;
+                    break;
+                }
+                if (FAILED(hr))
+                {
+                    ReportFloatCaptureFailure("WASAPI ReleaseBuffer", hr);
+                    g_bRunning = FALSE;
+                    break;
+                }
             }
             if (!g_bRunning) break;
             hr = g_pCaptureClient->GetNextPacketSize(&packetLength);
@@ -1618,6 +2164,17 @@ int ANPOD_CALL AudioCapture_Start(void)
         return 0;
     }
 
+    if (g_pEnumerator != NULL)
+    {
+        IMMDevice* keepaliveDevice = NULL;
+        if (SUCCEEDED(g_pEnumerator->GetDefaultAudioEndpoint(eRender, eConsole, &keepaliveDevice)) &&
+            keepaliveDevice != NULL)
+        {
+            StartSilentRenderKeepalive(keepaliveDevice);
+            keepaliveDevice->Release();
+        }
+    }
+
     return 1;
 }
 
@@ -1665,6 +2222,8 @@ void ANPOD_CALL AudioCapture_Stop(void)
             g_pAudioClient->Stop();
         }
     }
+
+    StopSilentRenderKeepalive(FALSE);
 }
 
 void ANPOD_CALL AudioCapture_Cleanup(void)
@@ -1677,6 +2236,8 @@ void ANPOD_CALL AudioCapture_Cleanup(void)
         CloseHandle(g_hCaptureThread);
         g_hCaptureThread = NULL;
     }
+
+    StopSilentRenderKeepalive(TRUE);
 
     if (g_hListenThread != NULL)
     {
@@ -1735,6 +2296,7 @@ void ANPOD_CALL AudioCapture_Cleanup(void)
     }
 
     InterlockedExchange64(&g_sentPcmBytes, 0);
+    InterlockedExchange(&g_activePeriodFrames, 0);
 
     {
         std::lock_guard<std::mutex> lock(g_pcmCallbackMutex);
@@ -1777,6 +2339,22 @@ int ANPOD_CALL AudioCapture_IsConnected(char* outBuf, int bufSize)
 uint64_t ANPOD_CALL AudioCapture_GetSentPcmBytes(void)
 {
     return (uint64_t)InterlockedCompareExchange64(&g_sentPcmBytes, 0, 0);
+}
+
+int ANPOD_CALL AudioCapture_GetActivePeriodFrames(uint32_t* outFrames)
+{
+    if (outFrames == NULL)
+    {
+        return 0;
+    }
+    LONG frames = InterlockedCompareExchange(&g_activePeriodFrames, 0, 0);
+    if (frames <= 0)
+    {
+        *outFrames = 0;
+        return 0;
+    }
+    *outFrames = (uint32_t)frames;
+    return 1;
 }
 
 void ANPOD_CALL AudioCapture_SetConnectToken(const char* token)

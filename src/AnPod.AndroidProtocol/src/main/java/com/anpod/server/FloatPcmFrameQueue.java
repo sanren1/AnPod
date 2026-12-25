@@ -9,6 +9,10 @@ public final class FloatPcmFrameQueue {
     public static final int FADE_MS = 3;
     public static final int LOW_LATENCY_INITIAL_MS = 20;
     public static final int BALANCED_INITIAL_MS = 40;
+    public static final int USB_LOW_LATENCY_INITIAL_MS = 10;
+    public static final int USB_BALANCED_INITIAL_MS = 20;
+    public static final int USB_ADB_LOW_LATENCY_INITIAL_MS = 14;
+    public static final int USB_ADB_BALANCED_INITIAL_MS = 26;
     private static final int LOW_LATENCY_MAX_MS = 60;
     private static final int BALANCED_MAX_MS = 150;
     private static final int MIN_PACKET_WINDOW_MS = 5;
@@ -21,9 +25,9 @@ public final class FloatPcmFrameQueue {
     private final ArrayList<Packet> packets;
     private final int sampleRate;
     private final int maxPacketFrames;
-    private final int initialTargetFrames;
-    private final int maxQueuedFrames;
-    private final long maxPacketAgeNanos;
+    private int initialTargetFrames;
+    private int maxQueuedFrames;
+    private long maxPacketAgeNanos;
     private final int fadeFrames;
     private final float[] lastFrame = new float[CHANNELS];
     private boolean hasPlayoutFrame;
@@ -57,13 +61,20 @@ public final class FloatPcmFrameQueue {
     }
 
     public FloatPcmFrameQueue(int sampleRate, boolean lowLatency, int maxPacketFrames) {
+        this(sampleRate, lowLatency, maxPacketFrames,
+                lowLatency ? LOW_LATENCY_INITIAL_MS : BALANCED_INITIAL_MS);
+    }
+
+    public FloatPcmFrameQueue(int sampleRate, boolean lowLatency, int maxPacketFrames, int initialMs) {
         if (sampleRate <= 0) throw new IllegalArgumentException("sample rate must be positive");
         if (maxPacketFrames <= 0) throw new IllegalArgumentException("max packet frames must be positive");
+        int maxMs = lowLatency ? LOW_LATENCY_MAX_MS : BALANCED_MAX_MS;
+        if (initialMs < 0 || initialMs > maxMs) {
+            throw new IllegalArgumentException("initial target ms must be within [0, " + maxMs + "]");
+        }
         this.sampleRate = sampleRate;
         this.maxPacketFrames = maxPacketFrames;
-        int initialMs = lowLatency ? LOW_LATENCY_INITIAL_MS : BALANCED_INITIAL_MS;
-        int maxMs = lowLatency ? LOW_LATENCY_MAX_MS : BALANCED_MAX_MS;
-        initialTargetFrames = framesForMillis(sampleRate, initialMs);
+        initialTargetFrames = initialMs == 0 ? 0 : framesForMillis(sampleRate, initialMs);
         maxQueuedFrames = framesForMillis(sampleRate, maxMs);
         maxPacketAgeNanos = maxMs * NANOS_PER_MILLI;
         int framesPerWindow = framesForMillis(sampleRate, MIN_PACKET_WINDOW_MS);
@@ -175,7 +186,7 @@ public final class FloatPcmFrameQueue {
                 wait();
                 continue;
             }
-            if (!started && queuedFrames > initialTargetFrames) trimStartupExcess();
+            if (!started && initialTargetFrames > 0 && queuedFrames > initialTargetFrames) trimStartupExcess();
             int frames = poll(destination, destinationFrameOffset, maxFrames);
             if (frames > 0) {
                 started = true;
@@ -284,7 +295,9 @@ public final class FloatPcmFrameQueue {
         if (!hasPlayoutFrame || packets.isEmpty() || maxFrames == 0) return 0;
         long gap = packets.get(0).frameIndex - playoutFrame;
         if (Long.compareUnsigned(gap, 0) <= 0) return 0;
-        if (Long.compareUnsigned(gap, initialTargetFrames) > 0) {
+        int maxConcealGap = initialTargetFrames > 0
+                ? initialTargetFrames : framesForMillis(sampleRate, GAP_WAIT_MS * 2);
+        if (Long.compareUnsigned(gap, maxConcealGap) > 0) {
             playoutFrame = packets.get(0).frameIndex;
             hasAdvanced = true;
             oversizedGapSkips++;
@@ -354,7 +367,53 @@ public final class FloatPcmFrameQueue {
         fade(samples, frameOffset, frameCount, channels, fadeFrames, false);
     }
 
-    public int initialTargetFrames() { return initialTargetFrames; }
+    public synchronized void setInitialTargetFrames(int frames) {
+        if (frames < 0 || frames > maxQueuedFrames) {
+            throw new IllegalArgumentException("initial target frames must be within [0, " + maxQueuedFrames + "]");
+        }
+        initialTargetFrames = frames;
+        notifyAll();
+    }
+
+    /** Tightens the Java ingress queue for single-stage native Oboe handoff and trims stale backlog. */
+    public synchronized void configureSingleStagePassThrough(int maxQueuedMs, int trimTargetFrames) {
+        initialTargetFrames = 0;
+        if (maxQueuedMs > 0) {
+            int boundedFrames = Math.max(maxPacketFrames, framesForMillis(sampleRate, maxQueuedMs));
+            if (boundedFrames < maxQueuedFrames) {
+                maxQueuedFrames = boundedFrames;
+                maxPacketAgeNanos = (long) maxQueuedMs * NANOS_PER_MILLI;
+            }
+        }
+        trimToLatestLocked(Math.max(0, trimTargetFrames));
+        notifyAll();
+    }
+
+    public synchronized void trimToLatest(int targetFrames) {
+        trimToLatestLocked(Math.max(0, targetFrames));
+    }
+
+    private void trimToLatestLocked(int targetFrames) {
+        while (packets.size() > 1 && queuedFrames > targetFrames) {
+            Packet oldest = packets.get(0);
+            int remaining = oldest.frameCount - oldest.offsetFrames;
+            if (queuedFrames - remaining < targetFrames) break;
+            packets.remove(0);
+            queuedFrames -= remaining;
+            droppedFrames += remaining;
+            noteReceiverDrop(oldest.frameIndex + oldest.offsetFrames, remaining);
+        }
+        if (!packets.isEmpty()) {
+            Packet head = packets.get(0);
+            long headStart = head.frameIndex + head.offsetFrames;
+            if (!hasAdvanced || Long.compareUnsigned(headStart, playoutFrame) > 0) {
+                playoutFrame = headStart;
+                hasAdvanced = true;
+            }
+        }
+    }
+
+    public synchronized int initialTargetFrames() { return initialTargetFrames; }
     public int audioTrackBufferFrames(int capacityFrames, boolean lowLatency) {
         return Pcm16FrameStream.requestedAudioTrackBufferFrames(sampleRate, capacityFrames, lowLatency);
     }

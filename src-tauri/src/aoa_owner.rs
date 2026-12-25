@@ -7,13 +7,14 @@ use crate::{
     p5c::{
         self, Ack, ReceiverCapabilities, ReceiverState, SessionAudioQueue, TerminalCause,
         AUDIO_PROTOCOL_MAJOR, BIND, CAPABILITIES_QUERY, CAP_AUDIO_FLOAT32, CAP_AUDIO_V2,
-        CAP_PLAYBACK_PROGRESS, CAP_SOURCE_FRAME_LOSS, CAP_SOURCE_SEGMENT_START, HEARTBEAT,
-        HOST_TO_RECEIVER_CONTROL, MANAGEMENT_CONTROL_MAJOR, PAUSE, PLAYBACK_PROGRESS_QUERY,
-        RECEIVER_TO_HOST_CONTROL, RESULT_OK, RESULT_USER_STOPPED, RESUME, SELECT_MODE, START, STOP,
+        CAP_PLAYBACK_PROGRESS, CAP_SOURCE_FRAME_LOSS, CAP_SOURCE_SEGMENT_START,
+        CAP_STREAM_LARGE_FRAMES, HEARTBEAT, HOST_TO_RECEIVER_CONTROL, MANAGEMENT_CONTROL_MAJOR,
+        PAUSE, PLAYBACK_PROGRESS_QUERY, RECEIVER_TO_HOST_CONTROL, RESULT_OK, RESULT_USER_STOPPED,
+        RESUME, SELECT_MODE, START, STOP,
     },
     protocol::{
         AudioFormatV2, PacketEncoder, PacketType, PcmFormat, HOST_TO_RECEIVER, MAX_DATAGRAM_LEN,
-        MAX_PAYLOAD_LEN,
+        MAX_PAYLOAD_LEN, MAX_STREAM_DATAGRAM_LEN, MAX_STREAM_PAYLOAD_LEN,
     },
     receiver::{
         PlaybackDiagnostics, StartupDiagnosticsCapture, StartupDiagnosticsRecorder,
@@ -84,11 +85,36 @@ impl CancelIo for TcpCancel {
 struct TcpRecordReader(TcpStream);
 impl RecordReader for TcpRecordReader {
     fn read_record(&mut self) -> io::Result<Record> {
-        let deadline = Instant::now() + RECORD_DEADLINE;
         let mut header = [0; 8];
-        tcp_read_exact_until(&mut self.0, &mut header, deadline)?;
+        let mut received = 0usize;
+        while received == 0 {
+            match self.0.read(&mut header) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stream closed",
+                    ))
+                }
+                Ok(count) => received = count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let deadline = Instant::now() + RECORD_DEADLINE;
+        if received < header.len() {
+            tcp_read_exact_until(&mut self.0, &mut header[received..], deadline)?;
+        }
         let length = u16::from_be_bytes([header[6], header[7]]) as usize;
-        if &header[..4] != b"ANPU" || header[4] != 1 || !(1..=1200).contains(&length) {
+        if &header[..4] != b"ANPU"
+            || header[4] != 1
+            || !(1..=crate::aoa::MAX_BODY_LEN).contains(&length)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid ANPU header",
@@ -116,14 +142,12 @@ fn tcp_read_exact_until(
     deadline: Instant,
 ) -> io::Result<()> {
     while !bytes.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "record deadline expired",
             ));
         }
-        stream.set_read_timeout(Some(remaining))?;
         match stream.read(bytes) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -148,14 +172,12 @@ fn tcp_write_all_until(
     deadline: Instant,
 ) -> io::Result<()> {
     while !bytes.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "record deadline expired",
             ));
         }
-        stream.set_write_timeout(Some(remaining))?;
         match stream.write(bytes) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "stream closed")),
             Ok(count) => bytes = &bytes[count..],
@@ -182,6 +204,7 @@ pub(crate) struct AoaOwner {
     worker: Option<JoinHandle<Result<(), String>>>,
     audio_queue: SessionAudioQueue,
     snapshot: Arc<Mutex<AoaSnapshot>>,
+    pcm_payload_bytes_sent: Arc<AtomicU64>,
     transport: RecordTransport,
 }
 
@@ -233,6 +256,13 @@ impl AoaOwner {
     ) -> Result<Self, String> {
         stream
             .set_nonblocking(false)
+            .map_err(|error| format!("Unable to configure the ADB record socket: {error}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .set_read_timeout(Some(RECORD_DEADLINE))
+            .map_err(|error| format!("Unable to configure the ADB record socket: {error}"))?;
+        stream
+            .set_write_timeout(Some(RECORD_DEADLINE))
             .map_err(|error| format!("Unable to configure the ADB record socket: {error}"))?;
         let cancel = TcpCancel(stream.try_clone().map_err(|e| e.to_string())?);
         let reader = TcpRecordReader(stream.try_clone().map_err(|e| e.to_string())?);
@@ -500,6 +530,7 @@ impl AoaOwner {
             worker: Some(worker),
             audio_queue: queue,
             snapshot,
+            pcm_payload_bytes_sent: worker_bytes,
             transport,
         })
     }
@@ -601,10 +632,13 @@ impl AoaOwner {
         self.audio_queue.clone()
     }
     pub(crate) fn snapshot(&self) -> AoaSnapshot {
-        self.snapshot
+        let mut view = self
+            .snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        view.pcm_payload_bytes_sent = self.pcm_payload_bytes_sent.load(Ordering::Relaxed);
+        view
     }
     fn join_worker(&mut self) -> Result<(), String> {
         self.worker
@@ -771,6 +805,87 @@ fn progress_schema_request_payload(schema: u8) -> &'static [u8] {
         _ => &[],
     }
 }
+struct InFlightControl {
+    kind: u8,
+    command_sequence: u64,
+    expected_ack_sequence: u64,
+    progress_schema: u8,
+    deadline: Instant,
+}
+
+fn progress_schema_for_command(kind: u8, payload: &[u8]) -> u8 {
+    if kind == PLAYBACK_PROGRESS_QUERY {
+        payload
+            .first()
+            .copied()
+            .filter(|schema| matches!(schema, 2..=6))
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+fn send_control_command<W: RecordWriter>(
+    writer: &mut W,
+    keys: &SessionKeys,
+    session_id: u64,
+    command_sequence: u64,
+    ack_sequence: u64,
+    kind: u8,
+    payload: &[u8],
+) -> Result<InFlightControl, String> {
+    let frame = p5c::encode_control(
+        &keys.host_to_receiver_control,
+        HOST_TO_RECEIVER_CONTROL,
+        session_id,
+        command_sequence,
+        kind,
+        payload,
+    )?;
+    write_record(writer, RecordType::Control, frame)?;
+    Ok(InFlightControl {
+        kind,
+        command_sequence,
+        expected_ack_sequence: ack_sequence,
+        progress_schema: progress_schema_for_command(kind, payload),
+        deadline: Instant::now() + RECORD_DEADLINE,
+    })
+}
+
+fn decode_in_flight_ack(
+    record: &Record,
+    keys: &SessionKeys,
+    session_id: u64,
+    command_sequence: &mut u64,
+    ack_sequence: &mut u64,
+    in_flight: InFlightControl,
+) -> Result<Ack, String> {
+    require_record_type(record, RecordType::Control)?;
+    p5c::verify_control_frame(
+        &record.body,
+        &keys.receiver_to_host_control,
+        RECEIVER_TO_HOST_CONTROL,
+        session_id,
+    )?;
+    let ack = p5c::decode_ack_with_format_schema(
+        &record.body,
+        in_flight.expected_ack_sequence,
+        in_flight.kind,
+        in_flight.command_sequence,
+        true,
+        in_flight.progress_schema,
+    )?;
+    *command_sequence = in_flight
+        .command_sequence
+        .checked_add(1)
+        .ok_or_else(|| "P5-C command sequence exhausted.".to_string())?;
+    *ack_sequence = in_flight
+        .expected_ack_sequence
+        .checked_add(1)
+        .ok_or_else(|| "P5-C ACK sequence exhausted.".to_string())?;
+    Ok(ack)
+}
+
 fn exchange_command<W: RecordWriter>(
     writer: &mut W,
     records: &Receiver<Result<Record, String>>,
@@ -780,48 +895,24 @@ fn exchange_command<W: RecordWriter>(
     payload: &[u8],
 ) -> Result<Ack, String> {
     let (keys, session_id, command_sequence, ack_sequence) = context;
-    let command = *command_sequence;
-    let frame = p5c::encode_control(
-        &keys.host_to_receiver_control,
-        HOST_TO_RECEIVER_CONTROL,
+    let in_flight = send_control_command(
+        writer,
+        keys,
         session_id,
-        command,
+        *command_sequence,
+        *ack_sequence,
         kind,
         payload,
     )?;
-    write_record(writer, RecordType::Control, frame)?;
     let record = receive_record(records, cancel, RECORD_DEADLINE)?;
-    require_record_type(&record, RecordType::Control)?;
-    p5c::verify_control_frame(
-        &record.body,
-        &keys.receiver_to_host_control,
-        RECEIVER_TO_HOST_CONTROL,
+    decode_in_flight_ack(
+        &record,
+        keys,
         session_id,
-    )?;
-    let progress_schema = if kind == PLAYBACK_PROGRESS_QUERY {
-        payload
-            .first()
-            .copied()
-            .filter(|schema| matches!(schema, 2..=6))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let ack = p5c::decode_ack_with_format_schema(
-        &record.body,
-        *ack_sequence,
-        kind,
-        command,
-        true,
-        progress_schema,
-    )?;
-    *command_sequence = command
-        .checked_add(1)
-        .ok_or_else(|| "P5-C command sequence exhausted.".to_string())?;
-    *ack_sequence = ack_sequence
-        .checked_add(1)
-        .ok_or_else(|| "P5-C ACK sequence exhausted.".to_string())?;
-    Ok(ack)
+        command_sequence,
+        ack_sequence,
+        in_flight,
+    )
 }
 
 fn require_ack(ack: &Ack, state: ReceiverState, command: &str) -> Result<(), String> {
@@ -915,28 +1006,109 @@ fn run_owner_loop<W: RecordWriter>(
     bytes_sent: &AtomicU64,
     diagnostics: Option<StartupDiagnosticsRecorder>,
 ) -> Result<(), String> {
+    crate::network::boost_audio_thread_priority();
     let mut state = ReceiverState::ReceiverRunning;
     let mut next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
     let mut next_progress = Instant::now();
     let mut pcm16 = Vec::new();
     let mut float32 = Vec::new();
-    let mut payload = Vec::with_capacity(MAX_PAYLOAD_LEN);
-    let mut packet = Vec::with_capacity(MAX_DATAGRAM_LEN);
-    let send_loss_ledger = snapshot
+    let capability_bits = snapshot
         .lock()
         .map_err(|_| "AOA snapshot poisoned.")?
         .capabilities
-        .capability_bits
-        & (CAP_SOURCE_FRAME_LOSS | CAP_SOURCE_SEGMENT_START)
+        .capability_bits;
+    let stream_large_frames = capability_bits & CAP_STREAM_LARGE_FRAMES != 0;
+    let max_audio_payload_len = if stream_large_frames {
+        MAX_STREAM_PAYLOAD_LEN
+    } else {
+        MAX_PAYLOAD_LEN
+    };
+    let mut payload = Vec::with_capacity(max_audio_payload_len);
+    let mut packet = Vec::with_capacity(if stream_large_frames {
+        MAX_STREAM_DATAGRAM_LEN
+    } else {
+        MAX_DATAGRAM_LEN
+    });
+    let send_loss_ledger = capability_bits & (CAP_SOURCE_FRAME_LOSS | CAP_SOURCE_SEGMENT_START)
         == (CAP_SOURCE_FRAME_LOSS | CAP_SOURCE_SEGMENT_START);
+    let supports_progress = capability_bits & CAP_PLAYBACK_PROGRESS != 0;
+    let supports_terminal_cause = capability_bits & CAP_TERMINAL_CAUSE != 0;
     let mut loss_ledger_tx = LossLedgerTxState::default();
     let mut pending: Option<PendingBlock> = None;
+    let mut in_flight: Option<InFlightControl> = None;
     loop {
+        match records.try_recv() {
+            Ok(Ok(record)) => {
+                let Some(control) = in_flight.take() else {
+                    return Err(format!(
+                        "Unexpected unsolicited ANPU {:?} record.",
+                        record.kind
+                    ));
+                };
+                let kind = control.kind;
+                let ack = decode_in_flight_ack(
+                    &record,
+                    keys,
+                    session_id,
+                    &mut command_sequence,
+                    &mut ack_sequence,
+                    control,
+                )?;
+                if handle_streaming_control_ack(
+                    kind,
+                    ack,
+                    supports_terminal_cause,
+                    queue,
+                    snapshot,
+                    diagnostics.as_ref(),
+                    &mut state,
+                    &mut next_heartbeat,
+                    &mut next_progress,
+                )? {
+                    return Ok(());
+                }
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(TryRecvError::Disconnected) => {
+                return Err("AOA reader worker exited unexpectedly.".into())
+            }
+            Err(TryRecvError::Empty) => {
+                if in_flight
+                    .as_ref()
+                    .is_some_and(|control| Instant::now() >= control.deadline)
+                {
+                    cancel.cancel_io();
+                    return Err("AOA record deadline expired.".into());
+                }
+            }
+        }
+
         match commands.try_recv() {
             Ok(OwnerCommand::Abort) | Err(TryRecvError::Disconnected) => {
                 return Err("AOA session was cancelled.".into())
             }
             Ok(command) => {
+                if let Some(control) = in_flight.take() {
+                    if drain_in_flight_control(
+                        control,
+                        records,
+                        cancel,
+                        keys,
+                        session_id,
+                        &mut command_sequence,
+                        &mut ack_sequence,
+                        supports_terminal_cause,
+                        queue,
+                        snapshot,
+                        diagnostics.as_ref(),
+                        &mut state,
+                        &mut next_heartbeat,
+                        &mut next_progress,
+                    )? {
+                        reply_session_stopped(command);
+                        return Ok(());
+                    }
+                }
                 let resumed = matches!(&command, OwnerCommand::Resume(_));
                 if process_command(
                     command,
@@ -962,144 +1134,66 @@ fn run_owner_loop<W: RecordWriter>(
             Err(TryRecvError::Empty) => {}
         }
 
-        if Instant::now() >= next_heartbeat {
-            let ack = exchange_command(
-                writer,
-                records,
-                cancel,
-                (keys, session_id, &mut command_sequence, &mut ack_sequence),
-                HEARTBEAT,
-                &[],
-            )?;
-            if ack.result == RESULT_USER_STOPPED
-                && ack.state == ReceiverState::Stopped
-                && snapshot
-                    .lock()
-                    .map_err(|_| "AOA snapshot poisoned.")?
-                    .capabilities
-                    .capability_bits
-                    & CAP_TERMINAL_CAUSE
-                    != 0
-            {
-                let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
-                view.state = ReceiverState::Stopped;
-                view.terminal_cause = Some(TerminalCause::ReceiverUserStop);
-                stop_queue(queue);
-                return Ok(());
+        if in_flight.is_none() {
+            let now = Instant::now();
+            if now >= next_heartbeat {
+                in_flight = Some(send_control_command(
+                    writer,
+                    keys,
+                    session_id,
+                    command_sequence,
+                    ack_sequence,
+                    HEARTBEAT,
+                    &[],
+                )?);
+            } else if supports_progress && now >= next_progress {
+                let progress_schema = p5c::requested_progress_schema(capability_bits);
+                in_flight = Some(send_control_command(
+                    writer,
+                    keys,
+                    session_id,
+                    command_sequence,
+                    ack_sequence,
+                    PLAYBACK_PROGRESS_QUERY,
+                    progress_schema_request_payload(progress_schema),
+                )?);
             }
-            if ack.result != RESULT_OK || ack.state == ReceiverState::Stopped {
-                return Err("AOA Receiver rejected heartbeat or stopped the session.".into());
-            }
-            state = ack.state;
-            snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?.state = state;
-            next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
         }
 
-        let supports_progress = snapshot
-            .lock()
-            .map_err(|_| "AOA snapshot poisoned.")?
-            .capabilities
-            .capability_bits
-            & CAP_PLAYBACK_PROGRESS
-            != 0;
-        if supports_progress && Instant::now() >= next_progress {
-            let capability_bits = snapshot
-                .lock()
-                .map_err(|_| "AOA snapshot poisoned.")?
-                .capabilities
-                .capability_bits;
-            let progress_schema = p5c::requested_progress_schema(capability_bits);
-            let ack = exchange_command(
-                writer,
-                records,
-                cancel,
-                (keys, session_id, &mut command_sequence, &mut ack_sequence),
-                PLAYBACK_PROGRESS_QUERY,
-                progress_schema_request_payload(progress_schema),
-            )?;
-            if ack.result == RESULT_USER_STOPPED {
-                if ack.state != ReceiverState::Stopped
-                    || snapshot
-                        .lock()
-                        .map_err(|_| "AOA snapshot poisoned.")?
-                        .capabilities
-                        .capability_bits
-                        & CAP_TERMINAL_CAUSE
-                        == 0
-                {
-                    return Err(
-                        "AOA Receiver returned an invalid authenticated terminal cause.".into(),
-                    );
-                }
-                let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
-                view.state = ReceiverState::Stopped;
-                view.terminal_cause = Some(TerminalCause::ReceiverUserStop);
-                stop_queue(queue);
-                return Ok(());
-            }
-            if ack.result != RESULT_OK {
-                return Err("AOA playback progress query was rejected.".into());
-            }
-            let playback = ack.playback_progress;
-            if let Some(revision) = playback
-                .as_ref()
-                .and_then(|p| p.applied_loss_ledger_revision)
-            {
-                acknowledge_source_revision(queue, revision);
-            }
-            let next_interval = if let (Some(recorder), Some(progress)) =
-                (diagnostics.as_ref(), playback.as_ref())
-            {
-                let active = ack.state != ReceiverState::Paused && progress.output_epoch.is_some();
-                if active {
-                    let (pc_queued, pc_dropped) = match queue {
-                        SessionAudioQueue::Pcm16(queue) => {
-                            (Some(queue.queued_frames()), Some(queue.dropped_frames()))
-                        }
-                        SessionAudioQueue::Float32(queue, _) => {
-                            (Some(queue.queued_frames()), Some(queue.dropped_frames()))
-                        }
-                    };
-                    let now = Instant::now();
-                    recorder.record(progress.clone(), pc_queued, pc_dropped, now);
-                    if recorder.should_poll_fast(
-                        progress.receiver_generation,
-                        progress.output_epoch,
-                        now,
-                    ) {
-                        STARTUP_DIAGNOSTICS_INTERVAL
-                    } else {
-                        Duration::from_secs(2)
-                    }
-                } else {
-                    Duration::from_secs(2)
-                }
-            } else {
-                Duration::from_secs(2)
-            };
-            let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
-            view.state = ack.state;
-            view.playback_progress = playback;
-            next_progress = Instant::now() + next_interval;
-        }
-
-        match records.try_recv() {
-            Ok(Ok(record)) => {
-                return Err(format!(
-                    "Unexpected unsolicited ANPU {:?} record.",
-                    record.kind
-                ))
-            }
-            Ok(Err(error)) => return Err(error),
-            Err(TryRecvError::Disconnected) => {
-                return Err("AOA reader worker exited unexpectedly.".into())
-            }
-            Err(TryRecvError::Empty) => (),
-        }
+        let wait_budget = in_flight.as_ref().map_or(CONTROL_POLL, |control| {
+            control
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .min(CONTROL_POLL)
+        });
 
         if state == ReceiverState::Paused {
-            match commands.recv_timeout(CONTROL_POLL) {
+            match commands.recv_timeout(wait_budget) {
                 Ok(command) => {
+                    if matches!(&command, OwnerCommand::Abort) {
+                        return Err("AOA session was cancelled.".into());
+                    }
+                    if let Some(control) = in_flight.take() {
+                        if drain_in_flight_control(
+                            control,
+                            records,
+                            cancel,
+                            keys,
+                            session_id,
+                            &mut command_sequence,
+                            &mut ack_sequence,
+                            supports_terminal_cause,
+                            queue,
+                            snapshot,
+                            diagnostics.as_ref(),
+                            &mut state,
+                            &mut next_heartbeat,
+                            &mut next_progress,
+                        )? {
+                            reply_session_stopped(command);
+                            return Ok(());
+                        }
+                    }
                     let resumed = matches!(&command, OwnerCommand::Resume(_));
                     if process_command(
                         command,
@@ -1132,7 +1226,7 @@ fn run_owner_loop<W: RecordWriter>(
         if pending.is_none() {
             pending = match queue {
                 SessionAudioQueue::Pcm16(q) => {
-                    q.pop_timeout(&mut pcm16, CONTROL_POLL)
+                    q.pop_timeout(&mut pcm16, wait_budget)
                         .map(|i| PendingBlock {
                             frame_count: i.frame_count,
                             sample_rate: i.sample_rate,
@@ -1144,7 +1238,7 @@ fn run_owner_loop<W: RecordWriter>(
                         })
                 }
                 SessionAudioQueue::Float32(q, _) => {
-                    q.pop_timeout(&mut float32, CONTROL_POLL)
+                    q.pop_timeout(&mut float32, wait_budget)
                         .map(|i| PendingBlock {
                             frame_count: i.frame_count,
                             sample_rate: i.sample_rate,
@@ -1185,7 +1279,7 @@ fn run_owner_loop<W: RecordWriter>(
             return Err("AOA queue block does not match the authenticated format.".into());
         }
         let frame_bytes = format.frame_bytes as usize;
-        let max_frames = MAX_PAYLOAD_LEN / frame_bytes;
+        let max_frames = max_audio_payload_len / frame_bytes;
         let frames = (block.frame_count as usize - block.offset).min(max_frames);
         if frames == 0 {
             pending = None;
@@ -1222,9 +1316,21 @@ fn run_owner_loop<W: RecordWriter>(
         if send_loss_ledger {
             maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx, &mut packet)?;
         }
-        encoder
-            .encode_next_into(PacketType::Audio, frame_index, &payload, &mut packet)
-            .map_err(|e| e.to_string())?;
+        if stream_large_frames {
+            encoder
+                .encode_next_stream_into(
+                    PacketType::Audio,
+                    frame_index,
+                    &payload,
+                    MAX_STREAM_PAYLOAD_LEN,
+                    &mut packet,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            encoder
+                .encode_next_into(PacketType::Audio, frame_index, &payload, &mut packet)
+                .map_err(|e| e.to_string())?;
+        }
         let started = Instant::now();
         write_record_reusing(writer, RecordType::Audio, &mut packet)?;
         queue.timing().record_send(started.elapsed());
@@ -1233,14 +1339,162 @@ fn run_owner_loop<W: RecordWriter>(
             maybe_send_aoa_loss_ledger(writer, queue, encoder, &mut loss_ledger_tx, &mut packet)?;
         }
         bytes_sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
-        snapshot
-            .lock()
-            .map_err(|_| "AOA snapshot poisoned.")?
-            .pcm_payload_bytes_sent = bytes_sent.load(Ordering::Relaxed);
         block.offset += frames;
         if block.offset == block.frame_count as usize {
             pending = None;
         }
+    }
+}
+
+fn reply_session_stopped(command: OwnerCommand) {
+    let reply = match command {
+        OwnerCommand::Pause(tx)
+        | OwnerCommand::Resume(tx)
+        | OwnerCommand::Stop { reply: tx, .. } => Some(tx),
+        OwnerCommand::Abort => None,
+    };
+    if let Some(tx) = reply {
+        let _ = tx.send(Err("AOA Receiver stopped the session.".into()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_in_flight_control(
+    control: InFlightControl,
+    records: &Receiver<Result<Record, String>>,
+    cancel: &dyn CancelIo,
+    keys: &SessionKeys,
+    session_id: u64,
+    command_sequence: &mut u64,
+    ack_sequence: &mut u64,
+    supports_terminal_cause: bool,
+    queue: &SessionAudioQueue,
+    snapshot: &Arc<Mutex<AoaSnapshot>>,
+    diagnostics: Option<&StartupDiagnosticsRecorder>,
+    state: &mut ReceiverState,
+    next_heartbeat: &mut Instant,
+    next_progress: &mut Instant,
+) -> Result<bool, String> {
+    let remaining = control.deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        cancel.cancel_io();
+        return Err("AOA record deadline expired.".into());
+    }
+    let record = receive_record(records, cancel, remaining)?;
+    let kind = control.kind;
+    let ack = decode_in_flight_ack(
+        &record,
+        keys,
+        session_id,
+        command_sequence,
+        ack_sequence,
+        control,
+    )?;
+    handle_streaming_control_ack(
+        kind,
+        ack,
+        supports_terminal_cause,
+        queue,
+        snapshot,
+        diagnostics,
+        state,
+        next_heartbeat,
+        next_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_streaming_control_ack(
+    kind: u8,
+    ack: Ack,
+    supports_terminal_cause: bool,
+    queue: &SessionAudioQueue,
+    snapshot: &Arc<Mutex<AoaSnapshot>>,
+    diagnostics: Option<&StartupDiagnosticsRecorder>,
+    state: &mut ReceiverState,
+    next_heartbeat: &mut Instant,
+    next_progress: &mut Instant,
+) -> Result<bool, String> {
+    match kind {
+        HEARTBEAT => {
+            if ack.result == RESULT_USER_STOPPED
+                && ack.state == ReceiverState::Stopped
+                && supports_terminal_cause
+            {
+                let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
+                view.state = ReceiverState::Stopped;
+                view.terminal_cause = Some(TerminalCause::ReceiverUserStop);
+                stop_queue(queue);
+                return Ok(true);
+            }
+            if ack.result != RESULT_OK || ack.state == ReceiverState::Stopped {
+                return Err("AOA Receiver rejected heartbeat or stopped the session.".into());
+            }
+            *state = ack.state;
+            snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?.state = *state;
+            *next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
+            Ok(false)
+        }
+        PLAYBACK_PROGRESS_QUERY => {
+            if ack.result == RESULT_USER_STOPPED {
+                if ack.state != ReceiverState::Stopped || !supports_terminal_cause {
+                    return Err(
+                        "AOA Receiver returned an invalid authenticated terminal cause.".into(),
+                    );
+                }
+                let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
+                view.state = ReceiverState::Stopped;
+                view.terminal_cause = Some(TerminalCause::ReceiverUserStop);
+                stop_queue(queue);
+                return Ok(true);
+            }
+            if ack.result != RESULT_OK {
+                return Err("AOA playback progress query was rejected.".into());
+            }
+            let playback = ack.playback_progress;
+            if let Some(revision) = playback
+                .as_ref()
+                .and_then(|p| p.applied_loss_ledger_revision)
+            {
+                acknowledge_source_revision(queue, revision);
+            }
+            let next_interval = if let (Some(recorder), Some(progress)) =
+                (diagnostics, playback.as_ref())
+            {
+                let active = ack.state != ReceiverState::Paused && progress.output_epoch.is_some();
+                if active {
+                    let (pc_queued, pc_dropped) = match queue {
+                        SessionAudioQueue::Pcm16(queue) => {
+                            (Some(queue.queued_frames()), Some(queue.dropped_frames()))
+                        }
+                        SessionAudioQueue::Float32(queue, _) => {
+                            (Some(queue.queued_frames()), Some(queue.dropped_frames()))
+                        }
+                    };
+                    let now = Instant::now();
+                    recorder.record(progress.clone(), pc_queued, pc_dropped, now);
+                    if recorder.should_poll_fast(
+                        progress.receiver_generation,
+                        progress.output_epoch,
+                        now,
+                    ) {
+                        STARTUP_DIAGNOSTICS_INTERVAL
+                    } else {
+                        Duration::from_secs(2)
+                    }
+                } else {
+                    Duration::from_secs(2)
+                }
+            } else {
+                Duration::from_secs(2)
+            };
+            let mut view = snapshot.lock().map_err(|_| "AOA snapshot poisoned.")?;
+            view.state = ack.state;
+            view.playback_progress = playback;
+            *next_progress = Instant::now() + next_interval;
+            Ok(false)
+        }
+        _ => Err(format!("Unexpected in-flight P5-C command {kind}.")),
     }
 }
 
@@ -1251,6 +1505,9 @@ fn maybe_send_aoa_loss_ledger<W: RecordWriter>(
     tx: &mut LossLedgerTxState,
     packet: &mut Vec<u8>,
 ) -> Result<(), String> {
+    if !tx.should_poll_snapshot(source_segment_generation(queue)) {
+        return Ok(());
+    }
     let (snapshot, acknowledged) = match queue {
         SessionAudioQueue::Pcm16(queue) => (
             queue.source_frame_snapshot(),

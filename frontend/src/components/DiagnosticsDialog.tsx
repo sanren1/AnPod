@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, ExternalLink } from "lucide-react";
 import { strings } from "../strings";
 import type { Snapshot } from "../appTypes";
-import { invokeApp, silenceAdvice, hasActiveSession, intendedConnectionLabel, actualConnectionLabel, bindingReferenceLabel, playbackModeLabel, readableStatus, CAP_PLAYBACK_PROGRESS } from "../appRuntime";
+import { invokeApp, silenceAdvice, hasActiveSession, intendedConnectionLabel, actualConnectionLabel, bindingReferenceLabel, readableStatus, CAP_PLAYBACK_PROGRESS } from "../appRuntime";
 import { Modal } from "./Modal";
 import { ErrorDetails } from "./Modal";
 
@@ -102,7 +102,6 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
   const copyText = [
     `${strings.diagnostics.state}：${readableStatus(snapshot, snapshot.canDisconnect && snapshot.state === "error")}`,
     `${strings.diagnostics.actualConnection}：${active ? actualConnectionLabel(snapshot) : strings.diagnostics.notConnected}`,
-    `${strings.diagnostics.playbackMode}：${playbackModeLabel(snapshot.settings.playbackMode)}`,
     `${strings.diagnostics.output}：${snapshot.output === "phone" ? strings.diagnostics.phone : strings.diagnostics.computer}`,
     `${strings.diagnostics.version}：${snapshot.version}`,
     `${strings.diagnostics.capabilitySummary}：${capabilities ? strings.diagnostics.protocolCompatibility(capabilities.controlMajor, capabilities.managementCompatible, capabilities.audioMajor, capabilities.audioCompatible, capabilities.capabilityBits.toString(16), capabilities.versionCode) : strings.diagnostics.unknownCapabilities}`,
@@ -124,8 +123,7 @@ export function DiagnosticsDialog({ snapshot, onRecheck, onClose, returnFocusTar
       <p className="dialog-footnote">{strings.app.checkSource}</p>
       {checkError && <ErrorDetails summary={strings.app.checkFailed} details={checkError} />}
       <dl><div><dt>{strings.diagnostics.state}</dt><dd>{readableStatus(snapshot, snapshot.canDisconnect && snapshot.state === "error")}</dd></div>
-        <div><dt>{strings.diagnostics.actualConnection}</dt><dd>{active ? actualConnectionLabel(snapshot) : strings.diagnostics.notConnected}</dd></div>
-        <div><dt>{strings.diagnostics.playbackMode}</dt><dd>{playbackModeLabel(snapshot.settings.playbackMode)}</dd></div></dl>
+        <div><dt>{strings.diagnostics.actualConnection}</dt><dd>{active ? actualConnectionLabel(snapshot) : strings.diagnostics.notConnected}</dd></div></dl>
       <p className="diagnostic-context" role="status">{playbackContext}</p>
     </section>
     <details className="diagnostic-details">

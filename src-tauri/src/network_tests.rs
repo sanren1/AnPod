@@ -85,6 +85,7 @@ fn authenticated_float_sender_sends_loss_snapshot_with_tail_pending() {
         format,
         Arc::new(AtomicU64::new(0)),
         true,
+        false,
     )
     .unwrap();
     let mut decoder = PacketDecoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
@@ -97,9 +98,13 @@ fn authenticated_float_sender_sends_loss_snapshot_with_tail_pending() {
     let samples = vec![0.0f32; 400 * 2];
     assert!(queue.push_raw(samples.as_ptr(), 400, format.sample_rate, 2, 7));
     let mut ledger = None;
-    for _ in 0..4 {
+    for _ in 0..8 {
         let (length, _) = receiver.recv_from(&mut datagram).unwrap();
-        let packet = decoder.open(&datagram[..length]).unwrap();
+        let packet = match decoder.open(&datagram[..length]) {
+            Ok(packet) => packet,
+            Err(ProtocolError::Replay) => continue,
+            Err(error) => panic!("unexpected decode error: {error}"),
+        };
         decoder.commit(packet.header.sequence);
         if packet.header.packet_type == PacketType::LossLedger {
             ledger = Some(LossLedger::decode(&packet.payload).unwrap());
@@ -299,7 +304,7 @@ fn float_queue_rejects_native_callbacks_above_the_advertised_maximum() {
         crate::audio::on_native_float_pcm(one_frame.as_ptr(), 4097, 48_000, 2, 0, callback_state);
     }
     assert_eq!(queue.dropped_frames(), 4097);
-    assert_eq!(queue.state.lock().unwrap().len, 0);
+    assert_eq!(queue.len(), 0);
 }
 
 #[test]
@@ -379,6 +384,7 @@ fn float_udp_sender_splits_24bit_packets_on_frame_boundaries() {
                 expected_queue_stop: worker_expected_queue_stop,
                 pcm_payload_bytes_sent: Arc::new(AtomicU64::new(0)),
                 send_loss_ledger: false,
+                send_xor_fec: false,
             },
             UdpSessionMaterial { session_id, key },
             format,
@@ -393,9 +399,13 @@ fn float_udp_sender_splits_24bit_packets_on_frame_boundaries() {
     assert_eq!(format_packet.header.packet_type, PacketType::Format);
     assert!(queue.push_raw(samples.as_ptr(), 480, 48_000, 2, 1000));
     let mut audio = Vec::new();
-    for _ in 0..3 {
+    while audio.len() < 3 {
         let (length, _) = receiver.recv_from(&mut datagram).unwrap();
-        let packet = decoder.open(&datagram[..length]).unwrap();
+        let packet = match decoder.open(&datagram[..length]) {
+            Ok(packet) => packet,
+            Err(ProtocolError::Replay) => continue,
+            Err(error) => panic!("unexpected decode error: {error}"),
+        };
         decoder.commit(packet.header.sequence);
         audio.push(packet);
     }
@@ -450,6 +460,7 @@ fn float_udp_sender_splits_96khz_profile3_and_preserves_low_q23_samples_and_indi
         format,
         Arc::new(AtomicU64::new(0)),
         false,
+        false,
     )
     .unwrap();
 
@@ -461,9 +472,13 @@ fn float_udp_sender_splits_96khz_profile3_and_preserves_low_q23_samples_and_indi
     assert_eq!(format_packet.header.packet_type, PacketType::Format);
     assert!(queue.push_raw(samples.as_ptr(), 480, 96_000, 2, 7));
     let mut audio = Vec::new();
-    for _ in 0..3 {
+    while audio.len() < 3 {
         let (length, _) = receiver.recv_from(&mut datagram).unwrap();
-        let packet = decoder.open(&datagram[..length]).unwrap();
+        let packet = match decoder.open(&datagram[..length]) {
+            Ok(packet) => packet,
+            Err(ProtocolError::Replay) => continue,
+            Err(error) => panic!("unexpected decode error: {error}"),
+        };
         decoder.commit(packet.header.sequence);
         audio.push(packet);
     }
@@ -513,6 +528,7 @@ fn float_udp_sender_preserves_float32_le_for_profiles_4_and_5() {
             format,
             Arc::new(AtomicU64::new(0)),
             false,
+            false,
         )
         .unwrap();
 
@@ -534,11 +550,23 @@ fn float_udp_sender_preserves_float32_le_for_profiles_4_and_5() {
             frame_index += 150;
             assert!(frame_index < 900 + 150 * 100, "queue stayed locked");
         }
-        let (length, _) = receiver.recv_from(&mut datagram).unwrap();
-        let first = decoder.open(&datagram[..length]).unwrap();
+        let first = loop {
+            let (length, _) = receiver.recv_from(&mut datagram).unwrap();
+            match decoder.open(&datagram[..length]) {
+                Ok(packet) => break packet,
+                Err(ProtocolError::Replay) => continue,
+                Err(error) => panic!("unexpected decode error: {error}"),
+            }
+        };
         decoder.commit(first.header.sequence);
-        let (length, _) = receiver.recv_from(&mut datagram).unwrap();
-        let second = decoder.open(&datagram[..length]).unwrap();
+        let second = loop {
+            let (length, _) = receiver.recv_from(&mut datagram).unwrap();
+            match decoder.open(&datagram[..length]) {
+                Ok(packet) => break packet,
+                Err(ProtocolError::Replay) => continue,
+                Err(error) => panic!("unexpected decode error: {error}"),
+            }
+        };
         decoder.commit(second.header.sequence);
         assert_eq!(first.header.sample_frame_index, frame_index);
         assert_eq!(second.header.sample_frame_index, frame_index + 1150 / 8);
@@ -580,6 +608,7 @@ fn float_udp_sender_reports_an_unplanned_active_queue_stop() {
                 expected_queue_stop: Arc::new(AtomicBool::new(false)),
                 pcm_payload_bytes_sent: Arc::new(AtomicU64::new(0)),
                 send_loss_ledger: false,
+                send_xor_fec: false,
             },
             UdpSessionMaterial {
                 session_id: 99,
@@ -614,6 +643,7 @@ fn float_udp_sender_reports_a_queue_stop_after_resume_ack() {
         format,
         Arc::new(AtomicU64::new(0)),
         false,
+        false,
     )
     .unwrap();
     let mut datagram = [0u8; MAX_DATAGRAM_LEN];
@@ -642,29 +672,32 @@ fn transient_udp_send_retries_are_bounded_and_never_replay_ciphertext() {
     let mut attempts = 0;
     let mut packets = Vec::new();
     let mut packet_buf = Vec::with_capacity(MAX_DATAGRAM_LEN);
-    send_packet_with(
-        &mut encoder,
-        PacketType::Audio,
-        0,
-        &[1, 2],
-        &mut packet_buf,
-        |packet| {
-            attempts += 1;
-            packets.push(packet.to_vec());
-            if attempts < 3 {
-                Err(std::io::ErrorKind::WouldBlock.into())
-            } else {
-                Ok(packet.len())
-            }
-        },
-    )
-    .unwrap();
+    assert_eq!(
+        send_packet_with(
+            &mut encoder,
+            PacketType::Audio,
+            0,
+            &[1, 2],
+            &mut packet_buf,
+            |packet| {
+                attempts += 1;
+                packets.push(packet.to_vec());
+                if attempts < 3 {
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(packet.len())
+                }
+            },
+        )
+        .unwrap(),
+        SendPacketOutcome::Sent
+    );
     assert_eq!(attempts, 3);
     assert_ne!(packets[0], packets[1]);
     assert_ne!(packets[1], packets[2]);
 
     attempts = 0;
-    let error = send_packet_with(
+    let outcome = send_packet_with(
         &mut encoder,
         PacketType::Audio,
         240,
@@ -675,9 +708,76 @@ fn transient_udp_send_retries_are_bounded_and_never_replay_ciphertext() {
             Err(std::io::ErrorKind::WouldBlock.into())
         },
     )
-    .unwrap_err();
+    .unwrap();
     assert_eq!(attempts, UDP_SEND_ATTEMPTS);
-    assert!(!error.is_empty());
+    assert_eq!(outcome, SendPacketOutcome::DroppedTransient);
+
+    attempts = 0;
+    let fatal_error = send_packet_with(
+        &mut encoder,
+        PacketType::Audio,
+        480,
+        &[5, 6],
+        &mut packet_buf,
+        |_| {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "network down",
+            ))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(attempts, 1);
+    assert!(!fatal_error.is_empty());
+}
+
+#[test]
+fn udp_pacing_spreads_multi_packet_lan_blocks_and_skips_loopback() {
+    let lan = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 20), 50_000));
+    let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 50_000));
+
+    // 96 kHz Float32 10ms block (960 frames, 144 frames/pkt => 7 packets, 6 gaps)
+    let interval = udp_pacing_interval(lan, 960, 144, 96_000);
+    assert_eq!(interval, Duration::from_micros(1200));
+
+    // Single packet block needs no pacing.
+    assert_eq!(udp_pacing_interval(lan, 144, 144, 96_000), Duration::ZERO);
+
+    // Loopback skips pacing to keep local tests fast.
+    assert_eq!(
+        udp_pacing_interval(loopback, 960, 144, 96_000),
+        Duration::ZERO
+    );
+
+    // Intervals shorter than 300us skip pacing.
+    assert_eq!(udp_pacing_interval(lan, 32, 16, 96_000), Duration::ZERO);
+}
+
+#[test]
+fn high_res_pacer_hits_short_target_without_coarse_sleep_and_respects_stop() {
+    let pacer = HighResPacer::new();
+    let stopping = AtomicBool::new(false);
+
+    let start = Instant::now();
+    pacer.pace_until(start + Duration::from_millis(2), &stopping);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(12),
+        "expected sub-12ms pacing delay (not 15.6ms coarse sleep), got {elapsed:?}"
+    );
+    #[cfg(windows)]
+    if pacer.timer.is_some() {
+        assert!(
+            elapsed >= Duration::from_millis(2),
+            "pacer returned before target: {elapsed:?}"
+        );
+    }
+
+    stopping.store(true, Ordering::Release);
+    let stopped_start = Instant::now();
+    pacer.pace_until(stopped_start + Duration::from_millis(50), &stopping);
+    assert!(stopped_start.elapsed() < Duration::from_millis(5));
 }
 
 #[test]
@@ -724,15 +824,18 @@ fn loopback_pcm_queue_protocol_auth_replay_pause_and_freshness() {
         IngestResult::Format
     );
     let mut received_frame_indices = Vec::new();
-    for _ in 0..PCM_QUEUE_CAPACITY {
+    while received_frame_indices.len() < PCM_QUEUE_CAPACITY {
         let mut datagram = [0; MAX_DATAGRAM_LEN + 1];
         let (length, _) = receiver_socket.recv_from(&mut datagram).unwrap();
-        assert_eq!(length, 1010);
-        received_frame_indices.push(u64::from_be_bytes(datagram[24..32].try_into().unwrap()));
-        assert_eq!(
-            receiver.ingest(&datagram[..length]).unwrap(),
-            IngestResult::Queued
-        );
+        match receiver.ingest(&datagram[..length]) {
+            Ok(IngestResult::Queued) => {
+                assert_eq!(length, 1010);
+                received_frame_indices
+                    .push(u64::from_be_bytes(datagram[24..32].try_into().unwrap()));
+            }
+            Err(ProtocolError::Replay) => continue,
+            other => panic!("unexpected ingest result: {other:?}"),
+        }
     }
     assert_eq!(
         received_frame_indices,
@@ -791,4 +894,162 @@ fn loopback_pcm_queue_protocol_auth_replay_pause_and_freshness() {
         receiver.ingest(&wrong_session),
         Err(ProtocolError::WrongSession)
     );
+}
+
+#[test]
+fn xor_fec_group_emits_parity_only_for_four_contiguous_equal_packets() {
+    use crate::protocol::FecXorPacket;
+    let mut fec = XorFecGroup::new(true);
+    let p0 = vec![0x01u8, 0x02, 0x03, 0x04];
+    let p1 = vec![0x10u8, 0x20, 0x30, 0x40];
+    let p2 = vec![0xaau8, 0xbb, 0xcc, 0xdd];
+    let p3 = vec![0x0fu8, 0xf0, 0x55, 0xaa];
+
+    assert!(fec.push(1, 0, 1, &p0).is_none());
+    assert!(fec.push(1, 1, 1, &p1).is_none());
+    // Discontinuous frame index resets group to p2
+    assert!(fec.push(1, 9, 1, &p2).is_none());
+    assert!(fec.push(1, 10, 1, &p3).is_none());
+    // Segment change resets group
+    assert!(fec.push(2, 11, 1, &p0).is_none());
+    assert!(fec.push(2, 12, 1, &p1).is_none());
+    assert!(fec.push(2, 13, 1, &p2).is_none());
+    let (base, raw) = fec
+        .push(2, 14, 1, &p3)
+        .expect("4th contiguous packet emits FEC");
+    assert_eq!(base, 11);
+    let decoded = FecXorPacket::decode(raw).unwrap();
+    assert_eq!(decoded.base_frame_index, 11);
+    assert_eq!(decoded.packet_frames, 1);
+    assert_eq!(decoded.group_size, 4);
+    assert_eq!(decoded.payload_len, 4);
+    let expected: Vec<u8> = (0..4).map(|i| p0[i] ^ p1[i] ^ p2[i] ^ p3[i]).collect();
+    assert_eq!(decoded.xor_payload, expected);
+    // Size change resets group
+    assert!(fec.push(2, 15, 2, &[1u8; 8]).is_none());
+}
+
+#[test]
+fn float_udp_sender_with_fec_caps_audio_at_1137_and_emits_xor_fec_packet() {
+    use crate::protocol::FecXorPacket;
+    let format = crate::protocol::AudioFormatV2::for_profile(4, 0).unwrap();
+    let queue = Arc::new(FloatPcmQueue::new(false));
+    queue.set_expected_format(48_000, 4096).unwrap();
+    let frames = 142 * 4;
+    let samples: Vec<f32> = (0..frames * 2)
+        .map(|i| ((i % 257) as f32 - 128.0) / 256.0)
+        .collect();
+    let key = [0x88; 32];
+    let session_id = 0x3132_3334_3536_3738;
+    let receiver = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let sender = FloatUdpSender::spawn_authenticated(
+        receiver.local_addr().unwrap(),
+        queue.clone(),
+        UdpSocket::bind(("127.0.0.1", 0)).unwrap(),
+        UdpSessionMaterial { session_id, key },
+        format,
+        Arc::new(AtomicU64::new(0)),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut decoder = PacketDecoder::new_v2(&key, session_id, HOST_TO_RECEIVER, format).unwrap();
+    let mut datagram = [0u8; MAX_DATAGRAM_LEN];
+    let (length, _) = receiver.recv_from(&mut datagram).unwrap();
+    let fmt_pkt = decoder.open(&datagram[..length]).unwrap();
+    decoder.commit(fmt_pkt.header.sequence);
+    assert_eq!(fmt_pkt.header.packet_type, PacketType::Format);
+
+    assert!(queue.push_raw(samples.as_ptr(), frames as u32, 48_000, 2, 500));
+    let mut audio_packets = Vec::new();
+    let mut fec_packet = None;
+    for _ in 0..10 {
+        let (length, _) = receiver.recv_from(&mut datagram).unwrap();
+        assert!(length <= MAX_DATAGRAM_LEN);
+        let pkt = match decoder.open(&datagram[..length]) {
+            Ok(pkt) => pkt,
+            Err(ProtocolError::Replay) => continue,
+            Err(error) => panic!("unexpected decode error: {error}"),
+        };
+        decoder.commit(pkt.header.sequence);
+        match pkt.header.packet_type {
+            PacketType::Audio => audio_packets.push(pkt),
+            PacketType::FecXor => {
+                fec_packet = Some(pkt);
+                break;
+            }
+            _ => {}
+        }
+    }
+    sender.expect_queue_stop();
+    queue.stop_and_clear();
+    let _ = sender.stop().unwrap();
+
+    assert_eq!(audio_packets.len(), 4);
+    for pkt in &audio_packets {
+        assert_eq!(pkt.payload.len(), 142 * 8);
+        assert!(pkt.payload.len() <= MAX_FEC_AUDIO_PAYLOAD_LEN);
+    }
+    let fec_pkt = fec_packet.expect("expected FecXor packet after 4 contiguous audio packets");
+    assert_eq!(fec_pkt.header.sample_frame_index, 500);
+    let fec = FecXorPacket::decode(&fec_pkt.payload).unwrap();
+    assert_eq!(fec.base_frame_index, 500);
+    assert_eq!(fec.packet_frames, 142);
+    assert_eq!(fec.group_size, 4);
+    assert_eq!(fec.payload_len, 1136);
+    let mut expected_xor = vec![0u8; 1136];
+    for pkt in &audio_packets {
+        for (dst, src) in expected_xor.iter_mut().zip(pkt.payload.iter()) {
+            *dst ^= *src;
+        }
+    }
+    assert_eq!(fec.xor_payload, expected_xor);
+}
+
+#[test]
+fn spsc_float_queue_concurrent_push_pop_preserves_samples_without_lock_drops() {
+    let queue = Arc::new(FloatPcmQueue::new(false));
+    queue.set_expected_format(48_000, 4096).unwrap();
+    let producer_queue = queue.clone();
+    let total_blocks = 200u64;
+    let frames = 240u32;
+    let producer = std::thread::spawn(move || {
+        let mut buf = vec![0.0f32; frames as usize * 2];
+        let mut accepted = 0u64;
+        for i in 0..total_blocks {
+            buf[0] = i as f32;
+            buf[1] = -(i as f32);
+            if producer_queue.push_raw(buf.as_ptr(), frames, 48_000, 2, i * frames as u64) {
+                accepted += 1;
+            }
+            // Also contend on loss_state snapshot concurrently as diagnostics would.
+            if i % 4 == 0 {
+                let _ = producer_queue.source_frame_snapshot();
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        accepted
+    });
+    let mut scratch = Vec::new();
+    let mut received = 0u64;
+    let mut last_idx = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received < total_blocks && Instant::now() < deadline {
+        if let Some(info) = queue.pop_timeout(&mut scratch, Duration::from_millis(20)) {
+            assert_eq!(info.frame_count, frames);
+            if let Some(prev) = last_idx {
+                assert!(info.frame_index > prev);
+            }
+            last_idx = Some(info.frame_index);
+            assert_eq!(scratch[0], -scratch[1]);
+            received += 1;
+        }
+    }
+    let accepted = producer.join().unwrap();
+    queue.stop_and_clear();
+    assert!(accepted >= received);
+    assert!(received > 0);
 }

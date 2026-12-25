@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { RefreshCw, Usb } from "lucide-react";
+import { LoaderCircle, RefreshCw, Usb } from "lucide-react";
 import { strings } from "../strings";
 import { bindingReferenceLabel, invokeApp } from "../appRuntime";
 import type { AoaTarget } from "../appTypes";
@@ -192,7 +192,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
   pollPaused.current = starting || cancelling || switching;
 
   const switchMode = async () => {
-    if (disabled || loading || starting || switching || !switchTargetId || !switchConfirmed) return;
+    if (disabled || loading || starting || switching || bindings.length === 0 || !switchTargetId || !switchConfirmed) return;
     setSwitching(true);
     setSwitchComplete(false);
     setHasAoaTargetsAfterSwitch(false);
@@ -257,13 +257,16 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
   };
 
   const busy = disabled || loading || switchListLoading || starting || cancelling || switching;
+  const noBindings = !loading && bindings.length === 0 && !errorSummary;
+  const waitingReenumeration = switchComplete && !hasAoaTargetsAfterSwitch && targets.length === 0;
   return <Modal title={strings.aoaDialog.title} canClose={!switching} onClose={() => { if (switching) return; if (starting) void cancelStart(); else onClose(); }} className="aoa-dialog">
     <p className="dialog-description">{targets.length ? strings.aoaDialog.readyDescription : strings.aoaDialog.description}</p>
+    {noBindings && <p className="empty-note aoa-unpaired-notice" role="status">{strings.aoaDialog.pairOverAdbFirst}</p>}
     {errorSummary && <ErrorDetails className="aoa-error" summary={errorSummary} details={errorDetails} />}
     {discoveryError && <ErrorDetails className="aoa-error" summary={strings.aoaDialog.discoveryFailed} details={discoveryError} />}
     {starting && <p className="dialog-description" role="status" aria-live="polite">{cancelling ? strings.aoaDialog.cancelling : strings.aoaDialog.starting}</p>}
     {switching && <p className="dialog-description" role="status" aria-live="polite">{strings.aoaDialog.switching}</p>}
-    {switchComplete && <p className="dialog-description" role="status" aria-live="polite">{hasAoaTargetsAfterSwitch ? strings.aoaDialog.switchReady : strings.aoaDialog.switchComplete}</p>}
+    {switchComplete && <p className={`dialog-description${waitingReenumeration ? " aoa-waiting-status" : ""}`} role="status" aria-live="polite">{waitingReenumeration && <LoaderCircle className="spin" size={15} aria-hidden="true" />}{targets.length > 0 || hasAoaTargetsAfterSwitch ? strings.aoaDialog.switchReady : strings.aoaDialog.waitingReenumeration}</p>}
     <details className="aoa-switch-section" open={switchSectionOpen} onToggle={event => setSwitchSectionOpen(event.currentTarget.open)}>
       <summary ref={switchSummaryRef} onClick={() => { switchSectionTouched.current = true; }}>{strings.aoaDialog.switchTitle}</summary>
       <p>{strings.aoaDialog.switchSupport}</p>
@@ -288,7 +291,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
         <span>{strings.aoaDialog.switchConfirmation}</span>
       </label>
       <div className="dialog-actions aoa-switch-actions">
-        <button className="primary-button" type="button" onClick={() => void switchMode()} disabled={busy || !switchTargetId || !switchConfirmed}>
+        <button className="primary-button" type="button" onClick={() => void switchMode()} disabled={busy || bindings.length === 0 || !switchTargetId || !switchConfirmed}>
           <Usb size={16} aria-hidden="true" />{switching ? strings.aoaDialog.switching : strings.aoaDialog.switchAction}
         </button>
       </div>
@@ -312,7 +315,7 @@ export function AoaDialog({ disabled, lastUsbDirectTargetId, lastUsbDirectBindin
         {targets.map(target => <option key={target.id} value={target.id}>{target.label}</option>)}
       </select>
     </label>
-    {!loading && targets.length === 0 && !errorSummary && <p className="empty-note">{strings.aoaDialog.noTargets}</p>}
+    {!loading && targets.length === 0 && !errorSummary && !waitingReenumeration && <p className="empty-note">{strings.aoaDialog.noTargets}</p>}
     <label className="aoa-field">
       <span>{strings.aoaDialog.pairedReceiver}</span>
       <select value={bindingReference} onChange={event => {

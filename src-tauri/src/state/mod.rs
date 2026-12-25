@@ -154,7 +154,7 @@ pub struct AppSettings {
     pub last_usb_direct_binding_reference: Option<String>,
     #[serde(default = "standard")]
     pub audio_quality: String,
-    #[serde(default = "balanced")]
+    #[serde(default = "low_latency")]
     pub playback_mode: String,
     #[serde(default = "system")]
     pub appearance_theme: String,
@@ -177,8 +177,8 @@ fn adb() -> String {
 fn standard() -> String {
     "standard".into()
 }
-fn balanced() -> String {
-    "Balanced".into()
+fn low_latency() -> String {
+    "LowLatency".into()
 }
 fn system() -> String {
     "System".into()
@@ -199,7 +199,7 @@ impl Default for AppSettings {
             last_usb_direct_target_id: None,
             last_usb_direct_binding_reference: None,
             audio_quality: standard(),
-            playback_mode: balanced(),
+            playback_mode: low_latency(),
             appearance_theme: system(),
             auto_accept_paired_offers: false,
         }
@@ -1036,7 +1036,7 @@ fn prepare_audio_settings(
     }
     let mut candidate = current.clone();
     candidate.audio_quality = audio_quality.into();
-    candidate.playback_mode = playback_mode.into();
+    candidate.playback_mode = "LowLatency".into();
     let candidate = normalize_settings(candidate);
     if candidate.audio_quality != "standard" {
         let profile = audio_quality_profile(&candidate.audio_quality).ok_or("所选音质不可用。")?;

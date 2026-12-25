@@ -50,35 +50,76 @@ public:
     uint32_t render(float* destination, uint32_t requestedFrames,
             bool muted, float gain) noexcept {
         if (destination == nullptr || requestedFrames == 0 || samples_ == nullptr) return 0;
-        const float targetGain = muted ? 0.0f : gain;
-        if (muted && (gainRampFrames_ == 0 || currentGain_ <= 0.0f)) {
-            currentGain_ = 0.0f;
+        if (muted && shouldFastMute()) {
             std::memset(destination, 0,
                     static_cast<size_t>(requestedFrames) * channels_ * sizeof(float));
             return 0;
         }
 
-        const uint32_t read = readCursor_.load(std::memory_order_relaxed);
-        const uint32_t write = writeCursor_.load(std::memory_order_acquire);
-        const uint32_t pending = write - read;
-        const uint32_t available = pending <= capacityFrames_ ? pending : 0;
+        uint32_t read = 0;
+        const uint32_t available = beginReadBatch(read);
         const uint32_t consumed = requestedFrames < available ? requestedFrames : available;
-        copyFromRing(readIndex_, destination, consumed);
-        readIndex_ = advanceIndex(readIndex_, consumed);
+        if (consumed > 0) popBatchFrames(destination, consumed);
         if (consumed < requestedFrames) {
             std::memset(destination + static_cast<size_t>(consumed) * channels_, 0,
                     static_cast<size_t>(requestedFrames - consumed) * channels_ * sizeof(float));
         }
+        applyGainRamp(destination, requestedFrames, muted, gain);
+        endReadBatch(read, consumed);
+        return consumed;
+    }
+
+    bool shouldFastMute() noexcept {
+        if (gainRampFrames_ == 0 || currentGain_ <= 0.0f) {
+            currentGain_ = 0.0f;
+            return true;
+        }
+        return false;
+    }
+
+    // Consumer-only batch helpers for the audio callback (zero per-frame atomics).
+    uint32_t beginReadBatch(uint32_t& readCursorOut) const noexcept {
+        const uint32_t read = readCursor_.load(std::memory_order_relaxed);
+        const uint32_t write = writeCursor_.load(std::memory_order_acquire);
+        readCursorOut = read;
+        const uint32_t pending = write - read;
+        return pending <= capacityFrames_ ? pending : 0;
+    }
+
+    void popBatchFrames(float* destination, uint32_t frames) noexcept {
+        copyFromRing(readIndex_, destination, frames);
+        readIndex_ = advanceIndex(readIndex_, frames);
+    }
+
+    void endReadBatch(uint32_t readCursorStart, uint32_t consumedFrames) noexcept {
+        readCursor_.store(readCursorStart + consumedFrames, std::memory_order_release);
+    }
+
+    uint32_t dropFrames(uint32_t maxFrames) noexcept {
+        if (maxFrames == 0 || capacityFrames_ == 0) return 0;
+        uint32_t read = 0;
+        const uint32_t available = beginReadBatch(read);
+        const uint32_t toDrop = maxFrames < available ? maxFrames : available;
+        if (toDrop > 0) {
+            readIndex_ = advanceIndex(readIndex_, toDrop);
+            endReadBatch(read, toDrop);
+        }
+        return toDrop;
+    }
+
+    void applyGainRamp(float* destination, uint32_t totalFrames,
+            bool muted, float gain) noexcept {
+        const float targetGain = muted ? 0.0f : gain;
         if (gainRampFrames_ == 0 || currentGain_ == targetGain) {
             currentGain_ = targetGain;
             if (targetGain != 1.0f) {
-                const size_t samples = static_cast<size_t>(requestedFrames) * channels_;
+                const size_t samples = static_cast<size_t>(totalFrames) * channels_;
                 for (size_t i = 0; i < samples; ++i) destination[i] *= targetGain;
             }
         } else {
             const float step = 1.0f / static_cast<float>(gainRampFrames_);
             float g = currentGain_;
-            for (uint32_t f = 0; f < requestedFrames; ++f) {
+            for (uint32_t f = 0; f < totalFrames; ++f) {
                 if (g < targetGain) {
                     g += step;
                     if (g > targetGain) g = targetGain;
@@ -91,8 +132,6 @@ public:
             }
             currentGain_ = g;
         }
-        readCursor_.store(read + consumed, std::memory_order_release);
-        return consumed;
     }
 
     uint32_t pendingFrames() const noexcept {

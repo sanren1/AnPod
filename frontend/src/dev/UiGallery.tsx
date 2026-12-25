@@ -27,7 +27,6 @@ function PreviewWindow({ theme, view }: { theme: Theme; view: "main" | "settings
   const appearance = appearanceChoice === "system" ? theme : appearanceChoice;
   const [transport, setTransport] = useState<"usb" | "wireless">("usb");
   const [wiredMode, setWiredMode] = useState<"adb" | "aoa">("aoa");
-  const [playbackMode, setPlaybackMode] = useState<"balanced" | "lowLatency">("balanced");
   const [wirelessMethod, setWirelessMethod] = useState<"udp" | "adb">("udp");
   const themeOptions: SegmentOption<AppearanceChoice>[] = [
     { value: "system", label: t("跟随系统", "System") },
@@ -68,13 +67,6 @@ function PreviewWindow({ theme, view }: { theme: Theme; view: "main" | "settings
         <p>{t("尚未确认收到音频数据", "Audio receipt is not confirmed")}</p>
         <button className="gallery-primary" type="button">{t("播放到手机", "Play to phone")}</button>
       </section>
-      <div className="gallery-field gallery-playback">
-        <strong>{t("播放模式", "Playback mode")}</strong>
-        <FluidSegmentedControl label={t("播放模式", "Playback mode")} value={playbackMode} options={[
-          { value: "balanced", label: t("均衡", "Balanced") },
-          { value: "lowLatency", label: t("低延迟", "Low latency") },
-        ]} onValueChange={setPlaybackMode} />
-      </div>
       <footer className="gallery-footer"><span><CircleHelp size={14} />{t("帮助", "Help")}</span><span>v1.10.14</span><span><Activity size={14} />{t("诊断", "Diagnostics")}</span></footer>
     </main> : <main className="gallery-settings">
       <div className="gallery-settings-title"><h2>{t("设置", "Settings")}</h2><p>{t("管理连接、音频与界面偏好", "Manage connection, audio and appearance")}</p></div>

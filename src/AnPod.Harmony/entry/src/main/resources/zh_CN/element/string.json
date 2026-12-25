@@ -250,6 +250,32 @@
     {
       "name": "forget_message",
       "value": "忘记后需重新配对才能连接。"
-    }
+    },
+    {
+      "name": "wireless_relisten",
+      "value": "重新监听"
+    },
+    {
+      "name": "resume_playback",
+      "value": "恢复播放"
+    },
+    { "name": "app_subtitle", "value": "音频接收端" },
+    { "name": "switch_mode_title", "value": "切换连接方式？" },
+    { "name": "switch_mode_message", "value": "当前正在传输音频，切换将断开本次连接。" },
+    { "name": "switch_mode_confirm", "value": "切换" },
+    { "name": "tap_to_connect", "value": "点击连接" },
+    { "name": "pairing_subtitle", "value": "请确认电脑端显示相同的 6 位配对码" },
+    { "name": "pairing_pc_ready", "value": "电脑已确认，点击确认即可完成配对" },
+    { "name": "section_aod", "value": "常显模式" },
+    { "name": "section_devices", "value": "设备管理" },
+    { "name": "section_aod_appearance", "value": "外观" },
+    { "name": "section_aod_metrics", "value": "底部状态指标" },
+    { "name": "paired_count", "value": "%d 台" },
+    { "name": "metric_buffer", "value": "缓冲" },
+    { "name": "metric_rate", "value": "速率" },
+    { "name": "metric_loss", "value": "丢包" },
+    { "name": "metric_underruns", "value": "欠载" },
+    { "name": "wired_ready_title", "value": "有线连接就绪" },
+    { "name": "wireless_idle_title", "value": "无线连接" }
   ]
 }

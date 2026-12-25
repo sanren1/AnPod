@@ -26,20 +26,25 @@ public:
     ~WirelessDiscovery();
     bool start(uint16_t controlPort);
     bool request(const Id16& selectedHost, const Nonce16& intent);
+    void cancelRequest();
+    void removeBinding(const Id16& hostId);
     void stop();
     // False once the UDP worker stopped on a socket error.
     bool running() const { return running_; }
 
 private:
     void serve();
+    void sendIntentProbeLocked();
     int socket_ = -1;
     uint16_t port_ = 0;
     std::atomic<bool> running_{false};
     std::thread worker_;
+    std::mutex bindingsMutex_;
     std::vector<BindingMaterial> bindings_;
     std::mutex intentMutex_;
     Nonce16 intent_{};
     std::chrono::steady_clock::time_point expires_{};
+    std::chrono::steady_clock::time_point nextProbeRetry_{};
     std::vector<uint32_t> offered_;
     std::vector<uint32_t> searchAddresses_;
 };

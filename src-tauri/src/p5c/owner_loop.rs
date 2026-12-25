@@ -89,6 +89,36 @@ pub(super) fn execute_background_trust_command(
     }
 }
 
+pub(super) fn ordered_rediscovery_interfaces<'a>(
+    interfaces: &'a [Ipv4Interface],
+    endpoint: &SessionEndpoint,
+) -> Vec<&'a Ipv4Interface> {
+    let mut ordered = Vec::with_capacity(interfaces.len());
+    if let Some(primary) = interfaces
+        .iter()
+        .find(|iface| endpoint.interface_index != 0 && iface.index == endpoint.interface_index)
+    {
+        ordered.push(primary);
+    }
+    if let Some(by_addr) = interfaces.iter().find(|iface| {
+        iface.address == endpoint.local_address
+            && !ordered
+                .iter()
+                .any(|existing| existing.index == iface.index && existing.address == iface.address)
+    }) {
+        ordered.push(by_addr);
+    }
+    for iface in interfaces {
+        if !ordered
+            .iter()
+            .any(|existing| existing.index == iface.index && existing.address == iface.address)
+        {
+            ordered.push(iface);
+        }
+    }
+    ordered
+}
+
 fn rediscover_bound_endpoint(
     endpoint: &SessionEndpoint,
     binding: &BindingMaterial,
@@ -98,41 +128,50 @@ fn rediscover_bound_endpoint(
         return None;
     }
     let interfaces = crate::network_interface::enumerate_private_ipv4().ok()?;
-    let interface = interfaces
-        .iter()
-        .find(|iface| endpoint.interface_index != 0 && iface.index == endpoint.interface_index)
-        .or_else(|| {
-            interfaces
-                .iter()
-                .find(|iface| iface.address == endpoint.local_address)
-        })
-        .or_else(|| interfaces.first())?;
-    let targets = crate::discovery::probe_targets(interface);
-    if targets.is_empty() {
-        return None;
-    }
+    let ordered = ordered_rediscovery_interfaces(&interfaces, endpoint);
     let discovery_binding = crate::discovery::DiscoveryBinding {
         reference: "recovery".into(),
         secret: binding.discovery_secret(),
     };
-    let candidates = crate::discovery::discover_on_interface(
-        interface,
-        &targets,
-        None,
-        &[discovery_binding],
-        Duration::from_secs(2),
-        cancellation,
-    )
-    .ok()?;
-    let candidate = candidates
-        .into_iter()
-        .find(|candidate| candidate.binding_reference.as_deref() == Some("recovery"))?;
-    let mut updated = *endpoint;
-    updated.interface_index = interface.index;
-    updated.local_address = interface.address;
-    updated.prefix_length = interface.prefix_length;
-    updated.peer = candidate.endpoint;
-    Some(updated)
+    let last_peer_ip = match endpoint.peer {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V6(_) => None,
+    };
+    for interface in ordered {
+        if cancellation.is_cancelled() {
+            return None;
+        }
+        let targets = crate::discovery::probe_targets(interface);
+        if targets.is_empty() {
+            continue;
+        }
+        let is_original = (endpoint.interface_index != 0
+            && interface.index == endpoint.interface_index)
+            || interface.address == endpoint.local_address;
+        let cached = if is_original { last_peer_ip } else { None };
+        let Ok(candidates) = crate::discovery::discover_binding_on_interface(
+            interface,
+            &targets,
+            cached,
+            &discovery_binding,
+            Duration::from_secs(2),
+            cancellation,
+        ) else {
+            continue;
+        };
+        if let Some(candidate) = candidates
+            .into_iter()
+            .find(|candidate| candidate.binding_reference.as_deref() == Some("recovery"))
+        {
+            let mut updated = *endpoint;
+            updated.interface_index = interface.index;
+            updated.local_address = interface.address;
+            updated.prefix_length = interface.prefix_length;
+            updated.peer = candidate.endpoint;
+            return Some(updated);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -160,6 +199,7 @@ pub(super) fn run_session_owner(
     let mut attempts = 0u64;
     let mut retry_index = 0;
     let mut consecutive_auth_failures = 0u32;
+    let mut v2_capability_confirmed = false;
     let mut last_error = None;
     let mut last_active_at = None;
     let mut recovery_started_at = None;
@@ -201,12 +241,13 @@ pub(super) fn run_session_owner(
                 break 'owner;
             }
         };
-        let result = HostSession::authenticate_for_profile(
+        let result = HostSession::authenticate_for_profile_with_v2_hint(
             endpoint,
             &binding,
             parameters,
             profile,
             &mut initial_float_queue,
+            v2_capability_confirmed,
             cancellation.clone(),
         );
         let mut session = match result {
@@ -287,20 +328,70 @@ pub(super) fn run_session_owner(
             break;
         }
         if let Err(error) = session.negotiate_capabilities() {
+            let retryable = last_active_at.is_some()
+                && enabled.load(Ordering::Acquire)
+                && !cancellation.is_cancelled()
+                && is_retryable_reconnect_handshake_error(&error)
+                && !recovery_window_expired(
+                    recovery_started_at,
+                    timing.recovery_window,
+                    Instant::now(),
+                );
             last_error = Some(error);
             drop(session);
+            if !retryable {
+                publish_session(
+                    &status,
+                    SessionLifecycleState::Stopped,
+                    generation,
+                    attempts,
+                    None,
+                    paused,
+                    last_error.clone(),
+                );
+                break 'owner;
+            }
             publish_session(
                 &status,
-                SessionLifecycleState::Stopped,
+                SessionLifecycleState::Reconnecting,
                 generation,
                 attempts,
                 None,
                 paused,
                 last_error.clone(),
             );
-            break 'owner;
+            match wait_for_reconnect(
+                lifecycle_retry_delay(&timing.reconnect_delays, retry_index),
+                &commands,
+                &cancellation,
+                &enabled,
+                &mut endpoint,
+                &mut profile,
+                &mut parameters,
+                &mut desired_paused,
+            ) {
+                RetryWait::Stop => break,
+                RetryWait::ReconnectNow => retry_index = 0,
+                RetryWait::DelayElapsed => {
+                    retry_index = (retry_index + 1).min(timing.reconnect_delays.len() - 1);
+                    if recovery_window_expired(
+                        recovery_started_at,
+                        timing.recovery_window,
+                        Instant::now(),
+                    ) {
+                        break 'owner;
+                    }
+                }
+            }
+            continue 'owner;
         }
         let capabilities = session.capabilities().cloned();
+        if capabilities
+            .as_ref()
+            .is_some_and(|info| info.compatible && info.capability_bits & CAP_AUDIO_V2 != 0)
+        {
+            v2_capability_confirmed = true;
+        }
         let terminal_cause_supported = capabilities
             .as_ref()
             .is_some_and(|info| info.capability_bits & CAP_TERMINAL_CAUSE != 0);
@@ -436,7 +527,11 @@ pub(super) fn run_session_owner(
                     #[cfg(test)]
                     Ok(OwnerCommand::TestSenderBarrier(reply)) => drop(reply),
                     Ok(OwnerCommand::UpdateEndpoint(next)) => {
+                        let changed = !endpoint.same_target(&next);
                         endpoint = next;
+                        if !changed {
+                            continue;
+                        }
                         restart = true;
                         break;
                     }
@@ -539,21 +634,65 @@ pub(super) fn run_session_owner(
             continue 'owner;
         }
         if let Err(error) = session.authorize_background_start() {
+            let retryable = last_active_at.is_some()
+                && enabled.load(Ordering::Acquire)
+                && !cancellation.is_cancelled()
+                && is_retryable_reconnect_handshake_error(&error)
+                && !recovery_window_expired(
+                    recovery_started_at,
+                    timing.recovery_window,
+                    Instant::now(),
+                );
             last_error = Some(error);
             if finish_receiver_user_stop(&mut session, &status) {
                 break 'owner;
             }
             drop(session);
+            if !retryable {
+                publish_session(
+                    &status,
+                    SessionLifecycleState::Stopped,
+                    generation,
+                    attempts,
+                    None,
+                    paused,
+                    last_error.clone(),
+                );
+                break 'owner;
+            }
             publish_session(
                 &status,
-                SessionLifecycleState::Stopped,
+                SessionLifecycleState::Reconnecting,
                 generation,
                 attempts,
                 None,
                 paused,
                 last_error.clone(),
             );
-            break 'owner;
+            match wait_for_reconnect(
+                lifecycle_retry_delay(&timing.reconnect_delays, retry_index),
+                &commands,
+                &cancellation,
+                &enabled,
+                &mut endpoint,
+                &mut profile,
+                &mut parameters,
+                &mut desired_paused,
+            ) {
+                RetryWait::Stop => break,
+                RetryWait::ReconnectNow => retry_index = 0,
+                RetryWait::DelayElapsed => {
+                    retry_index = (retry_index + 1).min(timing.reconnect_delays.len() - 1);
+                    if recovery_window_expired(
+                        recovery_started_at,
+                        timing.recovery_window,
+                        Instant::now(),
+                    ) {
+                        break 'owner;
+                    }
+                }
+            }
+            continue 'owner;
         }
         if let Err(error) = session.bind_audio().and_then(|_| session.select_mode()) {
             last_error = Some(error);
@@ -923,7 +1062,7 @@ pub(super) fn run_session_owner(
                     let _ = reply.send(sender_joined);
                 }
                 Ok(OwnerCommand::UpdateEndpoint(next_endpoint)) => {
-                    endpoint_changed = endpoint != next_endpoint;
+                    endpoint_changed = !endpoint.same_target(&next_endpoint);
                     endpoint = next_endpoint;
                     if !endpoint_changed {
                         continue;
@@ -1235,7 +1374,7 @@ pub(super) fn apply_pending_commands(
                 return PendingCommands::Stop;
             }
             Ok(OwnerCommand::UpdateEndpoint(next_endpoint)) => {
-                endpoint_changed |= *endpoint != next_endpoint;
+                endpoint_changed |= !endpoint.same_target(&next_endpoint);
                 *endpoint = next_endpoint;
             }
             Ok(OwnerCommand::SetMode(mode)) => {
@@ -1309,8 +1448,9 @@ pub(super) fn wait_for_reconnect(
                 return RetryWait::Stop;
             }
             Ok(OwnerCommand::UpdateEndpoint(next_endpoint)) => {
-                if *endpoint != next_endpoint {
-                    *endpoint = next_endpoint;
+                let changed = !endpoint.same_target(&next_endpoint);
+                *endpoint = next_endpoint;
+                if changed {
                     return RetryWait::ReconnectNow;
                 }
             }
@@ -1354,6 +1494,67 @@ pub(super) fn recovery_window_expired(
     now: Instant,
 ) -> bool {
     active_since.is_some_and(|active_since| now.saturating_duration_since(active_since) >= window)
+}
+
+fn is_retryable_reconnect_handshake_error(error: &str) -> bool {
+    matches!(
+        error,
+        "P5-C control channel is closed."
+            | "P5-C control write failed."
+            | "P5-C control peer closed."
+            | "P5-C control write failed or approval deadline expired."
+            | "P5-C control peer closed or approval deadline expired."
+            | "P5-C authenticated heartbeat failed during background-start approval."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn session_endpoint_same_target_ignores_background_request_id() {
+        let mut a =
+            SessionEndpoint::loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000));
+        a.background_request_id = Some([1u8; 16]);
+        let mut b = a;
+        b.background_request_id = Some([2u8; 16]);
+        assert!(a.same_target(&b));
+
+        b.peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9001);
+        assert!(!a.same_target(&b));
+
+        let mut c = a;
+        c.harmony = true;
+        assert!(!a.same_target(&c));
+
+        let mut d = a;
+        d.background_authorization_required = true;
+        assert!(!a.same_target(&d));
+    }
+
+    #[test]
+    fn retryable_reconnect_handshake_error_classifies_transport_vs_protocol() {
+        assert!(is_retryable_reconnect_handshake_error(
+            "P5-C control peer closed."
+        ));
+        assert!(is_retryable_reconnect_handshake_error(
+            "P5-C control write failed."
+        ));
+        assert!(is_retryable_reconnect_handshake_error(
+            "P5-C authenticated heartbeat failed during background-start approval."
+        ));
+        assert!(!is_retryable_reconnect_handshake_error(
+            "Receiver user denied background playback."
+        ));
+        assert!(!is_retryable_reconnect_handshake_error(
+            "Receiver does not support authenticated capability negotiation."
+        ));
+        assert!(!is_retryable_reconnect_handshake_error(
+            "P5-C connection was cancelled."
+        ));
+    }
 }
 
 pub(super) fn profile_for_mode(

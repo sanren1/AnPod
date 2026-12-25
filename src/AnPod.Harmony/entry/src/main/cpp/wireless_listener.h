@@ -37,6 +37,6 @@ private:
 };
 
 // Routing hint only. P5-A authenticates this identity after selecting its binding.
-std::optional<Id16> wirelessHelloHost(int fd);
+std::optional<Id16> wirelessHelloHost(int fd, const std::atomic<bool>* stopRequested = nullptr);
 
 }  // namespace anpod

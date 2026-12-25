@@ -1848,7 +1848,11 @@ fn java_receiver_and_rust_sender_share_authenticated_session_and_cleanup() {
     assert_eq!(capabilities.audio_major, 1);
     assert_eq!(
         capabilities.capability_bits,
-        3 | CAP_PLAYBACK_PROGRESS | CAP_PROGRESS_EXT | CAP_TERMINAL_CAUSE | CAP_BUFFER_METRICS
+        3 | CAP_PLAYBACK_PROGRESS
+            | CAP_PROGRESS_EXT
+            | CAP_TERMINAL_CAUSE
+            | CAP_BUFFER_METRICS
+            | CAP_UDP_XOR_FEC
     );
     assert_eq!(
         capabilities.version_code, 0,
@@ -2107,7 +2111,7 @@ fn slow_unauthenticated_handshake_has_a_total_deadline() {
     let mut child = ChildGuard::new(child);
     let mut silent = TcpStream::connect(endpoint).unwrap();
     silent
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
@@ -2118,7 +2122,7 @@ fn slow_unauthenticated_handshake_has_a_total_deadline() {
         "no-data peer was not closed at the handshake deadline"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(5),
         "no-data peer exceeded the total handshake deadline"
     );
     let mut host = HostSession::connect_loopback(

@@ -21,14 +21,14 @@
     <string name="background_standby_recovery_title">Resume standby</string>
     <string name="background_standby_recovery_text">Tap to wait for your computer again.</string>
     <string name="background_standby_recovery_expired">This standby request has expired. Enable standby again in Receiver.</string>
-    <string name="background_standby_status_disabled">Computer connections are not allowed.</string>
+    <string name="background_standby_status_disabled">Background standby is off.</string>
     <string name="background_standby_status_enabled">Background standby is on.</string>
     <string name="background_standby_status_listening">Waiting for this computer to connect.</string>
     <string name="background_standby_status_loading">Checking status…</string>
     <string name="background_standby_status_pending">The computer asked to connect. Choose whether to allow it in the phone notification.</string>
-    <string name="background_standby_status_starting">Turning on…</string>
-    <string name="background_standby_stop_failed">Could not stop background receiving. Refresh the status and try again.</string>
-    <string name="background_standby_title">Allow computer connections</string>
+    <string name="background_standby_status_starting">Turning on background standby…</string>
+    <string name="background_standby_stop_failed">Could not stop background standby. Refresh the status and try again.</string>
+    <string name="background_standby_title">Background standby (allow PC connections)</string>
     <string name="background_trust_update_failed">Could not change background permission. Refresh the status and try again.</string>
     <string name="binding_status_temporarily_unavailable">Paired computer status is temporarily unavailable.</string>
     <string name="cancel_connection">Cancel connection</string>
@@ -47,6 +47,8 @@
     <string name="connection_usb_adb_short">ADB</string>
     <string name="connection_wifi">Wi-Fi</string>
     <string name="connection_adb_description">Start the connection from the computer with USB ADB. The phone will not start the receiver.</string>
+    <string name="adb_passive_ready_title">USB ADB ready</string>
+    <string name="adb_passive_ready_hint">Connect with a USB cable and start USB ADB from your computer. No action is needed on the phone.</string>
     <string name="connection_wifi_description">Use a network the phone and computer can reach.</string>
     <string name="waiting_for_computer_connection">Waiting for the computer to connect</string>
     <string name="connection_wifi_adb">Wi-Fi ADB</string>
