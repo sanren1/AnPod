@@ -378,6 +378,8 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
                 piIntegralPpm = 0.0;
                 ewmaPendingInitialized = false;
                 hasLastValidFrame = false;
+                needsFadeInFromSilence = true;
+                burstOverCeilingCallbacks = 0;
             }
             if (isMuted) {
                 piIntegralPpm = 0.0;
@@ -385,6 +387,8 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
                 driftPpm.store(0, std::memory_order_relaxed);
                 singleStagePrimed = false;
                 hasLastValidFrame = false;
+                needsFadeInFromSilence = true;
+                burstOverCeilingCallbacks = 0;
                 resampler.render(*ring, out, frames, 0, true, gain, consumed, produced);
                 callbackRequestedFrames.fetch_add(frames, std::memory_order_relaxed);
                 ringConsumedFrames.fetch_add(consumed, std::memory_order_relaxed);
@@ -415,25 +419,33 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
                 singleStagePrimed = true;
                 piIntegralPpm = 0.0;
                 ewmaPendingInitialized = false;
+                needsFadeInFromSilence = true;
+                burstOverCeilingCallbacks = 0;
             }
             const uint32_t target = effectiveTarget;
             bool trimmedBurst = false;
             if (rate > 0 && target > 0) {
-                const uint32_t ceilingMarginMs = (target <= rate * 20 / 1000) ? 12u : 40u;
+                const uint32_t ceilingMarginMs = (target <= rate * 20 / 1000) ? 20u : 35u;
                 const uint32_t ringCap = ring->capacityFrames();
                 const uint32_t maxReachableCeiling = ringCap > 2 * frames ? ringCap - 2 * frames : ringCap;
                 const uint32_t hardCeilingFrames = std::min(
                         target + (rate * ceilingMarginMs / 1000), maxReachableCeiling);
                 const uint32_t curPending = ring->pendingFrames();
                 if (curPending > hardCeilingFrames + frames) {
-                    const uint32_t recoverTo = target + (rate * 4 / 1000);
-                    if (curPending > recoverTo) {
-                        const uint32_t discarded = ring->dropFrames(curPending - recoverTo);
-                        ringConsumedFrames.fetch_add(discarded, std::memory_order_relaxed);
-                        resampler.reset();
-                        ewmaPendingInitialized = false;
-                        trimmedBurst = true;
+                    burstOverCeilingCallbacks++;
+                    if (burstOverCeilingCallbacks >= 6) {
+                        const uint32_t recoverTo = target + (rate * 4 / 1000);
+                        if (curPending > recoverTo) {
+                            const uint32_t discarded = ring->dropFrames(curPending - recoverTo);
+                            ringConsumedFrames.fetch_add(discarded, std::memory_order_relaxed);
+                            resampler.reset();
+                            ewmaPendingInitialized = false;
+                            trimmedBurst = true;
+                        }
+                        burstOverCeilingCallbacks = 0;
                     }
+                } else {
+                    burstOverCeilingCallbacks = 0;
                 }
             }
             int32_t computedPpm = 0;
@@ -456,7 +468,7 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
                 constexpr double kKpPpmPerMs = 35.0;
                 constexpr double kKiPpmPerMsSec = 10.0;
                 constexpr double kMaxIntegralPpm = 300.0;
-                const double maxHighPpm = errorMs > 8.0
+                const double maxHighPpm = errorMs > 6.0
                         ? static_cast<double>(kMaxFastDrainPpm)
                         : static_cast<double>(kMaxDriftPpm);
                 const double minLowPpm = -static_cast<double>(kMaxDriftPpm);
@@ -484,14 +496,28 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
             }
             driftPpm.store(computedPpm, std::memory_order_relaxed);
             resampler.render(*ring, out, frames, computedPpm, false, gain, consumed, produced);
-            if (trimmedBurst && produced > 0 && rate > 0) {
-                const uint32_t fadeInFrames = std::min(produced, std::max<uint32_t>(1, rate * 2 / 1000));
-                for (uint32_t f = 0; f < fadeInFrames; ++f) {
-                    const float fadeGain = static_cast<float>(f + 1) / static_cast<float>(fadeInFrames + 1);
-                    float* framePtr = out + static_cast<size_t>(f) * channels;
-                    for (uint32_t c = 0; c < channels; ++c) {
-                        framePtr[c] *= fadeGain;
+            if (produced > 0 && rate > 0) {
+                const uint32_t fadeFrames = std::min(produced, std::max<uint32_t>(1, rate * 4 / 1000));
+                if (trimmedBurst && hasLastValidFrame) {
+                    // Crossfade from the previous callback's last sample to eliminate any step pop.
+                    for (uint32_t f = 0; f < fadeFrames; ++f) {
+                        const float t = static_cast<float>(f + 1) / static_cast<float>(fadeFrames + 1);
+                        const float inv = 1.0f - t;
+                        float* framePtr = out + static_cast<size_t>(f) * channels;
+                        for (uint32_t c = 0; c < channels; ++c) {
+                            framePtr[c] = lastValidFrame[c] * inv + framePtr[c] * t;
+                        }
                     }
+                    needsFadeInFromSilence = false;
+                } else if (trimmedBurst || needsFadeInFromSilence) {
+                    for (uint32_t f = 0; f < fadeFrames; ++f) {
+                        const float fadeGain = static_cast<float>(f + 1) / static_cast<float>(fadeFrames + 1);
+                        float* framePtr = out + static_cast<size_t>(f) * channels;
+                        for (uint32_t c = 0; c < channels; ++c) {
+                            framePtr[c] *= fadeGain;
+                        }
+                    }
+                    needsFadeInFromSilence = false;
                 }
             }
             if (produced > 0) {
@@ -500,19 +526,22 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
                         static_cast<size_t>(channels) * sizeof(float));
                 hasLastValidFrame = true;
             }
-            if (produced < frames && hasLastValidFrame) {
-                const uint32_t gapFrames = frames - produced;
-                const uint32_t maxFadeFrames = std::max<uint32_t>(1, rate * 2 / 1000);
-                const uint32_t fadeCount = std::min(gapFrames, maxFadeFrames);
-                for (uint32_t f = 0; f < fadeCount; ++f) {
-                    const float fadeGain = static_cast<float>(fadeCount - 1 - f)
-                            / static_cast<float>(fadeCount);
-                    float* framePtr = out + static_cast<size_t>(produced + f) * channels;
-                    for (uint32_t c = 0; c < channels; ++c) {
-                        framePtr[c] = lastValidFrame[c] * fadeGain;
+            if (produced < frames) {
+                if (hasLastValidFrame) {
+                    const uint32_t gapFrames = frames - produced;
+                    const uint32_t maxFadeFrames = std::max<uint32_t>(1, rate * 4 / 1000);
+                    const uint32_t fadeCount = std::min(gapFrames, maxFadeFrames);
+                    for (uint32_t f = 0; f < fadeCount; ++f) {
+                        const float fadeGain = static_cast<float>(fadeCount - 1 - f)
+                                / static_cast<float>(fadeCount);
+                        float* framePtr = out + static_cast<size_t>(produced + f) * channels;
+                        for (uint32_t c = 0; c < channels; ++c) {
+                            framePtr[c] = lastValidFrame[c] * fadeGain;
+                        }
                     }
+                    hasLastValidFrame = false;
                 }
-                hasLastValidFrame = false;
+                needsFadeInFromSilence = true;
             }
         } else {
             const int32_t ppm = driftPpm.load(std::memory_order_relaxed);
@@ -585,6 +614,8 @@ struct CallbackState final : oboe::AudioStreamDataCallback, oboe::AudioStreamErr
     bool ewmaPendingInitialized = false;
     std::array<float, kMaxChannels> lastValidFrame{};
     bool hasLastValidFrame = false;
+    bool needsFadeInFromSilence = true;
+    uint32_t burstOverCeilingCallbacks = 0;
     std::atomic<int32_t> driftPpm{0};
     std::atomic<uint32_t> mute{1};
     std::atomic<uint32_t> volumeBits{floatToBits(1.0f)};

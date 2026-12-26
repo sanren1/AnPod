@@ -422,6 +422,7 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
     }
     if (justPrimed || driftResetPending_.exchange(false, std::memory_order_acquire)) {
         resetDriftState();
+        burstOverCeilingCallbacks_ = 0;
     }
     if (sampleRate_ > 0 && targetFillFrames_ > 0.0) {
         const uint32_t targetU32 = static_cast<uint32_t>(targetFillFrames_);
@@ -429,10 +430,18 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
         const uint32_t hardCeiling = targetU32 + (sampleRate_ * ceilingMarginMs / 1000);
         const uint32_t curPending = ring_.pendingFrames();
         if (curPending > hardCeiling + frames) {
-            const uint32_t recoverTo = targetU32 + (sampleRate_ * 8 / 1000);
-            ring_.dropFrames(curPending - recoverTo);
-            resetDriftState();
-            trimmedBurst = true;
+            burstOverCeilingCallbacks_++;
+            if (burstOverCeilingCallbacks_ >= 6) {
+                const uint32_t recoverTo = targetU32 + (sampleRate_ * 8 / 1000);
+                if (curPending > recoverTo) {
+                    ring_.dropFrames(curPending - recoverTo);
+                    resetDriftState();
+                    trimmedBurst = true;
+                }
+                burstOverCeilingCallbacks_ = 0;
+            }
+        } else {
+            burstOverCeilingCallbacks_ = 0;
         }
     }
     const double lookahead = resamplerPrimed_ ? std::max(0.0, 2.0 - fracPos_) : 0.0;
@@ -447,7 +456,17 @@ int32_t OhAudioOutput::render(void* data, int32_t bytes) {
     }
     if (produced > 0) {
         lastAdvanceNanos_ = nowNanos();
-        if (justPrimed || trimmedBurst) {
+        if (trimmedBurst && !justPrimed) {
+            uint32_t fadeLen = std::min(produced, fadeFrames_);
+            for (uint32_t f = 0; f < fadeLen; ++f) {
+                float t = static_cast<float>(f + 1) / static_cast<float>(fadeLen + 1);
+                float inv = 1.0f - t;
+                for (uint32_t c = 0; c < channels_; ++c) {
+                    float& dst = out[static_cast<size_t>(f) * channels_ + c];
+                    dst = lastSample_[c] * inv + dst * t;
+                }
+            }
+        } else if (justPrimed) {
             uint32_t fadeLen = std::min(produced, fadeFrames_);
             for (uint32_t f = 0; f < fadeLen; ++f) {
                 float gain = static_cast<float>(f + 1) / static_cast<float>(fadeLen + 1);

@@ -3103,15 +3103,15 @@ public final class ReceiverService extends Service {
         int startMs;
         int targetMs;
         if (transport == AodTelemetrySnapshot.Transport.USB_DIRECT) {
-            ringMs = lowLatency ? 24 : 48;
+            ringMs = lowLatency ? 36 : 48;
             startMs = lowLatency ? 8 : 16;
             targetMs = startMs;
         } else if (transport == AodTelemetrySnapshot.Transport.USB_ADB) {
-            ringMs = lowLatency ? 30 : 60;
+            ringMs = lowLatency ? 42 : 60;
             startMs = lowLatency ? 10 : 20;
             targetMs = startMs;
         } else {
-            ringMs = lowLatency ? 45 : 90;
+            ringMs = lowLatency ? 60 : 90;
             startMs = lowLatency ? 16 : 32;
             targetMs = startMs;
         }

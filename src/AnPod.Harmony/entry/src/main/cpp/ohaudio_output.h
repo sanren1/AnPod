@@ -75,6 +75,7 @@ private:
     double driftIntegral_ = 0.0;
     bool ewmaInitialized_ = false;
     bool underrunRecovering_ = false;
+    uint32_t burstOverCeilingCallbacks_ = 0;
     int64_t lastUnderrunNanos_ = 0;
     std::atomic<bool> driftResetPending_{false};
     std::optional<bool> fast_;
