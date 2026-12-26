@@ -442,6 +442,13 @@ struct AuditedReceiverArtifact {
 // recognise the installed one; see packaging/SIGNING.md.
 const AUDITED_RECEIVER_ARTIFACTS: &[AuditedReceiverArtifact] = &[
     AuditedReceiverArtifact {
+        sha256: "f8f7a46ce40183c59fec9e0f49894d8a039e599bec9ae2aea47812ad28045011",
+        version_code: 59,
+        version_name: "0.28.1-v3-flow-candidate",
+        source_commit: "c1e66f970a2555591da8e12d9d40b17968bd433a",
+        signer_sha256: "f7782237850a0a84b44bf66b53514238fb83a43e0d7e737c58369bfd72574573",
+    },
+    AuditedReceiverArtifact {
         sha256: "8845398271775e452b835aa1ca18dbe70d20813c3f4f21dccc73c90017dd88f2",
         version_code: 58,
         version_name: "0.28.0-v3-flow-candidate",
